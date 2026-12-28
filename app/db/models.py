@@ -588,31 +588,66 @@ class Repository:
         reply_text: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         latency_ms: int = 0,
+        speaker_kind: str = "",
+        model_id: str = "",
+        used_fallback: bool = False,
+        error: str = "",
+        meta: dict[str, Any] | None = None,
     ) -> int:
+        if not speaker_kind and ":" in source:
+            speaker_kind = source.rsplit(":", 1)[-1]
         async with self._connect() as db:
             cur = await db.execute(
                 """
-                INSERT INTO dialogue_logs (source, transcript, route, reply_text, tool_calls_json, latency_ms)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO dialogue_logs (
+                    source, speaker_kind, transcript, route, reply_text, tool_calls_json,
+                    model_id, used_fallback, error, meta_json, latency_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source,
+                    speaker_kind,
                     transcript,
                     route,
                     reply_text,
-                    json.dumps(tool_calls or [], ensure_ascii=False),
+                    json.dumps(tool_calls or [], ensure_ascii=False, default=str),
+                    model_id,
+                    1 if used_fallback else 0,
+                    error,
+                    json.dumps(meta or {}, ensure_ascii=False, default=str),
                     int(latency_ms),
                 ),
             )
             await db.commit()
             return int(cur.lastrowid)
 
-    async def list_dialogues(self, limit: int = 50) -> list[dict[str, Any]]:
+    async def list_dialogues(
+        self,
+        limit: int = 50,
+        *,
+        speaker_kind: str | None = None,
+        route: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if speaker_kind:
+            clauses.append("speaker_kind = ?")
+            params.append(speaker_kind)
+        if route:
+            clauses.append("route = ?")
+            params.append(route)
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(transcript LIKE ? OR reply_text LIKE ?)")
+            params.extend([like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(200, limit)))
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
-                "SELECT * FROM dialogue_logs ORDER BY id DESC LIMIT ?",
-                (max(1, min(200, limit)),),
+                f"SELECT * FROM dialogue_logs {where_sql} ORDER BY id DESC LIMIT ?",
+                params,
             )
             rows = await cur.fetchall()
             out = []
@@ -620,7 +655,51 @@ class Repository:
                 item = dict(r)
                 try:
                     item["tool_calls"] = json.loads(item.pop("tool_calls_json", "[]"))
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     item["tool_calls"] = []
+                try:
+                    item["meta"] = json.loads(item.pop("meta_json", "{}"))
+                except (json.JSONDecodeError, TypeError):
+                    item["meta"] = {}
+                item["used_fallback"] = bool(item.get("used_fallback"))
                 out.append(item)
             return out
+
+    async def list_dialogue_history(
+        self,
+        *,
+        speaker_kind: str,
+        limit_turns: int = 3,
+        max_age_hours: int = 24,
+    ) -> list[dict[str, str]]:
+        """Return recent speaker-isolated LLM/date Q&A turns in chronological order."""
+        if limit_turns <= 0:
+            return []
+        clauses = [
+            "speaker_kind = ?",
+            "transcript != ''",
+            "reply_text != ''",
+            "used_fallback = 0",
+            "(route = 'llm' OR route = 'fast:datetime')",
+        ]
+        params: list[Any] = [speaker_kind]
+        if max_age_hours > 0:
+            clauses.append("created_at >= datetime('now', 'localtime', ?)")
+            params.append(f"-{int(max_age_hours)} hours")
+        params.append(max(1, min(20, int(limit_turns))))
+        sql = (
+            "SELECT transcript, reply_text FROM dialogue_logs "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
+        )
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(sql, params)
+            rows = await cur.fetchall()
+        turns = [
+            {
+                "transcript": str(r["transcript"] or "")[:500],
+                "reply_text": str(r["reply_text"] or "")[:500],
+            }
+            for r in reversed(rows)
+        ]
+        return turns

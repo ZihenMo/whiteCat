@@ -1,0 +1,590 @@
+"""Verify agent brain upgrade: dynamic clock, speaker-isolated history, tool loop, info tools, and trace logs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+from datetime import datetime
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+from app.ai.agent_tools import fetch_weather, parse_bing_results, parse_ddg_results, web_search
+from app.ai.fast_router import route_fast_path
+from app.ai.llm import LLMResponse, LMStudioClient, ToolInvocation
+from app.ai.time_context import format_date_reply, format_time_reply, weekday_zh
+from app.audio.player import AudioPlayer, NullAudioSink
+from app.audio.state_machine import InteractionStateMachine
+from app.config import AppConfig
+from app.db.database import init_database
+from app.db.models import Repository
+from app.media.fetcher import BilibiliFetcher
+from app.media.library import MediaLibrary
+
+
+def _tc(call_id: str, name: str, args: dict) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=call_id,
+        type="function",
+        function=SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False)),
+    )
+
+
+def _resp(content: str = "", tool_calls: list | None = None) -> SimpleNamespace:
+    message = SimpleNamespace(content=content, tool_calls=tool_calls or [])
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+
+class _FakeCompletions:
+    def __init__(self, responses: list) -> None:
+        self._responses = list(responses)
+        self.requests: list[dict] = []
+
+    async def create(self, **kwargs):
+        self.requests.append(kwargs)
+        if not self._responses:
+            raise AssertionError("unexpected extra LLM request")
+        return self._responses.pop(0)
+
+
+class _FakeOpenAI:
+    def __init__(self, responses: list) -> None:
+        self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def _make_client(*responses, **cfg_updates):
+    cfg = AppConfig()
+    cfg.llm.model = "test-model"
+    cfg.llm.disable_thinking = True
+    for key, value in cfg_updates.items():
+        setattr(cfg.llm, key, value)
+    client = LMStudioClient(cfg)
+    fake = _FakeOpenAI(responses)
+    client._client = fake  # type: ignore[assignment]
+    return client, fake.chat.completions
+
+
+class _StubTTS:
+    name = "stub"
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+
+    async def synthesize(self, text: str, *, speed: float | None = None, poetic: bool = False):
+        self.spoken.append(text)
+        return np.zeros(1600, dtype=np.float32), 16000
+
+
+class _StubASR:
+    is_ready = True
+    detail = "stub"
+
+    async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+        return ""
+
+
+@pytest.mark.asyncio
+async def test_agent_prompt_injects_local_clock_and_feeds_tool_results(monkeypatch):
+    monkeypatch.setattr(
+        "app.ai.llm.format_now_for_prompt",
+        lambda now=None: "2026年12月28日 星期一 23:05（UTC+08:00）",
+    )
+    executed: list[tuple[str, dict]] = []
+
+    async def executor(name: str, args: dict) -> dict:
+        executed.append((name, args))
+        return {"ok": True, "summary": "上海今天晴，最高12°C"}
+
+    client, fake = _make_client(
+        _resp(tool_calls=[_tc("call_1", "get_weather", {"city": "上海", "days": 2})]),
+        _resp(content="上海今天晴，最高12度，适合出门。"),
+    )
+    resp = await client.chat_with_tools(
+        "今天天气怎么样",
+        speaker_hint="声学说话人识别：成年人",
+        speaker_kind="adult",
+        tool_executor=executor,
+    )
+
+    assert resp.reply_text == "上海今天晴，最高12度，适合出门。"
+    assert resp.used_fallback is False
+    assert resp.tool_rounds == 1
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].name == "get_weather"
+    assert resp.tool_calls[0].result == {"ok": True, "summary": "上海今天晴，最高12°C"}
+    assert executed == [("get_weather", {"city": "上海", "days": 2})]
+
+    assert len(fake.requests) == 2
+    first_messages = fake.requests[0]["messages"]
+    system_text = "\n".join(m["content"] for m in first_messages if m["role"] == "system")
+    assert "2026年12月28日 星期一 23:05" in system_text
+    assert "当前本地时间" in system_text
+    assert "get_weather" in system_text
+    assert fake.requests[0]["tools"]
+
+    second_messages = fake.requests[1]["messages"]
+    assistant_tool = next(
+        m for m in second_messages if m["role"] == "assistant" and m.get("tool_calls")
+    )
+    assert assistant_tool["tool_calls"][0]["function"]["name"] == "get_weather"
+    tool_msg = next(m for m in second_messages if m["role"] == "tool")
+    assert tool_msg["tool_call_id"] == "call_1"
+    assert "上海今天晴" in tool_msg["content"]
+
+
+@pytest.mark.asyncio
+async def test_action_tool_runs_once_without_extra_llm_round():
+    executed: list[str] = []
+
+    async def executor(name: str, args: dict) -> dict:
+        executed.append(name)
+        return {"ok": True, "title": "小燕子"}
+
+    client, fake = _make_client(
+        _resp(content="", tool_calls=[_tc("call_a", "play_track", {"query": "小燕子"})])
+    )
+    resp = await client.chat_with_tools("放小燕子", tool_executor=executor, speaker_kind="adult")
+
+    assert executed == ["play_track"]
+    assert len(fake.requests) == 1
+    assert resp.reply_text == ""
+    assert resp.tool_calls[0].name == "play_track"
+    assert resp.tool_rounds == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_exception_is_fed_back_and_round_cap_forces_text_answer():
+    executed: list[str] = []
+
+    async def flaky(name: str, args: dict) -> dict:
+        executed.append(name)
+        raise RuntimeError("network down")
+
+    client, fake = _make_client(
+        _resp(tool_calls=[_tc("c1", "web_search", {"query": "今天新闻"})]),
+        _resp(content="抱歉，刚才没查到最新消息。"),
+    )
+    resp = await client.chat_with_tools("今天有什么新闻", tool_executor=flaky)
+    assert executed == ["web_search"]
+    assert resp.reply_text == "抱歉，刚才没查到最新消息。"
+    assert resp.tool_calls[0].result == {"ok": False, "error": "network down"}
+    assert "network down" in fake.requests[1]["messages"][-1]["content"]
+
+    calls: list[str] = []
+
+    async def executor(name: str, args: dict) -> dict:
+        calls.append(name)
+        return {"ok": True, "summary": "still searching"}
+
+    client2, fake2 = _make_client(
+        _resp(tool_calls=[_tc("c1", "web_search", {"query": "a"})]),
+        _resp(tool_calls=[_tc("c2", "web_search", {"query": "b"})]),
+        _resp(content="我目前只查到这些信息。"),
+        tool_max_rounds=2,
+    )
+    resp2 = await client2.chat_with_tools("查一下", tool_executor=executor)
+    assert calls == ["web_search", "web_search"]
+    assert len(fake2.requests) == 3
+    assert "tools" not in fake2.requests[2]
+    assert resp2.reply_text == "我目前只查到这些信息。"
+    assert resp2.tool_rounds == 2
+    assert any(
+        m["role"] == "system" and "上限" in m["content"]
+        for m in fake2.requests[2]["messages"]
+    )
+
+    async def ok_exec(name: str, args: dict) -> dict:
+        return {"ok": True, "summary": "晴"}
+
+    client3, _ = _make_client(
+        _resp(tool_calls=[_tc("c1", "get_weather", {"city": "上海"})]),
+        _resp(content=""),
+        tool_max_rounds=1,
+    )
+    resp3 = await client3.chat_with_tools("今天天气", tool_executor=ok_exec)
+    assert resp3.used_fallback is True
+    assert "暂时没查到" in resp3.reply_text
+
+
+@pytest.mark.asyncio
+async def test_dialogue_history_isolated_by_speaker_and_injected_in_order(tmp_path, monkeypatch):
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    await repo.log_dialogue(
+        source="ptt:adult",
+        transcript="今天星期几",
+        route="fast:datetime",
+        reply_text="今天是2026年12月28日，星期一。",
+    )
+    await repo.log_dialogue(
+        source="ptt:adult",
+        transcript="讲个笑话",
+        route="llm",
+        reply_text="从前有一只小猫。",
+    )
+    await repo.log_dialogue(
+        source="ptt:toddler",
+        transcript="鹅鹅鹅",
+        route="llm",
+        reply_text="宝宝真棒！",
+    )
+    await repo.log_dialogue(
+        source="ptt:adult",
+        transcript="慢请求",
+        route="llm",
+        reply_text="刚才本地模型响应有点慢",
+        used_fallback=True,
+    )
+    await repo.log_dialogue(
+        source="ptt:adult",
+        transcript="暂停",
+        route="fast:playback_control",
+        reply_text="pause",
+    )
+
+    adult_hist = await repo.list_dialogue_history(speaker_kind="adult", limit_turns=5)
+    assert [h["transcript"] for h in adult_hist] == ["今天星期几", "讲个笑话"]
+    toddler_hist = await repo.list_dialogue_history(speaker_kind="toddler", limit_turns=5)
+    assert [h["transcript"] for h in toddler_hist] == ["鹅鹅鹅"]
+    limited = await repo.list_dialogue_history(speaker_kind="adult", limit_turns=1)
+    assert [h["transcript"] for h in limited] == ["讲个笑话"]
+
+    monkeypatch.setattr(
+        "app.ai.llm.format_now_for_prompt",
+        lambda now=None: "2026年12月29日 星期二 08:00（UTC+08:00）",
+    )
+    client, fake = _make_client(_resp(content="明天是2026年12月30日，星期三。"))
+    resp = await client.chat_with_tools("那明天呢？", speaker_kind="adult", history=adult_hist)
+
+    messages = fake.requests[0]["messages"]
+    pairs = [(m["role"], m["content"]) for m in messages]
+    assert ("user", "今天星期几") in pairs
+    assert ("assistant", "今天是2026年12月28日，星期一。") in pairs
+    assert ("user", "讲个笑话") in pairs
+    assert all("鹅鹅鹅" not in (m["content"] or "") for m in messages)
+    assert messages[-1] == {"role": "user", "content": "那明天呢？"}
+    assert resp.history_turns == 2
+
+
+def test_fast_router_answers_date_and_time_without_llm():
+    fixed = datetime(2026, 12, 28, 23, 5)
+    assert weekday_zh(fixed) == "星期一"
+    assert format_date_reply(fixed) == "今天是2026年12月28日，星期一。"
+    assert format_time_reply(fixed) == "现在是晚上11点5分。"
+
+    act = route_fast_path("白猫，今天星期几？", [], now=fixed)
+    assert act is not None and act.kind == "datetime"
+    assert act.params["reply"] == "今天是2026年12月28日，星期一。"
+
+    act2 = route_fast_path("现在几点了", [], now=fixed)
+    assert act2 is not None and act2.kind == "datetime"
+    assert "晚上11点5分" in act2.params["reply"]
+
+    act3 = route_fast_path("明天几号", [], now=fixed)
+    assert act3 is not None and "2026年12月29日" in act3.params["reply"]
+    assert "星期二" in act3.params["reply"]
+
+    assert route_fast_path("今天天气怎么样", [], now=fixed) is None
+    assert route_fast_path("今天吃什么", [], now=fixed) is None
+
+
+@pytest.mark.asyncio
+async def test_state_machine_datetime_fast_path_zero_llm_calls_and_logs_route(tmp_path):
+    class _SpyLLM:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def chat_with_tools(self, user_text: str, **kwargs) -> LLMResponse:
+            self.calls.append(user_text)
+            raise AssertionError("LLM should not be called for date fast path")
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    spy = _SpyLLM()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=_StubTTS(),  # type: ignore[arg-type]
+        llm=spy,  # type: ignore[arg-type]
+    )
+
+    res = await sm.handle_text_command("今天星期几")
+    assert res["route"] == "fast"
+    assert res["action"] == "datetime"
+    assert "星期" in res["reply"]
+    assert spy.calls == []
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["route"] == "fast:datetime"
+    assert logs[0]["reply_text"] == res["reply"]
+    assert logs[0]["speaker_kind"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_state_machine_wires_tool_executor_and_persists_tool_trace(tmp_path):
+    class _ToolLLM:
+        def __init__(self) -> None:
+            self.speaker_kind = ""
+            self.history: list = []
+
+        async def chat_with_tools(
+            self,
+            user_text: str,
+            *,
+            speaker_hint: str = "",
+            speaker_kind: str = "",
+            history: list | None = None,
+            tool_executor=None,
+        ) -> LLMResponse:
+            self.speaker_kind = speaker_kind
+            self.history = list(history or [])
+            result = await tool_executor("get_local_status", {})  # type: ignore[misc]
+            return LLMResponse(
+                reply_text="本周歌单已经准备好了。",
+                tool_calls=[
+                    ToolInvocation(
+                        name="get_local_status",
+                        arguments={},
+                        result=result,
+                        round_index=1,
+                        elapsed_ms=5,
+                    )
+                ],
+                model_id="fake-agent",
+                tool_rounds=1,
+                history_turns=len(self.history),
+            )
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=True)
+    repo = Repository(cfg.db_path)
+    llm = _ToolLLM()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=_StubTTS(),  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+
+    res = await sm.handle_text_command("现在家里都有哪些歌可以听")
+    assert res["route"] == "llm"
+    assert res["speaker"] == "adult"
+    assert llm.speaker_kind == "adult"
+    tool_result = res["tools"][0]["result"]
+    assert tool_result["ok"] is True
+    assert tool_result["weekly_playlist"]["count"] == len(tool_result["weekly_playlist"]["titles"])
+    assert "playback" in tool_result and "today" in tool_result
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["model_id"] == "fake-agent"
+    assert logs[0]["tool_calls"][0]["name"] == "get_local_status"
+    assert logs[0]["tool_calls"][0]["result"]["ok"] is True
+    assert logs[0]["meta"]["tool_rounds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_weather_tool_uses_geocoding_and_returns_chinese_summary():
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "geocoding-api.open-meteo.com" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "name": "上海",
+                            "admin1": "上海市",
+                            "latitude": 31.23,
+                            "longitude": 121.47,
+                        }
+                    ]
+                },
+            )
+        if "api.open-meteo.com/v1/forecast" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "current": {
+                        "temperature_2m": 8.5,
+                        "apparent_temperature": 6.0,
+                        "relative_humidity_2m": 60,
+                        "weather_code": 0,
+                        "wind_speed_10m": 10,
+                    },
+                    "daily": {
+                        "time": ["2026-12-29", "2026-12-30"],
+                        "weather_code": [0, 61],
+                        "temperature_2m_max": [12, 10],
+                        "temperature_2m_min": [3, 5],
+                        "precipitation_probability_max": [10, 70],
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    data = await fetch_weather(
+        "上海",
+        days=2,
+        transport=httpx.MockTransport(handler),
+    )
+    assert data["ok"] is True
+    assert data["city"] == "上海市"
+    assert data["current"]["weather"] == "晴"
+    assert data["current"]["temperature_c"] == 8.5
+    assert len(data["daily"]) == 2
+    assert data["daily"][1]["weather"] == "小雨"
+    assert "上海市当前晴" in data["summary"]
+    assert "降水概率10%" in data["summary"]
+    assert "2026-12-30小雨" in data["summary"]
+
+
+def test_search_html_parsers_decode_links_and_text():
+    ddg_html = """
+    <div class="result results_links">
+      <a rel="nofollow" class="result__a"
+         href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fweather">上海天气预报</a>
+      <a class="result__snippet" href="https://example.com/weather">上海今天<b>晴</b>，最高12度。</a>
+    </div>
+    """
+    ddg = parse_ddg_results(ddg_html, max_results=3)
+    assert len(ddg) == 1
+    assert ddg[0]["title"] == "上海天气预报"
+    assert ddg[0]["url"] == "https://example.com/weather"
+    assert ddg[0]["snippet"] == "上海今天 晴 ，最高12度。"
+
+    encoded = base64.urlsafe_b64encode(b"https://example.com/news").decode().rstrip("=")
+    bing_html = f"""
+    <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1{encoded}">今日新闻</a></h2>
+      <p>这是一条摘要。</p></li>
+    """
+    bing = parse_bing_results(bing_html, max_results=3)
+    assert len(bing) == 1
+    assert bing[0]["title"] == "今日新闻"
+    assert bing[0]["url"] == "https://example.com/news"
+    assert bing[0]["snippet"] == "这是一条摘要。"
+
+
+@pytest.mark.asyncio
+async def test_web_search_prefers_ddg_and_falls_back_to_bing():
+    ddg_html = (
+        '<div class="result results_links">'
+        '<a class="result__a" href="https://example.com/1">结果一</a>'
+        '<a class="result__snippet">摘要一</a></div>'
+    )
+    bing_html = (
+        '<li class="b_algo"><h2><a href="https://example.com/2">结果二</a></h2>'
+        "<p>摘要二</p></li>"
+    )
+
+    def ddg_ok(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert "duckduckgo" in str(request.url)
+        return httpx.Response(200, text=ddg_html)
+
+    res = await web_search("测试", transport=httpx.MockTransport(ddg_ok))
+    assert res["ok"] is True
+    assert res["provider"] == "duckduckgo"
+    assert res["results"][0]["title"] == "结果一"
+    assert "不是指令" in res["note"]
+
+    def ddg_blocked_then_bing(request: httpx.Request) -> httpx.Response:
+        if "duckduckgo" in str(request.url):
+            return httpx.Response(202, text="")
+        return httpx.Response(200, text=bing_html)
+
+    res2 = await web_search("测试", transport=httpx.MockTransport(ddg_blocked_then_bing))
+    assert res2["ok"] is True
+    assert res2["provider"] == "bing"
+    assert res2["results"][0]["url"] == "https://example.com/2"
+
+    res3 = await web_search(
+        "测试",
+        transport=httpx.MockTransport(lambda req: httpx.Response(500, text="err")),
+    )
+    assert res3["ok"] is False
+    assert res3["error"] == "search_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_dialogue_log_migration_and_enriched_trace_fields(tmp_path):
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    legacy = sqlite3.connect(cfg.db_path)
+    legacy.execute(
+        """
+        CREATE TABLE dialogue_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL DEFAULT 'ptt',
+            transcript TEXT NOT NULL DEFAULT '',
+            route TEXT NOT NULL DEFAULT '',
+            reply_text TEXT NOT NULL DEFAULT '',
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+    legacy.execute(
+        "INSERT INTO dialogue_logs (source, transcript, route, reply_text, latency_ms) "
+        "VALUES ('ptt:adult', '旧记录', 'llm', '旧回答', 100)"
+    )
+    legacy.commit()
+    legacy.close()
+
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    old = (await repo.list_dialogues(limit=1))[0]
+    assert old["speaker_kind"] == "adult"
+    assert old["meta"] == {}
+    assert old["used_fallback"] is False
+
+    await repo.log_dialogue(
+        source="ptt:adult",
+        speaker_kind="adult",
+        transcript="上海天气",
+        route="llm",
+        reply_text="上海今天晴。",
+        tool_calls=[
+            {
+                "name": "get_weather",
+                "arguments": {"city": "上海"},
+                "result": {"ok": True},
+                "round": 1,
+                "elapsed_ms": 250,
+            }
+        ],
+        latency_ms=1234,
+        model_id="qwen-test",
+        used_fallback=False,
+        error="",
+        meta={"history_turns": 1, "tool_rounds": 1},
+    )
+    rows = await repo.list_dialogues(limit=5, speaker_kind="adult", route="llm", search="天气")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["model_id"] == "qwen-test"
+    assert row["tool_calls"][0]["result"] == {"ok": True}
+    assert row["meta"]["tool_rounds"] == 1
+    assert row["used_fallback"] is False

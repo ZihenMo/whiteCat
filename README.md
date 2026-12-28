@@ -16,6 +16,8 @@
   - **本地语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD + `SenseVoice-Small` ASR，纯 CPU）+ **`Qwen3-TTS-12Hz-0.6B-CustomVoice`** 本地语音大模型（默认 `Serena` 温柔舒缓女声，原生契合古诗韵律，0ms 切换多款男女音色，彻底移除在线 Edge-TTS 与旧版 Kokoro）；
   - **本地快车道护缓存**：播控、本周磨耳朵、直接点播、宝宝背诗识别与录音开关零 LLM 调用，**不冲掉 OpenCode 的 KV Cache**；
   - **大人 & 宝宝双模式问答**：直接复用 Windows PC 上通过 **Strata**（或 LM Studio）部署的 `Qwen4-35B-A3b`（关闭 `<think>` 思考链，热态 Tool Calling 约 470ms），大人正常提问给出自然清晰的口语回答，宝宝互动则温和简短。
+  - **Agent 大脑与实时信息工具**：系统消息每轮注入当前本地日期/星期/时间（“今天星期几 / 现在几点”由快车道 0 次 LLM 调用直接作答）；按声学说话人隔离的多轮记忆力（近 24 小时最近 3 轮，大人与宝宝互不串台）；只读信息工具 `get_weather`（Open-Meteo 免 Key）、`web_search`（DuckDuckGo → Bing 自动回退，可配 Tavily Key）、`get_local_status`（当前播放/本周歌单/今日统计），工具结果回灌模型后直接口播，失败不编造；动作类工具仍走即时执行短路以保持低延迟。
+  - **可复盘问答日志**：`dialogue_logs` 记录说话人、路由、模型、是否兜底、异常、每轮工具结果与耗时、历史轮数/工具轮数，并同步写入轮转文件 `data/logs/baimao.log`，方便每次改进后核对问答质量。
 - **2 岁磨耳朵固定歌单与成长留声机**：
   - 预置 20 首 2 岁启蒙古诗与默认 6 首“本周主听清单”；
   - 古诗支持**真人音频优先 + 慢速语音朗读兜底**（朗诵比正常语速慢 20%，含自然句间停顿、余弦淡入淡出与轻柔起止提示音）；
@@ -129,7 +131,9 @@ New-NetFirewallRule -DisplayName "BaiMao Companion" -Direction Inbound -Protocol
 # 通过交互式计划任务在桌面会话常驻启动（确保 WASAPI/蓝牙音箱可用且 SSH 断开不退出）
 schtasks /Run /TN "BaiMaoCompanion"
 
-# 查看实时日志
+# 查看实时日志（后台轮转日志，含工具调用与 LLM 轮次）
+Get-Content C:\Users\Mozihen\AiBot\data\logs\baimao.log -Tail 50 -Wait
+# 进程标准输出/异常栈日志
 Get-Content C:\Users\Mozihen\AiBot\baimao.log -Tail 50 -Wait
 ```
 
@@ -148,5 +152,5 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 
 ### 常用排查接口
 - `GET /api/health`：查看音频输出设备、CPU 语音引擎与 Strata 大模型连通状态
-- `GET /api/dialogues?limit=30`：查看最近 30 条完整语音/文字问答记录、路由方式与延迟
+- `GET /api/dialogues?limit=30&speaker=adult&route=llm&q=天气`：查看最近问答记录，支持按说话人（`adult` / `toddler` / `unknown`）、路由（`llm` / `fast:datetime` 等）和关键词筛选；每条包含模型、兜底标记、工具结果与耗时
 - `GET /api/audio/devices`：列出 Windows 全部音频输入/输出设备及 HFP 降级告警标记

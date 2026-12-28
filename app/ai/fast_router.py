@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
+from app.ai.time_context import format_date_reply, format_time_reply
 from app.media.pinyin_utils import clean_text, match_toddler_utterance, match_track_by_query
 
 _STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
@@ -52,6 +54,25 @@ _ANIMAL_SFX_RE = re.compile(
 _RECITE_RE = re.compile(r"(?:(?:念|背|读)(?:一[首遍下])?|朗诵)(.+)")
 _PLAY_RE = re.compile(r"(?:播放|放一[首段个]|放个|放|听一[首段个]|我想听|我要听|给宝宝放|给宝宝听|来一[首段个])(.+)")
 
+# Local clock / calendar questions (answered instantly with 0 LLM calls)
+_ASK_TIME_RE = re.compile(
+    r"^(?:请问)?(?:现在|当前|目前)(?:是)?(?:几点(?:了|钟)?|什么时间(?:了)?|啥时间)(?:了|呢|啊|呀)?$"
+)
+_ASK_DATE_RE = re.compile(
+    r"^(?:请问)?(?:(今天|今日|明天|明日|后天|昨天|昨日|前天)(?:是)?)?"
+    r"(?:几月几[号日]|几号|星期几|周几|礼拜几|什么日子|哪一天|日期)(?:了|呢|啊|呀)?$"
+)
+_DAY_PREFIX_OFFSETS = {
+    "今天": 0,
+    "今日": 0,
+    "明天": 1,
+    "明日": 1,
+    "后天": 2,
+    "昨天": -1,
+    "昨日": -1,
+    "前天": -2,
+}
+
 
 @dataclass(slots=True)
 class FastAction:
@@ -64,6 +85,7 @@ class FastAction:
     # - "play_track": params={"track": dict, "prefer_mode": "auto"|"audio"|"tts"}
     # - "search_online": params={"query": str, "category": "song"|"poem"|"story"}
     # - "toddler_utterance": params={"track": dict, "matched_snippet": str, "score": float}
+    # - "datetime": params={"reply": str}
     params: dict[str, Any] = field(default_factory=dict)
 
 
@@ -97,6 +119,7 @@ def route_fast_path(
     animal_game_awaiting: bool = False,
     match_animal_fn: Any = None,
     speaker_kind: str = "unknown",  # "adult" | "toddler" | "unknown"
+    now: datetime | None = None,
 ) -> FastAction | None:
     """Attempt to resolve unambiguous local commands without hitting the LLM.
 
@@ -114,6 +137,19 @@ def route_fast_path(
 
     if is_recording:
         return None
+
+    # 1.2 Local date / weekday / clock questions (instant, no LLM)
+    clock_now = now or datetime.now()
+    if _ASK_TIME_RE.match(cleaned):
+        return FastAction(kind="datetime", params={"reply": format_time_reply(clock_now)})
+    ask_date = _ASK_DATE_RE.match(cleaned)
+    if ask_date:
+        day_word = ask_date.group(1) or "今天"
+        offset = _DAY_PREFIX_OFFSETS.get(day_word, 0)
+        return FastAction(
+            kind="datetime",
+            params={"reply": format_date_reply(clock_now, offset_days=offset)},
+        )
 
     # 1.5 Simple Guess-the-Animal sequence (plays 2-3 random animals with 5s pause, no answer waiting)
     if _START_ANIMAL_GAME_RE.search(cleaned):

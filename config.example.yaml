@@ -36,10 +36,25 @@ llm:
   model: "auto"
   # 关闭思考链（避免 35B-A3B 生成大段 <think> 拉高延迟）
   disable_thinking: true
-  # 28s 超时兜底：兼顾 Strata 闲置后冷启动加载与完整回答
+  # 单次模型请求超时兜底：兼顾 Strata 闲置后冷启动加载与完整回答
   timeout_sec: 28.0
   max_tokens: 320
   temperature: 0.6
+  # 多轮记忆：按大人/宝宝隔离读取最近对话日志（0 关闭）
+  history_turns: 3
+  history_max_age_hours: 24
+  # Agent 工具循环：单次问答最多调用工具轮数，超限后强制模型直接口播回答
+  tool_max_rounds: 3
+  # 整个 Agent 循环（含搜索/天气）的总超时
+  agent_timeout_sec: 45.0
+  # 天气/搜索 HTTP 超时
+  search_timeout_sec: 8.0
+  # 未指定城市时的默认天气城市
+  default_city: "上海"
+  # 联网搜索：auto（DuckDuckGo 优先，失败自动切 Bing；配 tavily_api_key 时优先 Tavily）
+  web_search_enabled: true
+  search_provider: "auto"
+  tavily_api_key: ""
 
 voice_models:
   # KWS / VAD / SenseVoice ASR 纯 CPU 运行；TTS 使用本地 Qwen3-TTS-12Hz-0.6B-CustomVoice（约 1.4G 显存或 CPU）

@@ -34,6 +34,9 @@ class _SpyLLM:
         *,
         context_hint: str = "",
         speaker_hint: str = "",
+        speaker_kind: str = "",
+        history: list[dict] | None = None,
+        tool_executor: object = None,
     ) -> LLMResponse:
         self.calls.append(user_text)
         return LLMResponse(reply_text="我在呢，请问有什么可以帮您？")

@@ -54,6 +54,9 @@ class _FakeLLM:
         *,
         context_hint: str = "",
         speaker_hint: str = "",
+        speaker_kind: str = "",
+        history: list[dict] | None = None,
+        tool_executor: object = None,
     ) -> LLMResponse:
         self.call_count += 1
         return LLMResponse(reply_text="我在呢！")

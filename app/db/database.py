@@ -87,10 +87,15 @@ CREATE TABLE IF NOT EXISTS app_settings (
 CREATE TABLE IF NOT EXISTS dialogue_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT NOT NULL DEFAULT 'ptt',
+    speaker_kind TEXT NOT NULL DEFAULT '',
     transcript TEXT NOT NULL DEFAULT '',
     route TEXT NOT NULL DEFAULT '',
     reply_text TEXT NOT NULL DEFAULT '',
     tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    model_id TEXT NOT NULL DEFAULT '',
+    used_fallback INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
     latency_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
@@ -98,12 +103,40 @@ CREATE TABLE IF NOT EXISTS dialogue_logs (
 CREATE INDEX IF NOT EXISTS idx_dialogue_logs_created_at ON dialogue_logs(created_at);
 """
 
+_DIALOGUE_LOG_COLUMNS = {
+    "speaker_kind": "TEXT NOT NULL DEFAULT ''",
+    "model_id": "TEXT NOT NULL DEFAULT ''",
+    "used_fallback": "INTEGER NOT NULL DEFAULT 0",
+    "error": "TEXT NOT NULL DEFAULT ''",
+    "meta_json": "TEXT NOT NULL DEFAULT '{}'",
+}
+
+
+async def _ensure_dialogue_log_columns(db: aiosqlite.Connection) -> None:
+    """Idempotently migrate existing databases created before agent trace columns were added."""
+    cur = await db.execute("PRAGMA table_info(dialogue_logs)")
+    existing = {row[1] for row in await cur.fetchall()}
+    for column, ddl in _DIALOGUE_LOG_COLUMNS.items():
+        if column not in existing:
+            await db.execute(f"ALTER TABLE dialogue_logs ADD COLUMN {column} {ddl}")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dialogue_logs_speaker ON dialogue_logs(speaker_kind)"
+    )
+    await db.execute(
+        """
+        UPDATE dialogue_logs
+        SET speaker_kind = substr(source, instr(source, ':') + 1)
+        WHERE speaker_kind = '' AND instr(source, ':') > 0
+        """
+    )
+
 
 async def init_database(db_path: Path, seed_poems: bool = True) -> None:
     """Create schema, default weekly playlist, and initial 20 toddler poems if absent."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(db_path) as db:
         await db.executescript(SCHEMA_SQL)
+        await _ensure_dialogue_log_columns(db)
         # Ensure default weekly rotation playlist exists
         await db.execute(
             """

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,30 @@ logging.basicConfig(
 logger = logging.getLogger("baimao")
 
 
+def _configure_file_logging(cfg: AppConfig) -> None:
+    """Mirror backend logs into data/logs/baimao.log for post-hoc QA of dialogue improvements."""
+    try:
+        log_dir = cfg.data_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = (log_dir / "baimao.log").resolve()
+        root = logging.getLogger()
+        for handler in root.handlers:
+            base = getattr(handler, "baseFilename", "")
+            if isinstance(handler, RotatingFileHandler) and base and Path(base).resolve() == log_file:
+                return
+        handler = RotatingFileHandler(
+            log_file,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        root.addHandler(handler)
+    except Exception as exc:
+        logger.warning("Failed to configure file logging: %s", exc)
+
+
 def create_app(
     config: AppConfig | None = None,
     *,
@@ -41,6 +66,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        _configure_file_logging(runtime.config)
         await runtime.startup()
         lan_ip = detect_lan_ip()
         logger.info("BaiMao ready! LAN URL: http://%s:%d", lan_ip, cfg.server.port)

@@ -114,7 +114,18 @@ async def get_stats_summary(request: Request, days: int = 7) -> dict[str, Any]:
 
 
 @router.get("/dialogues")
-async def list_recent_dialogues(request: Request, limit: int = 50) -> dict[str, Any]:
+async def list_recent_dialogues(
+    request: Request,
+    limit: int = 50,
+    speaker: str | None = None,
+    route: str | None = None,
+    q: str | None = None,
+) -> dict[str, Any]:
     rt = request.app.state.runtime
-    items = await rt.repo.list_dialogues(limit=limit)
+    items = await rt.repo.list_dialogues(
+        limit=limit,
+        speaker_kind=(speaker or "").strip() or None,
+        route=(route or "").strip() or None,
+        search=(q or "").strip() or None,
+    )
     return {"dialogues": items, "count": len(items)}

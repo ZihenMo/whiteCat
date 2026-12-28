@@ -45,6 +45,15 @@ class LLMConfig(BaseModel):
     timeout_sec: float = Field(default=28.0, ge=1.0, le=60.0)
     max_tokens: int = Field(default=320, ge=64, le=1024)
     temperature: float = Field(default=0.6, ge=0.0, le=1.5)
+    history_turns: int = Field(default=3, ge=0, le=10)
+    history_max_age_hours: int = Field(default=24, ge=1, le=168)
+    tool_max_rounds: int = Field(default=3, ge=0, le=6)
+    agent_timeout_sec: float = Field(default=45.0, ge=5.0, le=120.0)
+    search_timeout_sec: float = Field(default=8.0, ge=2.0, le=20.0)
+    default_city: str = "上海"
+    web_search_enabled: bool = True
+    search_provider: str = "auto"
+    tavily_api_key: str = ""
 
 
 class VoiceModelsConfig(BaseModel):

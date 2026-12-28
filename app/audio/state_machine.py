@@ -13,10 +13,12 @@ from typing import Any, Awaitable, Callable
 
 import numpy as np
 
+from app.ai.agent_tools import fetch_weather, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
 from app.ai.fast_router import FastAction, route_fast_path
 from app.ai.llm import LMStudioClient
 from app.ai.speaker_age import SpeakerProfile, classify_speaker
+from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
 from app.audio.chimes import apply_cosine_fades, generate_cue
 from app.audio.player import AudioPlayer, _resample_linear
@@ -709,10 +711,12 @@ class InteractionStateMachine:
             logger.info("[ROUTE=fast] action=%s speaker=%s latency=%dms", fast.kind, speaker.kind, latency_ms)
             await self.repo.log_dialogue(
                 source=f"{source}:{speaker.kind}",
+                speaker_kind=speaker.kind,
                 transcript=transcript,
                 route=f"fast:{fast.kind}",
                 reply_text=str(res.get("reply") or res.get("title") or res.get("action") or ""),
                 latency_ms=latency_ms,
+                meta={"action": fast.kind},
             )
             return res
 
@@ -725,43 +729,80 @@ class InteractionStateMachine:
         else:
             speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
 
-        llm_resp = await self.llm.chat_with_tools(transcript, speaker_hint=speaker_hint)
-        latency_ms = int((time.monotonic() - started_at) * 1000)
-        logger.info(
-            "[ROUTE=llm] speaker=%s model=%s fallback=%s tools=%s reply=%r latency=%dms",
-            speaker.kind,
-            llm_resp.model_id,
-            llm_resp.used_fallback,
-            [c.name for c in llm_resp.tool_calls],
-            llm_resp.reply_text,
-            latency_ms,
-        )
+        history: list[dict[str, Any]] = []
+        if self.config.llm.history_turns > 0:
+            history = await self.repo.list_dialogue_history(
+                speaker_kind=speaker.kind,
+                limit_turns=self.config.llm.history_turns,
+                max_age_hours=self.config.llm.history_max_age_hours,
+            )
 
-        tool_results: list[dict[str, Any]] = []
-        for call in llm_resp.tool_calls:
-            res = await self._execute_llm_tool(
-                call.name,
-                call.arguments,
+        async def _tool_executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return await self._execute_llm_tool(
+                name,
+                args,
                 transcript=transcript,
                 raw_pcm=raw_pcm,
                 sample_rate=sample_rate,
                 speaker=speaker,
             )
-            tool_results.append({"tool": call.name, "result": res})
+
+        llm_resp = await self.llm.chat_with_tools(
+            transcript,
+            speaker_hint=speaker_hint,
+            speaker_kind=speaker.kind,
+            history=history,
+            tool_executor=_tool_executor,
+        )
+        latency_ms = int((time.monotonic() - started_at) * 1000)
+        tool_calls_log = [
+            {
+                "name": c.name,
+                "arguments": c.arguments,
+                "result": c.result,
+                "round": c.round_index,
+                "elapsed_ms": c.elapsed_ms,
+            }
+            for c in llm_resp.tool_calls
+        ]
+        logger.info(
+            "[ROUTE=llm] speaker=%s model=%s fallback=%s rounds=%s history=%d tools=%s reply=%r latency=%dms",
+            speaker.kind,
+            llm_resp.model_id,
+            llm_resp.used_fallback,
+            llm_resp.tool_rounds,
+            llm_resp.history_turns,
+            [c.name for c in llm_resp.tool_calls],
+            llm_resp.reply_text,
+            latency_ms,
+        )
 
         if llm_resp.reply_text:
             await self.speak(llm_resp.reply_text)
-        elif not tool_results:
+        elif not llm_resp.tool_calls:
             await self._set_state("IDLE")
 
         await self.repo.log_dialogue(
             source=f"{source}:{speaker.kind}",
+            speaker_kind=speaker.kind,
             transcript=transcript,
             route="llm",
             reply_text=llm_resp.reply_text,
-            tool_calls=[{"name": c.name, "arguments": c.arguments} for c in llm_resp.tool_calls],
+            tool_calls=tool_calls_log,
             latency_ms=latency_ms,
+            model_id=llm_resp.model_id,
+            used_fallback=llm_resp.used_fallback,
+            error=llm_resp.error,
+            meta={
+                "history_turns": llm_resp.history_turns,
+                "tool_rounds": llm_resp.tool_rounds,
+                "source": source,
+            },
         )
+        tool_results = [
+            {"tool": c.name, "arguments": c.arguments, "result": c.result}
+            for c in llm_resp.tool_calls
+        ]
         return {
             "route": "llm",
             "speaker": speaker.kind,
@@ -806,6 +847,12 @@ class InteractionStateMachine:
                 announce=True,
             )
             return {"route": "fast", "action": kind, **res}
+
+        if kind == "datetime":
+            reply = str(params.get("reply") or "")
+            if reply:
+                await self.speak(reply)
+            return {"route": "fast", "action": kind, "reply": reply}
 
         if kind == "playback_control":
             act = params["action"]
@@ -995,5 +1042,54 @@ class InteractionStateMachine:
 
         if name == "start_animal_game":
             return await self.start_animal_game()
+
+        if name == "get_weather":
+            city = str(args.get("city") or "").strip()
+            days = args.get("days", 1)
+            return await fetch_weather(
+                city,
+                default_city=self.config.llm.default_city,
+                days=days,
+                timeout=self.config.llm.search_timeout_sec,
+            )
+
+        if name == "web_search":
+            if not self.config.llm.web_search_enabled:
+                return {"ok": False, "error": "web_search_disabled"}
+            return await web_search(
+                str(args.get("query") or ""),
+                max_results=args.get("max_results", 4),
+                provider=self.config.llm.search_provider,
+                tavily_api_key=self.config.llm.tavily_api_key,
+                timeout=self.config.llm.search_timeout_sec,
+            )
+
+        if name == "get_local_status":
+            snap = self.player.snapshot
+            track = snap.current_track or {}
+            weekly = await self.repo.get_weekly_playlist()
+            stats = await self.repo.get_stats_summary(days=1)
+            return {
+                "ok": True,
+                "now": format_now_for_prompt(),
+                "playback": {
+                    "status": snap.status,
+                    "mode": snap.mode,
+                    "current_title": str(track.get("title") or ""),
+                    "current_category": str(track.get("category") or ""),
+                    "queue_length": len(snap.queue),
+                    "repeat_mode": snap.repeat_mode,
+                    "volume": round(self.player.volume, 2),
+                },
+                "weekly_playlist": {
+                    "count": len(weekly),
+                    "titles": [str(t.get("title") or "") for t in weekly[:30]],
+                },
+                "today": {
+                    "effective_plays": int(stats.get("recent_effective_plays") or 0),
+                    "listened_minutes": float(stats.get("recent_listened_minutes") or 0.0),
+                    "toddler_moments": int(stats.get("recent_moments") or 0),
+                },
+            }
 
         return {"ok": False, "reason": f"unknown_tool:{name}"}
