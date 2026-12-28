@@ -1,0 +1,147 @@
+# 白猫（BaiMao）· 无屏纯本地家庭 AI 语音伴侣
+
+为 2 岁左右宝宝与家庭日常打造的**无屏幕护眼、纯内网闭环、低延迟**家庭 AI 语音系统（Windows PC Python 一体化后端 + 移动端优先 PWA）。
+
+> **设计理念**：“白猫”只是默认唤醒词和助手名称（不做幼稚角色扮演）。家里大人可以直接正常提问育儿/常识/百科问题，宝宝则享有温和的磨耳朵固定歌单、慢速古诗朗诵、B站儿童音频缓存与奶声奶气成长留声机。
+
+---
+
+## 核心特性（v1.0）
+
+- **音频物理隔离（防蓝牙 HFP 降级）**：
+  - 输出锁死 `JBL Pulse 3` 立体声（Windows WASAPI 44.1kHz A2DP），绝不调用蓝牙内置麦克风；
+  - 全局单声道硬件互斥锁：任何新交互或打断都会**彻底停止**上一段播放，杜绝多声音叠加；
+  - 默认**不循环、不列表循环**，除非明确语音指令（“单曲循环 / 列表循环”）或手动切换。
+- **全 CPU 零显存语音栈 + 复用已部署大模型（与 OpenCode 和平共存）**：
+  - **0 显存语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD）+ `SenseVoice-Small` ASR（~140ms）+ `Matcha` 离线中文神经 TTS（~156ms）**全部跑在 CPU + 内存**，不占用 RTX 4080 Super 显存；
+  - **本地快车道护缓存**：播控、本周磨耳朵、直接点播、宝宝背诗识别与录音开关零 LLM 调用，**不冲掉 OpenCode 的 KV Cache**；
+  - **大人 & 宝宝双模式问答**：直接复用 Windows PC 上通过 **Strata**（或 LM Studio）部署的 `Qwen4-35B-A3b`（关闭 `<think>` 思考链，热态 Tool Calling 约 470ms），大人正常提问给出自然清晰的口语回答，宝宝互动则温和简短。
+- **2 岁磨耳朵固定歌单与成长留声机**：
+  - 预置 20 首 2 岁启蒙古诗与默认 6 首“本周主听清单”；
+  - 古诗支持**真人音频优先 + 慢速语音朗读兜底**（朗诵比正常语速慢 20%，含自然句间停顿、余弦淡入淡出与轻柔起止提示音）；
+  - 自动统计有效听学次数；宝宝主动开口念出诗句（如“鹅鹅鹅”）时自动匹配曲目、记录里程碑并顺手保存这段 WAV 原声；支持语音或按钮手录宝宝语音。
+- **本地 + B站儿童向安全检索与响度标准化缓存**：
+  - 点播优先本地拼音模糊匹配（容错平翘舌/鼻边音及儿童口齿）；
+  - 未命中自动调用 B站检索并过滤鬼畜/电音/串烧/超长合集，按曲目相关性强加权，经 `yt-dlp` 下载与 `ffmpeg loudnorm (-16 LUFS)` 统一响度后永久落盘，二次点播纯离线秒播；
+  - 播放器内置**护耳硬音量上限**（默认 70%）。
+- **移动端优先 PWA（免 iOS 签名过期）**：
+  - 首页居中**超大圆形语音按钮** + 实时声波律动动效，长按录入、松开立即执行；
+  - 一键开启首页**免提唤醒“白猫白猫”**（唤醒时响起轻柔叮咚提示音 + 界面光环闪烁）或**旧手机纯黑防烧屏收音底座模式**；
+  - 文字输入默认隐藏，点击 `⌨️ 文字输入` 按需展开；电脑端同网址直接支持拖拽批量上传 MP3。
+
+---
+
+## 目录结构
+
+```text
+AiBot/
+├── pyproject.toml                  # Python 3.11+ 依赖与 pytest/ruff 配置
+├── config.example.yaml             # 完整配置模板（复制到 config.yaml 生效）
+├── app/
+│   ├── main.py                     # FastAPI 入口，支持 HTTP(8686) + HTTPS(8443) 双栈同时监听
+│   ├── config.py                   # Pydantic 配置模型与环境变量覆盖
+│   ├── runtime.py                  # 运行时装配、持久化设置热更新、WebSocket 广播
+│   ├── db/                         # SQLite 异步仓储（tracks/playlists/play_logs/toddler_moments/dialogue_logs）
+│   ├── audio/                      # 单声道音频播放引擎、合成提示音、统一输入管线与状态机
+│   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice/TTS、本地快车道、Strata/LM Studio 客户端
+│   ├── media/                      # 拼音与诗句模糊匹配、本地曲库扫描、B站安全检索与响度标准化缓存
+│   ├── api/                        # REST 路由与 /ws/client 双向音频/事件通道
+│   └── web/                        # 移动端优先 PWA（原生 ES Modules，零 Node 构建依赖）
+├── scripts/
+│   ├── setup_lan_https.py          # 一键生成支持 hostname.local + 局域网 IP 的自签 Root CA 与 TLS 证书
+│   ├── download_models.py          # 下载 4 套零显存 CPU 语音模型（VAD / KWS / SenseVoice / Matcha）
+│   ├── deploy_windows.sh           # 从 macOS 通过 SSH 同步代码至 Windows PC
+│   ├── start_baimao_http.bat       # Windows 手动启动脚本（双栈 / HTTP）
+│   └── start_baimao_https.bat      # Windows 仅 HTTPS 启动脚本
+└── tests/                          # pytest 单元测试与 FastAPI/WS 集成测试
+```
+
+---
+
+## 快速安装与启动
+
+### 1. 创建 Python 3.11 环境并安装依赖
+
+```bash
+# macOS (开发 / 跑测试)
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python -e ".[voice,dev]"
+
+# Windows PC (生产，推荐使用 uv)
+uv venv --python 3.11 .venv
+uv pip install --python .venv\Scripts\python.exe -e ".[voice,dev]"
+```
+
+### 2. 配置 `config.yaml`
+
+复制 `config.example.yaml` 为 `config.yaml`（已被 `.gitignore` 忽略，避免泄露本地 API Key），填入你的本地大模型地址（例如 Strata `http://127.0.0.1:47832/v1` 或 LM Studio `http://127.0.0.1:1234/v1`）、`api_key` 与 `model`（或填 `"auto"` 自动探测）。
+
+### 3. 下载零显存 CPU 语音模型（首次）
+
+```bash
+python scripts/download_models.py
+# 如需走代理：python scripts/download_models.py --proxy http://127.0.0.1:7897
+```
+
+仅下载 4 个纯 CPU 语音小模型到 `models/`（`silero_vad.onnx`、`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`、`SenseVoice-Small`、`matcha-icefall-zh-baker + vocos`），不会下载或干扰你已有的大语言模型。
+
+### 4. 生成局域网 HTTPS 证书（解锁 iPhone Safari 麦克风）
+
+iOS Safari 仅允许在 HTTPS 下调用网页麦克风。运行一次证书脚本（默认自动包含本机 `hostname.local` 及局域网 IP，且二次执行自动复用已有 Root CA）：
+
+```bash
+python scripts/setup_lan_https.py --ip 192.168.1.10
+```
+
+### 5. 启动服务（自动双栈监听 HTTP 8686 + HTTPS 8443）
+
+```bash
+python -m app.main
+```
+
+首次配置 iPhone（仅需做一次，永久免签名离线有效）：
+1. iPhone Safari 打开 `http://win-desk.local:8686/api/certs/root-ca` 下载并安装描述文件 **BaiMao Local Root CA**；
+2. 到 iPhone **设置 → 通用 → 关于本机 → 证书信任设置**，开启 **BaiMao Local Root CA** 完全信任；
+3. Safari 打开 **`https://win-desk.local:8443`**，点底部“分享 → **添加到主屏幕**”即可像原生 App 一样使用！
+
+---
+
+## Windows PC 运维与防踩坑指南
+
+### 1. 锁死 JBL Pulse 3 高音质 A2DP 立体声
+- 打开 Windows **声音设置 → 更多声音设置 → 录制**；
+- 右键禁用 `JBL Pulse 3 Hands-Free AG Audio`；
+- 在白猫「设置」页将输出设备选为 `扬声器 (2- JBL Pulse 3)`（`Windows WASAPI` 立体声，后端已自动过滤 Hands-Free 并重采样适配 44.1kHz）。
+
+### 2. RDP 远程调试音频设置
+使用 Mac Microsoft Remote Desktop / Windows App 连接 `winpc` 时，请在连接配置中将 **Audio（音频）** 设为 **“在远程电脑上播放（Play on the remote PC）”**，防止 RDP 劫持声卡为 `Remote Audio`。
+
+### 3. Windows 防火墙与交互式后台常驻任务
+```powershell
+# 放行局域网端口
+New-NetFirewallRule -DisplayName "BaiMao Companion" -Direction Inbound -Protocol TCP -LocalPort 8686,8443 -Action Allow
+
+# 通过交互式计划任务在桌面会话常驻启动（确保 WASAPI/蓝牙音箱可用且 SSH 断开不退出）
+schtasks /Run /TN "BaiMaoCompanion"
+
+# 查看实时日志
+Get-Content C:\Users\Mozihen\AiBot\baimao.log -Tail 50 -Wait
+```
+
+---
+
+## 开发调试与测试
+
+```bash
+# 代码规范检查与全套自动化测试
+.venv/bin/ruff check app tests scripts
+.venv/bin/pytest -v
+
+# 从 macOS 一键同步源码至 Windows PC
+bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
+```
+
+### 常用排查接口
+- `GET /api/health`：查看音频输出设备、CPU 语音引擎与 Strata 大模型连通状态
+- `GET /api/dialogues?limit=30`：查看最近 30 条完整语音/文字问答记录、路由方式与延迟
+- `GET /api/audio/devices`：列出 Windows 全部音频输入/输出设备及 HFP 降级告警标记

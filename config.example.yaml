@@ -1,0 +1,71 @@
+# 白猫（BaiMao）无屏纯本地儿童 AI 语音伴侣配置文件
+# 复制为 config.yaml 后按需修改；部分高频项也可直接在 Web 设置页修改并持久化。
+
+server:
+  host: "0.0.0.0"
+  port: 8686
+  https_port: 8443
+  ssl_certfile: ""   # 例如 "certs/lan.crt"，由 scripts/setup_lan_https.py 生成
+  ssl_keyfile: ""    # 例如 "certs/lan.key"
+
+companion:
+  role_name: "白猫"
+  wake_word: "白猫白猫"
+  child_name: "宝宝"
+  child_age_months: 24
+  auto_save_utterance_clips: true
+  max_reply_sentences: 2
+
+audio:
+  # 输出设备关键词匹配（Windows 上填 "JBL Pulse 3" 锁定 A2DP 立体声，留空则用系统默认）
+  output_device_name: "JBL Pulse 3"
+  # PC 端本地 2.4G 无线麦关键词（开发期未接可留空或设为 disabled）
+  input_device_name: ""
+  enable_local_mic: false
+  # 护耳硬音量上限 (0.1 ~ 1.0)，任何播控都无法超过此安全阈值
+  max_volume_cap: 0.70
+  default_volume: 0.50
+  echo_cooldown_ms: 300
+  sample_rate: 16000
+
+llm:
+  # 直接复用 Windows PC 上已部署给 OpenCode 的本地 OpenAI 兼容服务（如 Strata / LM Studio）
+  base_url: "http://127.0.0.1:47832/v1"
+  api_key: "replace-with-your-local-api-key"
+  # 留空 "auto" 将自动探测当前已加载模型（如 qwen4-35b-a3b-ud-iq4_xs）；也可手填模型 ID
+  model: "auto"
+  # 关闭思考链（避免 35B-A3B 生成大段 <think> 拉高延迟）
+  disable_thinking: true
+  # 15s 超时兜底：兼顾 Strata 冷启动加载与完整回答
+  timeout_sec: 15.0
+  max_tokens: 320
+  temperature: 0.6
+
+voice_models:
+  # 纯 CPU 运行，0 显存占用，与 4080 Super 上的 Qwen4-35B-A3b 零争抢
+  models_dir: "models"
+  num_threads: 4
+  kws_model_dir: "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
+  vad_model_path: "models/silero_vad.onnx"
+  asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+  # TTS 引擎选择: "sherpa" (默认0显存CPU离线) | "cosyvoice" (可选克隆声线) | "system" (开发兜底)
+  tts_engine: "sherpa"
+  sherpa_tts_model_dir: "models/matcha-icefall-zh-baker"
+  sherpa_tts_vocoder: "models/vocos-22khz-univ.onnx"
+  sherpa_tts_speed: 0.95
+  # 朗诵古诗比正常语速慢 20%
+  poem_speed_ratio: 0.80
+  # 可选：CosyVoice2 本地流式服务地址（需克隆家长声线时启用）
+  cosyvoice_base_url: "http://127.0.0.1:50000"
+  cosyvoice_ref_audio: "data/assets/voice_ref/parent_ref.wav"
+  cosyvoice_ref_text: ""
+
+media:
+  data_dir: "data"
+  enable_bilibili_search: true
+  # 响度标准化目标（LUFS），消除 B站视频音量忽大忽小
+  target_lufs: -16.0
+  min_duration_sec: 15
+  max_duration_sec: 900
+  effective_listen_ratio: 0.50
+  effective_listen_min_sec: 15.0

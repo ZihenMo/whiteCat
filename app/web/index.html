@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="白猫" />
+  <meta name="theme-color" content="#FCF9F3" />
+  <title>白猫 · 宝宝磨耳朵语音伴侣</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="stylesheet" href="/static/styles/main.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <img src="/static/icon.svg" alt="白猫" class="brand-logo" />
+        <div>
+          <h1 id="brand-title">白猫伴侣</h1>
+          <div class="subtitle" id="output-device-label">连接中...</div>
+        </div>
+      </div>
+      <div class="status-group">
+        <span id="ws-dot" class="ws-dot offline" title="实时连接状态"></span>
+        <span id="state-pill" class="state-pill">待命</span>
+      </div>
+    </header>
+
+    <main id="view-container" class="view-container"></main>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button class="nav-btn active" data-tab="home">
+        <span class="nav-icon">🎵</span>
+        <span>遥控台</span>
+      </button>
+      <button class="nav-btn" data-tab="library">
+        <span class="nav-icon">📚</span>
+        <span>磨耳朵</span>
+      </button>
+      <button class="nav-btn" data-tab="moments">
+        <span class="nav-icon">🎙️</span>
+        <span>留声机</span>
+      </button>
+      <button class="nav-btn" data-tab="settings">
+        <span class="nav-icon">⚙️</span>
+        <span>设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Full-screen pitch-black standby mic dock mode for spare phones -->
+  <div id="dock-overlay" class="dock-overlay hidden">
+    <div class="dock-content">
+      <div class="dock-pulse" id="dock-pulse"></div>
+      <div class="dock-title" id="dock-status">白猫监听中</div>
+      <div class="dock-hint" id="dock-hint">喊“白猫白猫”唤醒 · 双击屏幕退出底座模式</div>
+      <div class="dock-transcript" id="dock-transcript"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

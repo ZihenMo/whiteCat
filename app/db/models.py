@@ -1,0 +1,626 @@
+"""Async SQLite repository for BaiMao tracks, weekly playlist, logs, moments, and settings."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from app.media.pinyin_utils import build_pinyin_index
+
+
+def _row_to_dict(row: aiosqlite.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+class Repository:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    def _connect(self) -> aiosqlite.Connection:
+        return aiosqlite.connect(self.db_path)
+
+    # ------------------------------------------------------------------
+    # Tracks
+    # ------------------------------------------------------------------
+
+    async def list_tracks(
+        self,
+        *,
+        category: str | None = None,
+        include_blacklisted: bool = False,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if not include_blacklisted:
+            clauses.append("t.is_blacklisted = 0")
+        if category:
+            clauses.append("t.category = ?")
+            params.append(category)
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append("(t.title LIKE ? OR t.pinyin LIKE ? OR t.lyrics_text LIKE ? OR t.author LIKE ?)")
+            params.extend([like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT t.*,
+                   EXISTS(
+                       SELECT 1 FROM playlist_items pi
+                       JOIN playlists p ON p.id = pi.playlist_id
+                       WHERE p.slug = 'weekly_rotation' AND pi.track_id = t.id
+                   ) AS in_weekly
+            FROM tracks t
+            {where_sql}
+            ORDER BY in_weekly DESC, t.play_count DESC, t.id ASC
+        """
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(sql, params)
+            rows = await cur.fetchall()
+            result = []
+            for r in rows:
+                item = dict(r)
+                item["is_blacklisted"] = bool(item["is_blacklisted"])
+                item["in_weekly"] = bool(item["in_weekly"])
+                result.append(item)
+            return result
+
+    async def get_track(self, track_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT t.*,
+                       EXISTS(
+                           SELECT 1 FROM playlist_items pi
+                           JOIN playlists p ON p.id = pi.playlist_id
+                           WHERE p.slug = 'weekly_rotation' AND pi.track_id = t.id
+                       ) AS in_weekly
+                FROM tracks t
+                WHERE t.id = ?
+                """,
+                (track_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["is_blacklisted"] = bool(item["is_blacklisted"])
+            item["in_weekly"] = bool(item["in_weekly"])
+            return item
+
+    async def find_track_by_audio_path(self, audio_path: str) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM tracks WHERE audio_path = ?", (audio_path,))
+            return _row_to_dict(await cur.fetchone())
+
+    async def find_track_by_source_url(self, source_url: str) -> dict[str, Any] | None:
+        if not source_url:
+            return None
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM tracks WHERE source_url = ?", (source_url,))
+            return _row_to_dict(await cur.fetchone())
+
+    async def create_track(
+        self,
+        *,
+        title: str,
+        category: str = "song",
+        author: str = "",
+        lyrics_text: str = "",
+        imagery_note: str = "",
+        audio_path: str | None = None,
+        duration_sec: float = 0.0,
+        source_type: str = "local",
+        source_url: str = "",
+        add_to_weekly: bool = False,
+    ) -> dict[str, Any]:
+        pinyin = build_pinyin_index(title, lyrics_text)
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO tracks (
+                    title, pinyin, category, author, lyrics_text, imagery_note,
+                    audio_path, duration_sec, source_type, source_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title.strip(),
+                    pinyin,
+                    category,
+                    author.strip(),
+                    lyrics_text.strip(),
+                    imagery_note.strip(),
+                    audio_path,
+                    float(duration_sec),
+                    source_type,
+                    source_url.strip(),
+                ),
+            )
+            track_id = int(cur.lastrowid)
+            if add_to_weekly:
+                await self._add_to_weekly_conn(db, track_id)
+            await db.commit()
+        created = await self.get_track(track_id)
+        assert created is not None
+        return created
+
+    async def update_track(self, track_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        existing = await self.get_track(track_id)
+        if existing is None:
+            return None
+
+        allowed = {
+            "title",
+            "category",
+            "author",
+            "lyrics_text",
+            "imagery_note",
+            "audio_path",
+            "duration_sec",
+            "source_type",
+            "source_url",
+            "is_blacklisted",
+        }
+        fields: dict[str, Any] = {k: v for k, v in updates.items() if k in allowed}
+        if not fields:
+            return existing
+
+        if "is_blacklisted" in fields:
+            fields["is_blacklisted"] = 1 if fields["is_blacklisted"] else 0
+
+        if "title" in fields or "lyrics_text" in fields:
+            new_title = fields.get("title", existing["title"])
+            new_lyrics = fields.get("lyrics_text", existing["lyrics_text"])
+            fields["pinyin"] = build_pinyin_index(new_title, new_lyrics)
+
+        set_sql = ", ".join(f"{k} = ?" for k in fields)
+        params = list(fields.values()) + [track_id]
+        async with self._connect() as db:
+            await db.execute(f"UPDATE tracks SET {set_sql} WHERE id = ?", params)
+            if fields.get("is_blacklisted") == 1:
+                await db.execute("DELETE FROM playlist_items WHERE track_id = ?", (track_id,))
+            await db.commit()
+        return await self.get_track(track_id)
+
+    async def delete_track(self, track_id: int) -> bool:
+        async with self._connect() as db:
+            cur = await db.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Weekly Ear-Training Rotation Playlist
+    # ------------------------------------------------------------------
+
+    async def _add_to_weekly_conn(self, db: aiosqlite.Connection, track_id: int) -> None:
+        cur = await db.execute("SELECT id FROM playlists WHERE slug = 'weekly_rotation'")
+        row = await cur.fetchone()
+        if not row:
+            return
+        playlist_id = row[0]
+        pos_cur = await db.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?",
+            (playlist_id,),
+        )
+        pos_row = await pos_cur.fetchone()
+        next_pos = pos_row[0] if pos_row else 0
+        await db.execute(
+            "INSERT OR IGNORE INTO playlist_items (playlist_id, track_id, position) VALUES (?, ?, ?)",
+            (playlist_id, track_id, next_pos),
+        )
+
+    async def get_weekly_playlist(self) -> list[dict[str, Any]]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT t.*, pi.position, 1 AS in_weekly
+                FROM playlist_items pi
+                JOIN playlists p ON p.id = pi.playlist_id
+                JOIN tracks t ON t.id = pi.track_id
+                WHERE p.slug = 'weekly_rotation' AND t.is_blacklisted = 0
+                ORDER BY pi.position ASC, pi.id ASC
+                """
+            )
+            rows = await cur.fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["is_blacklisted"] = bool(item["is_blacklisted"])
+                item["in_weekly"] = True
+                out.append(item)
+            return out
+
+    async def set_weekly_playlist(self, track_ids: list[int]) -> list[dict[str, Any]]:
+        deduped: list[int] = []
+        seen: set[int] = set()
+        for tid in track_ids:
+            if tid not in seen:
+                deduped.append(tid)
+                seen.add(tid)
+
+        async with self._connect() as db:
+            cur = await db.execute("SELECT id FROM playlists WHERE slug = 'weekly_rotation'")
+            row = await cur.fetchone()
+            if not row:
+                return []
+            playlist_id = row[0]
+            await db.execute("DELETE FROM playlist_items WHERE playlist_id = ?", (playlist_id,))
+            for pos, tid in enumerate(deduped):
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO playlist_items (playlist_id, track_id, position)
+                    SELECT ?, id, ? FROM tracks WHERE id = ? AND is_blacklisted = 0
+                    """,
+                    (playlist_id, pos, tid),
+                )
+            await db.commit()
+        return await self.get_weekly_playlist()
+
+    async def toggle_weekly_track(self, track_id: int, in_weekly: bool) -> list[dict[str, Any]]:
+        async with self._connect() as db:
+            cur = await db.execute("SELECT id FROM playlists WHERE slug = 'weekly_rotation'")
+            row = await cur.fetchone()
+            if not row:
+                return []
+            playlist_id = row[0]
+            if in_weekly:
+                await self._add_to_weekly_conn(db, track_id)
+            else:
+                await db.execute(
+                    "DELETE FROM playlist_items WHERE playlist_id = ? AND track_id = ?",
+                    (playlist_id, track_id),
+                )
+            await db.commit()
+        return await self.get_weekly_playlist()
+
+    # ------------------------------------------------------------------
+    # Play Logs & Effective Ear-Training Counting
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_effective_listen(
+        listened_sec: float,
+        duration_sec: float,
+        *,
+        mode: str = "audio",
+        min_ratio: float = 0.50,
+        min_sec: float = 15.0,
+    ) -> bool:
+        """Determine whether a playback session counts as an effective ear-training listen."""
+        if listened_sec <= 0:
+            return False
+        if mode == "tts_recite":
+            # Poem TTS recitation is typically 8-20s; >= 4s or >= 50% counts
+            return listened_sec >= 4.0 or (duration_sec > 0 and listened_sec >= duration_sec * min_ratio)
+        if duration_sec > 0 and duration_sec < min_sec:
+            return listened_sec >= max(3.0, duration_sec * min_ratio)
+        if listened_sec >= min_sec:
+            return True
+        if duration_sec > 0 and listened_sec >= duration_sec * min_ratio:
+            return True
+        return False
+
+    async def record_play_log(
+        self,
+        *,
+        track_id: int,
+        mode: str,
+        listened_sec: float,
+        duration_sec: float = 0.0,
+        min_ratio: float = 0.50,
+        min_sec: float = 15.0,
+    ) -> dict[str, Any]:
+        completed = self.is_effective_listen(
+            listened_sec,
+            duration_sec,
+            mode=mode,
+            min_ratio=min_ratio,
+            min_sec=min_sec,
+        )
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO play_logs (track_id, mode, listened_sec, completed)
+                VALUES (?, ?, ?, ?)
+                """,
+                (track_id, mode, float(listened_sec), 1 if completed else 0),
+            )
+            log_id = int(cur.lastrowid)
+            if completed:
+                await db.execute(
+                    """
+                    UPDATE tracks
+                    SET play_count = play_count + 1,
+                        last_played_at = datetime('now', 'localtime')
+                    WHERE id = ?
+                    """,
+                    (track_id,),
+                )
+            await db.commit()
+        return {
+            "id": log_id,
+            "track_id": track_id,
+            "mode": mode,
+            "listened_sec": round(listened_sec, 1),
+            "completed": completed,
+        }
+
+    # ------------------------------------------------------------------
+    # Toddler Moments (Auto Utterances & Manual Recordings)
+    # ------------------------------------------------------------------
+
+    async def create_moment(
+        self,
+        *,
+        moment_type: str,
+        transcript: str = "",
+        track_id: int | None = None,
+        audio_clip_path: str | None = None,
+        duration_sec: float = 0.0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO toddler_moments (
+                    track_id, moment_type, transcript, audio_clip_path, duration_sec, note
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    track_id,
+                    moment_type,
+                    transcript.strip(),
+                    audio_clip_path,
+                    float(duration_sec),
+                    note.strip(),
+                ),
+            )
+            moment_id = int(cur.lastrowid)
+            if track_id is not None:
+                await db.execute(
+                    "UPDATE tracks SET utterance_count = utterance_count + 1 WHERE id = ?",
+                    (track_id,),
+                )
+            await db.commit()
+        moment = await self.get_moment(moment_id)
+        assert moment is not None
+        return moment
+
+    async def get_moment(self, moment_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT m.*, t.title AS track_title, t.category AS track_category
+                FROM toddler_moments m
+                LEFT JOIN tracks t ON t.id = m.track_id
+                WHERE m.id = ?
+                """,
+                (moment_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["is_starred"] = bool(item["is_starred"])
+            return item
+
+    async def list_moments(
+        self,
+        *,
+        limit: int = 50,
+        starred_only: bool = False,
+        track_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if starred_only:
+            clauses.append("m.is_starred = 1")
+        if track_id is not None:
+            clauses.append("m.track_id = ?")
+            params.append(track_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                f"""
+                SELECT m.*, t.title AS track_title, t.category AS track_category
+                FROM toddler_moments m
+                LEFT JOIN tracks t ON t.id = m.track_id
+                {where_sql}
+                ORDER BY m.recorded_at DESC, m.id DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["is_starred"] = bool(item["is_starred"])
+                out.append(item)
+            return out
+
+    async def update_moment(
+        self,
+        moment_id: int,
+        *,
+        note: str | None = None,
+        is_starred: bool | None = None,
+        track_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        if note is not None:
+            updates["note"] = note.strip()
+        if is_starred is not None:
+            updates["is_starred"] = 1 if is_starred else 0
+        if track_id is not None:
+            updates["track_id"] = track_id
+        if not updates:
+            return await self.get_moment(moment_id)
+        set_sql = ", ".join(f"{k} = ?" for k in updates)
+        params = list(updates.values()) + [moment_id]
+        async with self._connect() as db:
+            await db.execute(f"UPDATE toddler_moments SET {set_sql} WHERE id = ?", params)
+            await db.commit()
+        return await self.get_moment(moment_id)
+
+    async def delete_moment(self, moment_id: int) -> dict[str, Any] | None:
+        existing = await self.get_moment(moment_id)
+        if not existing:
+            return None
+        async with self._connect() as db:
+            await db.execute("DELETE FROM toddler_moments WHERE id = ?", (moment_id,))
+            await db.commit()
+        return existing
+
+    # ------------------------------------------------------------------
+    # Stats Summary
+    # ------------------------------------------------------------------
+
+    async def get_stats_summary(self, days: int = 7) -> dict[str, Any]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT COUNT(*) AS effective_plays,
+                       COALESCE(SUM(listened_sec), 0) AS total_listened_sec,
+                       COUNT(DISTINCT track_id) AS unique_tracks
+                FROM play_logs
+                WHERE completed = 1
+                  AND played_at >= datetime('now', 'localtime', ?)
+                """,
+                (f"-{days} days",),
+            )
+            week_row = dict(await cur.fetchone())
+
+            cur_top = await db.execute(
+                """
+                SELECT t.id, t.title, t.category, t.play_count, t.utterance_count,
+                       t.last_played_at,
+                       COUNT(pl.id) AS recent_plays
+                FROM tracks t
+                LEFT JOIN play_logs pl
+                  ON pl.track_id = t.id
+                 AND pl.completed = 1
+                 AND pl.played_at >= datetime('now', 'localtime', ?)
+                WHERE t.is_blacklisted = 0
+                  AND (t.play_count > 0 OR t.utterance_count > 0)
+                GROUP BY t.id
+                ORDER BY recent_plays DESC, t.play_count DESC, t.utterance_count DESC
+                LIMIT 12
+                """,
+                (f"-{days} days",),
+            )
+            top_tracks = [dict(r) for r in await cur_top.fetchall()]
+
+            cur_moments = await db.execute(
+                """
+                SELECT COUNT(*) AS total_moments,
+                       SUM(CASE WHEN recorded_at >= datetime('now', 'localtime', ?) THEN 1 ELSE 0 END) AS recent_moments
+                FROM toddler_moments
+                """,
+                (f"-{days} days",),
+            )
+            moment_row = dict(await cur_moments.fetchone())
+
+            return {
+                "window_days": days,
+                "recent_effective_plays": int(week_row["effective_plays"] or 0),
+                "recent_listened_minutes": round(float(week_row["total_listened_sec"] or 0.0) / 60.0, 1),
+                "recent_unique_tracks": int(week_row["unique_tracks"] or 0),
+                "total_moments": int(moment_row["total_moments"] or 0),
+                "recent_moments": int(moment_row["recent_moments"] or 0),
+                "top_tracks": top_tracks,
+            }
+
+    # ------------------------------------------------------------------
+    # Persisted App Settings
+    # ------------------------------------------------------------------
+
+    async def get_all_settings(self) -> dict[str, Any]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT key, value_json FROM app_settings")
+            out: dict[str, Any] = {}
+            for row in await cur.fetchall():
+                try:
+                    out[row["key"]] = json.loads(row["value_json"])
+                except json.JSONDecodeError:
+                    out[row["key"]] = row["value_json"]
+            return out
+
+    async def set_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        async with self._connect() as db:
+            for k, v in updates.items():
+                await db.execute(
+                    """
+                    INSERT INTO app_settings (key, value_json, updated_at)
+                    VALUES (?, ?, datetime('now', 'localtime'))
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (k, json.dumps(v, ensure_ascii=False)),
+                )
+            await db.commit()
+        return await self.get_all_settings()
+
+    # ------------------------------------------------------------------
+    # Dialogue Logs (Full traceability for adult & toddler Q&A)
+    # ------------------------------------------------------------------
+
+    async def log_dialogue(
+        self,
+        *,
+        source: str,
+        transcript: str,
+        route: str,
+        reply_text: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        latency_ms: int = 0,
+    ) -> int:
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO dialogue_logs (source, transcript, route, reply_text, tool_calls_json, latency_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source,
+                    transcript,
+                    route,
+                    reply_text,
+                    json.dumps(tool_calls or [], ensure_ascii=False),
+                    int(latency_ms),
+                ),
+            )
+            await db.commit()
+            return int(cur.lastrowid)
+
+    async def list_dialogues(self, limit: int = 50) -> list[dict[str, Any]]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM dialogue_logs ORDER BY id DESC LIMIT ?",
+                (max(1, min(200, limit)),),
+            )
+            rows = await cur.fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["tool_calls"] = json.loads(item.pop("tool_calls_json", "[]"))
+                except json.JSONDecodeError:
+                    item["tool_calls"] = []
+                out.append(item)
+            return out

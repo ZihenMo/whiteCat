@@ -1,0 +1,366 @@
+/** Tab 2: Weekly Ear-Training Rotation, Track Library, Bulk MP3 Upload, and Bilibili Search/Import. */
+
+import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js";
+
+export function renderLibraryView(container, ctx) {
+  const { store, showToast, refreshLibrary, renderActiveTab } = ctx;
+  const role = store.settings.role_name || "白猫";
+
+  const filtered = (store.tracks || []).filter((t) => {
+    if (store.libraryFilter !== "all" && t.category !== store.libraryFilter) return false;
+    if (store.librarySearch) {
+      const q = store.librarySearch.toLowerCase();
+      return (
+        (t.title || "").toLowerCase().includes(q) ||
+        (t.pinyin || "").toLowerCase().includes(q) ||
+        (t.lyrics_text || "").toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  container.innerHTML = `
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🌟 本周主听清单（${store.weekly.length} 首）</h2>
+        <button class="btn sage sm" id="btn-lib-play-weekly">▶️ 顺序循环播</button>
+      </div>
+      <div class="muted" style="margin-bottom:10px;">建议保持 5～8 首核心古诗与儿歌反复磨耳朵，建立熟悉感。</div>
+      <div class="list">
+        ${
+          store.weekly.length === 0
+            ? `<div class="muted">清单为空，从下方曲库点“+ 本周”加入即可。</div>`
+            : store.weekly
+                .map(
+                  (t, idx) => `
+                  <div class="list-item">
+                    <div class="list-item-main">
+                      <div class="list-item-title">
+                        <span>${idx + 1}. ${escapeHtml(t.title)}</span>
+                        <span class="badge ${t.category}">${categoryLabel(t.category)}</span>
+                        ${t.audio_path ? `<span class="badge">有音频</span>` : `<span class="badge">${escapeHtml(role)}朗读</span>`}
+                      </div>
+                      <div class="list-item-sub">已听 ${t.play_count} 遍 · 宝宝开口 ${t.utterance_count} 次</div>
+                    </div>
+                    <div class="list-item-actions">
+                      <button class="btn sm primary" data-play="${t.id}" data-mode="auto">播</button>
+                      <button class="btn sm" data-move-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                      <button class="btn sm" data-move-down="${idx}" ${idx === store.weekly.length - 1 ? "disabled" : ""}>↓</button>
+                      <button class="btn sm danger" data-toggle-weekly="${t.id}" data-val="false">移出</button>
+                    </div>
+                  </div>
+                `
+                )
+                .join("")
+        }
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🌐 搜 B站儿童音频 / 粘贴链接入库</h2>
+      </div>
+      <div class="form-grid">
+        <div class="input-row">
+          <input type="text" id="bili-query" placeholder="搜儿歌/古诗/故事（如：小燕子、两只老虎）" />
+          <select id="bili-cat" style="width:92px;">
+            <option value="song">儿歌</option>
+            <option value="poem">古诗</option>
+            <option value="story">故事</option>
+          </select>
+          <button class="btn primary" id="btn-bili-search">搜索</button>
+        </div>
+        ${
+          store.bilibiliCandidates.length > 0
+            ? `<div class="list">
+                ${store.bilibiliCandidates
+                  .map(
+                    (c, idx) => `
+                  <div class="list-item">
+                    <div class="list-item-main">
+                      <div class="list-item-title">${escapeHtml(c.title)}</div>
+                      <div class="list-item-sub">时长 ${formatSeconds(c.duration_sec)} ${c.uploader ? `· ${escapeHtml(c.uploader)}` : ""}</div>
+                    </div>
+                    <button class="btn sm sage" data-import-cand="${idx}">缓存入库</button>
+                  </div>`
+                  )
+                  .join("")}
+               </div>`
+            : ""
+        }
+        <div class="input-row">
+          <input type="url" id="import-url-input" placeholder="或直接粘贴 B站视频/音频链接一键响度标准化入库" />
+          <button class="btn" id="btn-import-url">导入</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">📁 本地上传音频（支持多选 / 电脑拖拽）</h2>
+        <button class="btn sm" id="btn-scan-local">扫描本地目录</button>
+      </div>
+      <div id="upload-dropzone" class="dropzone">
+        <div style="font-weight:700;margin-bottom:4px;">拖拽 MP3 / M4A / WAV 到这里，或点击选择文件</div>
+        <div class="muted">若上传同名古诗音频（如“咏鹅.mp3”），将自动绑定到已有古诗条目。</div>
+        <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;">
+          <select id="upload-cat" style="width:96px;">
+            <option value="song">儿歌</option>
+            <option value="poem">古诗</option>
+            <option value="story">故事</option>
+          </select>
+          <label style="font-size:13px;display:flex;align-items:center;gap:4px;">
+            <input type="checkbox" id="upload-weekly" checked /> 加入本周清单
+          </label>
+          <input type="file" id="upload-file-input" multiple accept=".mp3,.m4a,.wav,.flac,.ogg,.opus,.aac" class="hidden" />
+          <button class="btn primary sm" id="btn-pick-files">选择音频文件</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">📚 全部曲库与启蒙古诗（${filtered.length}）</h2>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px;">
+        <div class="pill-tabs">
+          ${[
+            ["all", "全部"],
+            ["poem", "古诗"],
+            ["song", "儿歌"],
+            ["story", "故事"],
+          ]
+            .map(
+              ([k, label]) =>
+                `<button class="pill-tab ${store.libraryFilter === k ? "active" : ""}" data-filter="${k}">${label}</button>`
+            )
+            .join("")}
+        </div>
+        <input type="text" id="lib-search-input" value="${escapeHtml(store.librarySearch)}" placeholder="按歌名、拼音或诗句搜索（如：鹅鹅鹅 / yong e）" />
+      </div>
+
+      <div class="list">
+        ${filtered
+          .map(
+            (t) => `
+          <div class="list-item">
+            <div class="list-item-main">
+              <div class="list-item-title">
+                <span>${escapeHtml(t.title)}</span>
+                <span class="badge ${t.category}">${categoryLabel(t.category)}</span>
+                ${t.in_weekly ? `<span class="badge weekly">本周</span>` : ""}
+                ${t.source_type === "bilibili_cache" ? `<span class="badge">B站缓存</span>` : ""}
+              </div>
+              <div class="list-item-sub">
+                ${t.author ? `${escapeHtml(t.author)} · ` : ""}听过 ${t.play_count} 遍 · 开口 ${t.utterance_count} 次
+                ${t.duration_sec > 0 ? ` · ${formatSeconds(t.duration_sec)}` : ""}
+              </div>
+            </div>
+            <div class="list-item-actions">
+              <button class="btn sm primary" data-play="${t.id}" data-mode="auto">播</button>
+              ${t.lyrics_text ? `<button class="btn sm" data-play="${t.id}" data-mode="tts">念</button>` : ""}
+              <button class="btn sm" data-toggle-weekly="${t.id}" data-val="${t.in_weekly ? "false" : "true"}">
+                ${t.in_weekly ? "移出本周" : "+ 本周"}
+              </button>
+              ${
+                t.source_type !== "tts_only"
+                  ? `<button class="btn sm danger" data-del-track="${t.id}" title="删除">删</button>`
+                  : ""
+              }
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>
+    </section>
+  `;
+
+  container.querySelector("#btn-lib-play-weekly")?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/playback/control", { method: "POST", body: { action: "play_weekly" } });
+      showToast("开始播放本周主听清单");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Play single track
+  container.querySelectorAll("[data-play]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.play);
+      const mode = btn.dataset.mode || "auto";
+      try {
+        await apiFetch(`/api/tracks/${id}/play`, { method: "POST", body: { prefer_mode: mode } });
+        showToast("已开始播放");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+
+  // Toggle weekly
+  container.querySelectorAll("[data-toggle-weekly]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.toggleWeekly);
+      const inWeekly = btn.dataset.val === "true";
+      await apiFetch(`/api/playlists/weekly/${id}`, { method: "POST", body: { in_weekly: inWeekly } });
+      showToast(inWeekly ? "已加入本周主听清单" : "已移出本周主听清单");
+      await refreshLibrary();
+    });
+  });
+
+  // Reorder weekly
+  async function swapWeekly(i, j) {
+    const ids = store.weekly.map((t) => t.id);
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    await apiFetch("/api/playlists/weekly", { method: "PUT", body: { track_ids: ids } });
+    await refreshLibrary();
+  }
+  container.querySelectorAll("[data-move-up]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.moveUp);
+      if (idx > 0) swapWeekly(idx, idx - 1);
+    });
+  });
+  container.querySelectorAll("[data-move-down]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.moveDown);
+      if (idx < store.weekly.length - 1) swapWeekly(idx, idx + 1);
+    });
+  });
+
+  // Delete track
+  container.querySelectorAll("[data-del-track]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.delTrack);
+      if (!confirm("确定删除这首曲目及其缓存音频吗？")) return;
+      await apiFetch(`/api/tracks/${id}`, { method: "DELETE" });
+      showToast("已删除");
+      await refreshLibrary();
+    });
+  });
+
+  // Bilibili search
+  const biliQueryEl = container.querySelector("#bili-query");
+  const biliCatEl = container.querySelector("#bili-cat");
+  container.querySelector("#btn-bili-search")?.addEventListener("click", async () => {
+    const q = biliQueryEl.value.trim();
+    if (!q) return showToast("请输入搜索关键词");
+    showToast("正在搜索 B站儿童音频...");
+    try {
+      const res = await apiFetch("/api/tracks/search-bilibili", {
+        method: "POST",
+        body: { query: q, category: biliCatEl.value, auto_cache_first: false },
+      });
+      store.bilibiliCandidates = res.candidates || [];
+      if (store.bilibiliCandidates.length === 0) showToast("未找到符合儿童安全过滤的结果");
+      renderActiveTab();
+    } catch (err) {
+      showToast(err.message, 4000);
+    }
+  });
+
+  container.querySelectorAll("[data-import-cand]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cand = store.bilibiliCandidates[Number(btn.dataset.importCand)];
+      if (!cand) return;
+      btn.disabled = true;
+      btn.textContent = "下载转码中...";
+      try {
+        await apiFetch("/api/tracks/import-url", {
+          method: "POST",
+          body: {
+            url: cand.url,
+            title: biliQueryEl.value.trim() || cand.title,
+            category: biliCatEl.value,
+            add_to_weekly: true,
+          },
+        });
+        showToast(`已标准化缓存并加入本周清单`);
+        store.bilibiliCandidates = [];
+        await refreshLibrary();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "缓存入库";
+        showToast(err.message, 4000);
+      }
+    });
+  });
+
+  // Direct URL import
+  container.querySelector("#btn-import-url")?.addEventListener("click", async () => {
+    const urlEl = container.querySelector("#import-url-input");
+    const url = urlEl.value.trim();
+    if (!url) return showToast("请先粘贴链接");
+    showToast("正在下载并做护耳响度标准化，请稍候...");
+    try {
+      const res = await apiFetch("/api/tracks/import-url", {
+        method: "POST",
+        body: { url, category: biliCatEl.value, add_to_weekly: true },
+      });
+      urlEl.value = "";
+      showToast(`导入成功：《${res.track.title}》`);
+      await refreshLibrary();
+    } catch (err) {
+      showToast(err.message, 4000);
+    }
+  });
+
+  // Multi-file upload & drag-drop
+  async function uploadFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    const form = new FormData();
+    for (const f of fileList) form.append("files", f);
+    form.append("category", container.querySelector("#upload-cat").value);
+    form.append("add_to_weekly", container.querySelector("#upload-weekly").checked ? "true" : "false");
+    showToast(`正在上传 ${fileList.length} 个音频...`);
+    try {
+      const res = await apiFetch("/api/tracks/upload", { method: "POST", body: form });
+      showToast(`成功入库 ${res.created.length} 首音频`);
+      await refreshLibrary();
+    } catch (err) {
+      showToast(err.message, 4000);
+    }
+  }
+
+  const fileInput = container.querySelector("#upload-file-input");
+  container.querySelector("#btn-pick-files")?.addEventListener("click", () => fileInput.click());
+  fileInput?.addEventListener("change", () => uploadFiles(fileInput.files));
+
+  const dz = container.querySelector("#upload-dropzone");
+  dz?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("dragover");
+  });
+  dz?.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    uploadFiles(e.dataTransfer.files);
+  });
+
+  container.querySelector("#btn-scan-local")?.addEventListener("click", async () => {
+    const res = await apiFetch("/api/tracks/scan", { method: "POST" });
+    showToast(`扫描完成，新发现 ${res.added} 首音频`);
+    await refreshLibrary();
+  });
+
+  // Filter & search
+  container.querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.libraryFilter = btn.dataset.filter;
+      renderActiveTab();
+    });
+  });
+
+  const searchInput = container.querySelector("#lib-search-input");
+  searchInput?.addEventListener("input", () => {
+    store.librarySearch = searchInput.value;
+    renderActiveTab();
+    const refocused = container.querySelector("#lib-search-input");
+    if (refocused) {
+      refocused.focus();
+      refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+    }
+  });
+}

@@ -1,0 +1,173 @@
+"""Deterministic local fast-path router that resolves 80%+ commands with ZERO LLM calls.
+
+Protects OpenCode's warm KV cache on the shared Qwen4-35B-A3b LM Studio instance and keeps
+everyday playback, poem matching, and recording responses under ~0.5s.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.media.pinyin_utils import clean_text, match_toddler_utterance, match_track_by_query
+
+_STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
+
+# Playback control patterns
+_PAUSE_RE = re.compile(r"^(?:暂停|停一下|先停|别放了|关掉|停止播放|停吧)$")
+_STOP_RE = re.compile(r"^(?:停止|闭嘴|安静|别说了|结束播放)$")
+_RESUME_RE = re.compile(r"^(?:继续|继续放|继续播|接着放|播放)$")
+_NEXT_RE = re.compile(r"^(?:下一首|换一首|下一个|切歌|换一个)$")
+_PREV_RE = re.compile(r"^(?:上一首|上一个|前一首)$")
+_REPLAY_RE = re.compile(r"^(?:再听一遍|再来一遍|重播|再放一遍|再听一次|重放)$")
+_REPEAT_ONE_RE = re.compile(r"(?:单曲循环|一直循环这首|重复这一首)")
+_LIST_LOOP_RE = re.compile(r"(?:列表循环|顺序循环|循环播放)")
+_REPEAT_OFF_RE = re.compile(r"(?:关闭循环|取消循环|不要循环|不循环)")
+_VOL_UP_RE = re.compile(r"(?:声音大一点|大声点|大声一点|音量大一点|调大音量|响一点)")
+_VOL_DOWN_RE = re.compile(r"(?:声音小一点|小声点|小声一点|音量小一点|调小音量|轻一点)")
+
+# Weekly ear-training playlist
+_WEEKLY_RE = re.compile(r"(?:本周歌单|磨耳朵|主听清单|放本周|播本周|听本周|放歌单|开始磨耳朵)")
+
+# Manual recording commands
+_START_REC_RE = re.compile(
+    r"(?:开始录音|录一下(?:宝宝)?(?:背|唱)?|下面(?:我们)?(?:背|唱)一下|给宝宝录(?:一下)?)(.*)"
+)
+_STOP_REC_RE = re.compile(r"^(?:录完了|停止录音|结束录音|不用录了|保存录音)$")
+
+# Explicit play or recite commands
+_RECITE_RE = re.compile(r"(?:(?:念|背|读)(?:一[首遍下])?|朗诵)(.+)")
+_PLAY_RE = re.compile(r"(?:播放|放一[首段个]|放个|放|听一[首段个]|我想听|我要听|给宝宝放|给宝宝听|来一[首段个])(.+)")
+
+
+@dataclass(slots=True)
+class FastAction:
+    kind: str
+    # Kinds:
+    # - "playback_control": params={"action": "pause"|"resume"|"stop"|"next"|"prev"|"replay"|"repeat_one"|"list_loop"|"volume_up"|"volume_down"}
+    # - "play_weekly": params={}
+    # - "start_recording": params={"target_query": str, "matched_track": dict|None}
+    # - "stop_recording": params={}
+    # - "play_track": params={"track": dict, "prefer_mode": "auto"|"audio"|"tts"}
+    # - "search_online": params={"query": str, "category": "song"|"poem"|"story"}
+    # - "toddler_utterance": params={"track": dict, "matched_snippet": str, "score": float}
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+def _strip_role_prefix(text: str, role_name: str = "白猫") -> str:
+    s = text.strip()
+    if role_name:
+        pat = re.compile(rf"^(?:{re.escape(role_name)}[\s，,。！!]*)+")
+        s = pat.sub("", s).strip()
+    s = _STRIP_WAKE_RE.sub("", s).strip()
+    return s
+
+
+def _clean_extracted_target(raw: str) -> str:
+    s = raw.strip(" ，。！？《》【】“”\"'吧呢呀啊哦的")
+    # Strip trailing filler words like "吧", "好不好", "这首歌"
+    s = re.sub(r"(?:这首(?:歌|诗)?|好不好|可以吗|吧|呀|哦|呢)$", "", s).strip(" 《》")
+    return s
+
+
+def route_fast_path(
+    transcript: str,
+    tracks: list[dict[str, Any]],
+    *,
+    role_name: str = "白猫",
+    is_recording: bool = False,
+) -> FastAction | None:
+    """Attempt to resolve a spoken utterance locally without touching the LLM."""
+    text = _strip_role_prefix(transcript, role_name=role_name)
+    cleaned = clean_text(text)
+    if not cleaned:
+        return None
+
+    # 1. Recording stop/start has highest priority
+    if _STOP_REC_RE.match(cleaned):
+        return FastAction(kind="stop_recording")
+
+    if is_recording:
+        # While actively recording toddler speech, do not hijack speech into playback commands
+        return None
+
+    m_rec = _START_REC_RE.search(text)
+    if m_rec:
+        target = _clean_extracted_target(m_rec.group(1) or "")
+        matched = match_track_by_query(target, tracks, min_score=0.65) if target else None
+        return FastAction(
+            kind="start_recording",
+            params={
+                "target_query": target,
+                "matched_track": matched.track if matched else None,
+            },
+        )
+
+    # 2. High-frequency playback controls
+    if _PAUSE_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "pause"})
+    if _STOP_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "stop"})
+    if _RESUME_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "resume"})
+    if _NEXT_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "next"})
+    if _PREV_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "prev"})
+    if _REPLAY_RE.match(cleaned):
+        return FastAction(kind="playback_control", params={"action": "replay"})
+    if _REPEAT_OFF_RE.search(cleaned):
+        return FastAction(kind="playback_control", params={"action": "repeat_off"})
+    if _REPEAT_ONE_RE.search(cleaned):
+        return FastAction(kind="playback_control", params={"action": "repeat_one"})
+    if _LIST_LOOP_RE.search(cleaned):
+        return FastAction(kind="playback_control", params={"action": "list_loop"})
+    if _VOL_UP_RE.search(cleaned):
+        return FastAction(kind="playback_control", params={"action": "volume_up"})
+    if _VOL_DOWN_RE.search(cleaned):
+        return FastAction(kind="playback_control", params={"action": "volume_down"})
+
+    # 3. Weekly ear-training playlist
+    if _WEEKLY_RE.search(cleaned):
+        return FastAction(kind="play_weekly")
+
+    # 4. Explicit TTS recitation request (e.g. "念一下静夜思", "白猫念咏鹅")
+    m_recite = _RECITE_RE.search(text)
+    if m_recite:
+        target = _clean_extracted_target(m_recite.group(1))
+        if target:
+            matched = match_track_by_query(target, tracks, min_score=0.65)
+            if matched:
+                return FastAction(
+                    kind="play_track",
+                    params={"track": matched.track, "prefer_mode": "tts"},
+                )
+
+    # 5. Explicit play request (e.g. "放一首小燕子", "我要听咏鹅", "听小猪佩奇故事")
+    m_play = _PLAY_RE.search(text)
+    if m_play:
+        target = _clean_extracted_target(m_play.group(1))
+        if target and len(clean_text(target)) >= 2:
+            matched = match_track_by_query(target, tracks, min_score=0.68)
+            if matched:
+                return FastAction(
+                    kind="play_track",
+                    params={"track": matched.track, "prefer_mode": "auto"},
+                )
+            cat = "story" if "故事" in target else ("poem" if "古诗" in target or "诗" in target else "song")
+            return FastAction(kind="search_online", params={"query": target, "category": cat})
+
+    # 6. Spontaneous toddler utterance matching (e.g. "鹅鹅鹅", "床前明月光", "小燕子")
+    utterance_match = match_toddler_utterance(text, tracks)
+    if utterance_match is not None:
+        return FastAction(
+            kind="toddler_utterance",
+            params={
+                "track": utterance_match.track,
+                "matched_snippet": utterance_match.matched_snippet,
+                "score": utterance_match.score,
+            },
+        )
+
+    return None

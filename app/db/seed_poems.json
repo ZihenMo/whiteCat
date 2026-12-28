@@ -1,0 +1,142 @@
+[
+  {
+    "title": "咏鹅",
+    "author": "骆宾王",
+    "lyrics_text": "鹅，鹅，鹅，曲项向天歌。白毛浮绿水，红掌拨清波。",
+    "imagery_note": "一只胖乎乎的小白鹅伸长脖子唱歌，红红的小脚丫在水里哗啦哗啦划水呢！",
+    "in_default_weekly": true
+  },
+  {
+    "title": "静夜思",
+    "author": "李白",
+    "lyrics_text": "床前明月光，疑是地上霜。举头望明月，低头思故乡。",
+    "imagery_note": "晚上圆圆的大月亮照在小床前，亮晶晶的，让人想起温暖的家。",
+    "in_default_weekly": true
+  },
+  {
+    "title": "春晓",
+    "author": "孟浩然",
+    "lyrics_text": "春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。",
+    "imagery_note": "春天睡懒觉真舒服，窗外小鸟叽叽喳喳叫醒了我们，地上落了好多小花瓣。",
+    "in_default_weekly": true
+  },
+  {
+    "title": "悯农",
+    "author": "李绅",
+    "lyrics_text": "锄禾日当午，汗滴禾下土。谁知盘中餐，粒粒皆辛苦。",
+    "imagery_note": "农民伯伯顶着大太阳种香喷喷的米饭，宝宝要把碗里的饭饭吃光光哦。",
+    "in_default_weekly": true
+  },
+  {
+    "title": "画",
+    "author": "王维",
+    "lyrics_text": "远看山有色，近听水无声。春去花还在，人来鸟不惊。",
+    "imagery_note": "这是一幅神奇的画，画里有山有水有花朵，小鸟看见宝宝也不会飞走呢。",
+    "in_default_weekly": true
+  },
+  {
+    "title": "登鹳雀楼",
+    "author": "王之涣",
+    "lyrics_text": "白日依山尽，黄河入海流。欲穷千里目，更上一层楼。",
+    "imagery_note": "太阳公公慢慢躲到山后面啦，爬得高高就能看到好远好远的风景。",
+    "in_default_weekly": true
+  },
+  {
+    "title": "江南",
+    "author": "汉乐府",
+    "lyrics_text": "江南可采莲，莲叶何田田。鱼戏莲叶间，鱼戏莲叶东，鱼戏莲叶西，鱼戏莲叶南，鱼戏莲叶北。",
+    "imagery_note": "大大的绿荷叶下，小鱼儿游来游去在玩捉迷藏，真开心呀！",
+    "in_default_weekly": false
+  },
+  {
+    "title": "草",
+    "author": "白居易",
+    "lyrics_text": "离离原上草，一岁一枯荣。野火烧不尽，春风吹又生。",
+    "imagery_note": "小草生命力好强，春天风一吹，绿油油的小嫩芽又钻出来啦。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "池上",
+    "author": "白居易",
+    "lyrics_text": "小娃撑小艇，偷采白莲回。不解藏踪迹，浮萍一道开。",
+    "imagery_note": "一个小娃娃划着小船悄悄去采白莲花，小船在水面划出了一条长长的路线。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "小池",
+    "author": "杨万里",
+    "lyrics_text": "泉眼无声惜细流，树阴照水爱晴柔。小荷才露尖尖角，早有蜻蜓立上头。",
+    "imagery_note": "尖尖的小荷叶刚探出水面，一只可爱的小蜻蜓就停在上面休息啦。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "寻隐者不遇",
+    "author": "贾岛",
+    "lyrics_text": "松下问童子，言师采药去。只在此山中，云深不知处。",
+    "imagery_note": "大松树下有个小朋友说，师父进白云朵朵的大山里采草药去啦。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "村居",
+    "author": "高鼎",
+    "lyrics_text": "草长莺飞二月天，拂堤杨柳醉春烟。儿童散学归来早，忙趁东风放纸鸢。",
+    "imagery_note": "暖暖的春天里，小朋友放学后在草地上开心地放风筝呢！",
+    "in_default_weekly": false
+  },
+  {
+    "title": "所见",
+    "author": "袁枚",
+    "lyrics_text": "牧童骑黄牛，歌声振林樾。意欲捕鸣蝉，忽然闭口立。",
+    "imagery_note": "骑在黄牛背上的放牛娃正唱着歌，听见知了叫，立刻安静下来想捉知了。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "江雪",
+    "author": "柳宗元",
+    "lyrics_text": "千山鸟飞绝，万径人踪灭。孤舟蓑笠翁，独钓寒江雪。",
+    "imagery_note": "白茫茫的大雪天里，戴斗笠的老爷爷坐在小船上安安静静地钓鱼。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "望庐山瀑布",
+    "author": "李白",
+    "lyrics_text": "日照香炉生紫烟，遥看瀑布挂前川。飞流直下三千尺，疑是银河落九天。",
+    "imagery_note": "高高的大山上，白色的瀑布哗啦啦冲下来，就像天上的银河掉下来一样！",
+    "in_default_weekly": false
+  },
+  {
+    "title": "绝句",
+    "author": "杜甫",
+    "lyrics_text": "两个黄鹂鸣翠柳，一行白鹭上青天。窗含西岭千秋雪，门泊东吴万里船。",
+    "imagery_note": "两只黄黄的小鸟在绿柳枝上唱歌，一排白色的鸟儿飞上蓝蓝的天空啦。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "相思",
+    "author": "王维",
+    "lyrics_text": "红豆生南国，春来发几枝。愿君多采撷，此物最相思。",
+    "imagery_note": "春天长出红红圆圆的小红豆，摘几颗送给最喜欢的人，代表好想你呀。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "风",
+    "author": "李峤",
+    "lyrics_text": "解落三秋叶，能开二月花。过江千尺浪，入竹万竿斜。",
+    "imagery_note": "看不见的风宝宝力气可大啦，能吹开小花朵，还能吹得竹子晃呀晃。",
+    "in_default_weekly": false
+  },
+  {
+    "title": "一去二三里",
+    "author": "邵康节",
+    "lyrics_text": "一去二三里，烟村四五家。亭台六七座，八九十枝花。",
+    "imagery_note": "一二三四五六七八九十，跟着小诗一边散步一边数小花朵吧！",
+    "in_default_weekly": false
+  },
+  {
+    "title": "回乡偶书",
+    "author": "贺知章",
+    "lyrics_text": "少小离家老大回，乡音无改鬓毛衰。儿童相见不相识，笑问客从何处来。",
+    "imagery_note": "白胡子老爷爷回到小时候的家，路边的小朋友笑眯眯地问他从哪里来。",
+    "in_default_weekly": false
+  }
+]

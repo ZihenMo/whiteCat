@@ -1,0 +1,160 @@
+"""FastAPI application entry point and CLI runner."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api.routes_library import router as library_router
+from app.api.routes_moments import router as moments_router
+from app.api.routes_playback import router as playback_router
+from app.api.routes_settings import router as settings_router
+from app.api.ws_audio import router as ws_router
+from app.audio.player import AudioSink
+from app.config import AppConfig, load_config
+from app.runtime import AppRuntime, detect_lan_ip
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("baimao")
+
+
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    audio_sink: AudioSink | None = None,
+    runtime_overrides: dict[str, Any] | None = None,
+) -> FastAPI:
+    cfg = config or load_config()
+    overrides = runtime_overrides or {}
+    runtime = AppRuntime(cfg, audio_sink=audio_sink, **overrides)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await runtime.startup()
+        lan_ip = detect_lan_ip()
+        logger.info("BaiMao ready! LAN URL: http://%s:%d", lan_ip, cfg.server.port)
+        try:
+            yield
+        finally:
+            await runtime.shutdown()
+
+    app = FastAPI(title="白猫儿童 AI 语音伴侣", version="1.0.0", lifespan=lifespan)
+    app.state.runtime = runtime
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(playback_router)
+    app.include_router(library_router)
+    app.include_router(moments_router)
+    app.include_router(settings_router)
+    app.include_router(ws_router)
+
+    web_dir = Path(__file__).resolve().parent / "web"
+    if web_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
+
+        @app.get("/manifest.json")
+        async def manifest() -> FileResponse:
+            return FileResponse(str(web_dir / "manifest.json"), media_type="application/manifest+json")
+
+        @app.get("/")
+        async def index() -> FileResponse:
+            return FileResponse(str(web_dir / "index.html"))
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import argparse
+    import asyncio
+    import socket
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Run BaiMao Companion Server")
+    parser.add_argument("--https", action="store_true", help="Serve HTTPS only (disable HTTP port)")
+    parser.add_argument("--http-only", action="store_true", help="Serve HTTP only even if certs exist")
+    parser.add_argument("--port", type=int, default=None, help="Override HTTP port")
+    parser.add_argument("--https-port", type=int, default=None, help="Override HTTPS port")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    http_port = args.port or cfg.server.port
+    https_port = args.https_port or cfg.server.https_port
+    cert = cfg.resolve_path(cfg.server.ssl_certfile or "certs/lan.crt")
+    key = cfg.resolve_path(cfg.server.ssl_keyfile or "certs/lan.key")
+    has_certs = cert.exists() and key.exists()
+    lan_ip = detect_lan_ip()
+    host_local = f"{socket.gethostname().removesuffix('.local').lower()}.local"
+
+    if args.https:
+        if not has_certs:
+            raise SystemExit(f"SSL cert/key not found ({cert}); run scripts/setup_lan_https.py first")
+        logger.info(
+            "Starting HTTPS server on https://%s:%d and https://%s:%d",
+            host_local,
+            https_port,
+            lan_ip,
+            https_port,
+        )
+        uvicorn.run(
+            "app.main:app",
+            host=cfg.server.host,
+            port=https_port,
+            ssl_certfile=str(cert),
+            ssl_keyfile=str(key),
+        )
+        return
+
+    # Dual-stack HTTP (:8686) + HTTPS (:8443) when certs exist so Root CA download & Safari HTTPS mic both work
+    if has_certs and not args.http_only:
+        async def _serve_dual() -> None:
+            http_srv = uvicorn.Server(
+                uvicorn.Config(app, host=cfg.server.host, port=http_port, lifespan="on")
+            )
+            https_srv = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    host=cfg.server.host,
+                    port=https_port,
+                    ssl_certfile=str(cert),
+                    ssl_keyfile=str(key),
+                    lifespan="off",
+                )
+            )
+            logger.info("Dual HTTP  : http://%s:%d  |  http://%s:%d", host_local, http_port, lan_ip, http_port)
+            logger.info("Dual HTTPS : https://%s:%d |  https://%s:%d", host_local, https_port, lan_ip, https_port)
+            await asyncio.gather(http_srv.serve(), https_srv.serve())
+
+        asyncio.run(_serve_dual())
+        return
+
+    uvicorn.run(
+        "app.main:app",
+        host=cfg.server.host,
+        port=http_port,
+        reload=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

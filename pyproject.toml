@@ -1,0 +1,45 @@
+[project]
+name = "baimao-companion"
+version = "1.0.0"
+description = "Screenless local-first AI voice companion (白猫) for ~2-year-old toddlers"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "PyYAML>=6.0.2",
+    "aiosqlite>=0.20.0",
+    "httpx>=0.27.2",
+    "openai>=1.55.0",
+    "numpy>=1.26.4,<2.3.0",
+    "sounddevice>=0.5.1",
+    "pypinyin>=0.53.0",
+    "yt-dlp>=2025.1.15",
+    "imageio-ffmpeg>=0.5.1",
+    "cryptography>=43.0.0",
+]
+
+[project.optional-dependencies]
+voice = [
+    "sherpa-onnx>=1.10.30",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

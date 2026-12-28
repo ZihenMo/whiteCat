@@ -1,0 +1,286 @@
+"""Local OpenAI-compatible client (Strata / LM Studio) supporting both Adult Q&A and Toddler companion."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from openai import AsyncOpenAI
+
+from app.config import AppConfig
+
+logger = logging.getLogger(__name__)
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*", flags=re.DOTALL | re.IGNORECASE)
+_MARKDOWN_RE = re.compile(r"[*_`#]+")
+_LIST_PREFIX_RE = re.compile(r"(?m)^\s*(?:[-•*]|\d+[.、)])\s*")
+_EMOJI_RE = re.compile(r"[\U00010000-\U0010FFFF]")
+
+
+def strip_thinking_tags(text: str) -> str:
+    """Remove any <think>...</think> reasoning output before sending text to TTS."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def clean_spoken_reply(text: str, *, max_chars: int = 320) -> str:
+    """Clean thinking tags, markdown, and emojis while preserving full natural spoken answers."""
+    cleaned = strip_thinking_tags(text)
+    if not cleaned:
+        return ""
+    cleaned = _LIST_PREFIX_RE.sub("", cleaned)
+    cleaned = _MARKDOWN_RE.sub("", cleaned)
+    cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s*\n+\s*", "。", cleaned)
+    cleaned = re.sub(r"。{2,}", "。", cleaned).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    # Cut cleanly at the last sentence boundary before max_chars
+    window = cleaned[:max_chars]
+    last_end = max(window.rfind("。"), window.rfind("！"), window.rfind("？"))
+    if last_end >= max_chars // 2:
+        return window[: last_end + 1]
+    return window.rstrip("，、 ") + "。"
+
+
+def trim_to_toddler_sentences(text: str, max_sentences: int = 2) -> str:
+    """Shorten a reply to at most N sentences (kept for toddler-specific short utterances)."""
+    cleaned = clean_spoken_reply(text, max_chars=240)
+    if not cleaned:
+        return ""
+    parts = re.split(r"(?<=[。！？!?])", cleaned)
+    kept = [p.strip() for p in parts if p.strip()][:max_sentences]
+    return "".join(kept).strip()
+
+
+LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "play_track",
+            "description": "点播一首古诗、儿歌或儿童故事（本地优先，未命中自动联网搜 B站并缓存）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "歌名、诗名或故事名，例如：小燕子、咏鹅、小猪佩奇"},
+                    "prefer_mode": {
+                        "type": "string",
+                        "enum": ["auto", "audio", "tts"],
+                        "description": "auto 表示有音频放音频否则白猫朗读；tts 表示强制由白猫慢速朗读古诗",
+                    },
+                    "category": {"type": "string", "enum": ["song", "poem", "story"]},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_weekly_playlist",
+            "description": "播放宝宝的“本周主听清单”磨耳朵歌单",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "playback_control",
+            "description": "控制当前音频播放状态、循环模式或音量",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "pause",
+                            "resume",
+                            "stop",
+                            "next",
+                            "prev",
+                            "replay",
+                            "volume_up",
+                            "volume_down",
+                            "repeat_one",
+                            "list_loop",
+                            "repeat_off",
+                        ],
+                    }
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_toddler_utterance",
+            "description": "当宝宝主动开口背出一句古诗或唱了一句儿歌时，记录这次成长开口时刻",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "匹配到的古诗或儿歌名称，如：咏鹅"},
+                    "transcript": {"type": "string", "description": "宝宝说出的原话"},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_recording_mode",
+            "description": "开启家长手动录音模式，录制宝宝背诗或唱歌的原声片段",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_title": {"type": "string", "description": "准备录制的曲目或古诗名（可选）"}
+                },
+            },
+        },
+    },
+]
+
+
+@dataclass(slots=True)
+class ToolInvocation:
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class LLMResponse:
+    reply_text: str = ""
+    tool_calls: list[ToolInvocation] = field(default_factory=list)
+    used_fallback: bool = False
+    model_id: str = ""
+    error: str = ""
+
+
+class LMStudioClient:
+    """Async client for local Strata / LM Studio OpenAI-compatible server."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self._resolved_model: str | None = None
+        self._client = self._build_client()
+
+    def _build_client(self) -> AsyncOpenAI:
+        return AsyncOpenAI(
+            base_url=self.config.llm.base_url.rstrip("/"),
+            api_key=self.config.llm.api_key or "lm-studio",
+            timeout=self.config.llm.timeout_sec,
+            max_retries=0,
+        )
+
+    def refresh_config(self) -> None:
+        self._resolved_model = None
+        self._client = self._build_client()
+
+    async def probe_models(self) -> list[str]:
+        """List models currently available on the local OpenAI-compatible server (Strata / LM Studio)."""
+        url = f"{self.config.llm.base_url.rstrip('/')}/models"
+        headers: dict[str, str] = {}
+        if self.config.llm.api_key:
+            headers["Authorization"] = f"Bearer {self.config.llm.api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                payload = resp.json()
+                data = payload.get("data") or []
+                return [
+                    str(item["id"])
+                    for item in data
+                    if isinstance(item, dict)
+                    and item.get("id")
+                    and "embed" not in str(item["id"]).lower()
+                ]
+        except Exception as exc:
+            logger.debug("LLM server probe failed: %s", exc)
+            return []
+
+    async def resolve_model_id(self) -> str:
+        configured = (self.config.llm.model or "auto").strip()
+        if configured and configured.lower() != "auto":
+            return configured
+        if self._resolved_model:
+            return self._resolved_model
+        models = await self.probe_models()
+        if models:
+            preferred = next((m for m in models if "qwen" in m.lower()), models[0])
+            self._resolved_model = preferred
+            return preferred
+        return "local-model"
+
+    def _build_system_prompt(self) -> str:
+        role = self.config.companion.role_name
+        child = self.config.companion.child_name
+        months = self.config.companion.child_age_months
+        return (
+            f"你是名为“{role}”的家庭智能语音助手（“{role}”只是唤醒词和名字，不要做任何动物角色扮演）。\n"
+            f"家庭成员包括大人（父母）和一位约{months}个月大的{child}，对话可能由大人发起，也可能由宝宝发起。请根据提问内容自然判断说话对象：\n"
+            "1. 如果提问来自大人（如育儿建议、如何引导2岁宝宝、生活常识、百科问答、日常咨询）："
+            "请以自然、真诚、清晰、实用的正常成年人口语直接作答，条理清楚，控制在3到5句（约80到220字），适合直接语音播报。\n"
+            "2. 如果说话者明显是2岁宝宝（如简短叠词、背诵诗句片段、要听儿歌）："
+            "请用温和亲切、有画面感的1到2句简短口语回应。\n"
+            "3. 如果用户明确要求点播古诗、儿歌、故事、控制播放或录制宝宝声音，请优先调用对应工具。\n"
+            "4. 禁止输出思考过程、Markdown符号、星号、编号列表或表情符号，直接输出干净流畅的中文口语。"
+        )
+
+    async def chat_with_tools(
+        self,
+        user_text: str,
+        *,
+        context_hint: str = "",
+    ) -> LLMResponse:
+        model_id = await self.resolve_model_id()
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._build_system_prompt()},
+        ]
+        if context_hint:
+            messages.append({"role": "system", "content": f"当前状态：{context_hint}"})
+        messages.append({"role": "user", "content": user_text})
+
+        kwargs: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "tools": LLM_TOOLS_SCHEMA,
+            "tool_choice": "auto",
+            "max_tokens": self.config.llm.max_tokens,
+            "temperature": self.config.llm.temperature,
+        }
+        if self.config.llm.disable_thinking:
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+
+        try:
+            completion = await self._client.chat.completions.create(**kwargs)
+            choice = completion.choices[0].message
+            calls: list[ToolInvocation] = []
+            for tc in choice.tool_calls or []:
+                raw_args = tc.function.arguments or "{}"
+                try:
+                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except json.JSONDecodeError:
+                    parsed = {}
+                calls.append(ToolInvocation(name=tc.function.name, arguments=parsed))
+
+            reply = clean_spoken_reply(choice.content or "", max_chars=320)
+            return LLMResponse(reply_text=reply, tool_calls=calls, model_id=model_id)
+        except Exception as exc:
+            logger.warning("LLM request failed or timed out (%s); using gentle fallback", exc)
+            self._resolved_model = None
+            return LLMResponse(
+                reply_text="刚才本地模型响应有点慢，可以稍等一下再问我一次哦。",
+                used_fallback=True,
+                model_id=model_id,
+                error=str(exc),
+            )

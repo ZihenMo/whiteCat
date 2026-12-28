@@ -1,0 +1,233 @@
+/** Tab 4: Device Lock, LM Studio (Qwen4-35B-A3b) Health, Ear-Safe Settings, and OLED Dock Mode. */
+
+import { apiFetch, escapeHtml } from "/static/js/api.js";
+
+let cachedDevices = null;
+
+export async function renderSettingsView(container, ctx) {
+  const { store, showToast, refreshSettings, enterDockMode } = ctx;
+  const s = store.settings || {};
+  const h = store.health;
+  const engines = (h && h.engines) || {};
+
+  if (!cachedDevices) {
+    try {
+      cachedDevices = await apiFetch("/api/audio/devices");
+    } catch (_) {
+      cachedDevices = { outputs: [], inputs: [] };
+    }
+  }
+
+  const outputs = (cachedDevices && cachedDevices.outputs) || [];
+
+  container.innerHTML = `
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🩺 本地引擎运行状态（纯 CPU 语音 · 0 显存抢占）</h2>
+        <button class="btn sm" id="btn-refresh-health">刷新</button>
+      </div>
+      <div class="list">
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">本地大模型（Strata / LM Studio，与 OpenCode 共用）</div>
+            <div class="list-item-sub">
+              ${escapeHtml(engines.llm?.base_url || s.llm_base_url || "")}
+              · 可用模型：${(engines.llm?.available_models || []).join(", ") || "未检测到"}
+            </div>
+          </div>
+          <div class="list-item-actions">
+            <span class="badge ${engines.llm?.online ? "song" : "danger"}">${engines.llm?.online ? "在线" : "离线"}</span>
+            <button class="btn sm" id="btn-test-llm">测速</button>
+          </div>
+        </div>
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">唤醒词（KWS）& 端点检测（VAD）</div>
+            <div class="list-item-sub">${escapeHtml(engines.kws?.detail || "-")} · ${escapeHtml(engines.vad?.detail || "-")}</div>
+          </div>
+          <span class="badge ${engines.kws?.ready ? "song" : ""}">${engines.kws?.ready ? "CPU 就绪" : "待下载模型"}</span>
+        </div>
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">语音识别（SenseVoice-Small）</div>
+            <div class="list-item-sub">${escapeHtml(engines.asr?.detail || "-")}</div>
+          </div>
+          <span class="badge ${engines.asr?.ready ? "song" : ""}">${engines.asr?.ready ? "CPU 就绪" : "待下载模型"}</span>
+        </div>
+        <div class="list-item">
+          <div class="list-item-main">
+            <div class="list-item-title">语音合成（TTS）</div>
+            <div class="list-item-sub">${escapeHtml(engines.tts?.name || "-")} · ${escapeHtml(engines.tts?.detail || "-")}</div>
+          </div>
+          <span class="badge ${engines.tts?.ready ? "song" : ""}">就绪</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🌙 旧手机纯黑前台常驻收音底座</h2>
+      </div>
+      <div class="muted" style="margin-bottom:12px;">
+        将闲置手机插电放在桌面，开启后屏幕变纯黑防烧屏并保持常亮（Wake Lock），实时通过局域网把 16kHz 音频推给 PC 跑“${escapeHtml(s.wake_word || "白猫白猫")}”全天候唤醒，无需购买麦克风即可测试。
+      </div>
+      <button class="btn primary" id="btn-enter-dock" style="width:100%;">启动纯黑桌面收音底座模式</button>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🎛️ 音频物理隔离与伴侣配置</h2>
+      </div>
+      <form id="settings-form" class="form-grid two-col">
+        <div class="field">
+          <label>音频输出设备（锁死 JBL Pulse 3 立体声，避开 Hands-Free）</label>
+          <select name="output_device_name">
+            <option value="">系统默认输出</option>
+            ${outputs
+              .map((d) => {
+                const selected =
+                  s.output_device_name && d.name.toLowerCase().includes(s.output_device_name.toLowerCase());
+                return `<option value="${escapeHtml(d.name)}" ${selected ? "selected" : ""}>
+                  ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]${d.is_hfp_warning ? " ⚠️HFP降级" : ""}
+                </option>`;
+              })
+              .join("")}
+          </select>
+        </div>
+
+        <div class="field">
+          <label>护耳硬音量上限：<span id="cap-val">${Math.round((s.max_volume_cap || 0.7) * 100)}%</span></label>
+          <input type="range" name="max_volume_cap" min="20" max="100" value="${Math.round((s.max_volume_cap || 0.7) * 100)}" />
+        </div>
+
+        <div class="field">
+          <label>伴侣角色名</label>
+          <input type="text" name="role_name" value="${escapeHtml(s.role_name || "白猫")}" />
+        </div>
+
+        <div class="field">
+          <label>语音唤醒词（支持中文自定义）</label>
+          <input type="text" name="wake_word" value="${escapeHtml(s.wake_word || "白猫白猫")}" />
+        </div>
+
+        <div class="field">
+          <label>宝宝昵称</label>
+          <input type="text" name="child_name" value="${escapeHtml(s.child_name || "宝宝")}" />
+        </div>
+
+        <div class="field">
+          <label>宝宝月龄</label>
+          <input type="number" name="child_age_months" min="6" max="84" value="${Number(s.child_age_months || 24)}" />
+        </div>
+
+        <div class="field">
+          <label>LM Studio API 地址</label>
+          <input type="url" name="llm_base_url" value="${escapeHtml(s.llm_base_url || "http://127.0.0.1:1234/v1")}" />
+        </div>
+
+        <div class="field">
+          <label>LLM 模型名（auto 自动探测已加载的 Qwen4-35B-A3b）</label>
+          <input type="text" name="llm_model" value="${escapeHtml(s.llm_model || "auto")}" />
+        </div>
+
+        <div class="field">
+          <label>TTS 引擎（推荐 sherpa 纯 CPU 0显存）</label>
+          <select name="tts_engine">
+            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>sherpa-onnx 离线 CPU（推荐 · 0显存）</option>
+            <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
+            <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>PC 本地 2.4G 无线麦关键词（未接留空）</label>
+          <input type="text" name="input_device_name" value="${escapeHtml(s.input_device_name || "")}" placeholder="如：Wireless Mic / USB" />
+        </div>
+
+        <div class="field" style="grid-column:1 / -1;">
+          <div class="toggle-row">
+            <span>宝宝开口匹配古诗时自动保存原声 WAV</span>
+            <input type="checkbox" name="auto_save_utterance_clips" ${s.auto_save_utterance_clips !== false ? "checked" : ""} />
+          </div>
+          <div class="toggle-row">
+            <span>允许本地未命中时自动搜索并缓存 B站儿童音频</span>
+            <input type="checkbox" name="enable_bilibili_search" ${s.enable_bilibili_search !== false ? "checked" : ""} />
+          </div>
+          <div class="toggle-row">
+            <span>关闭 LLM 思考链（强烈建议开启，避免 35B-A3b 输出 &lt;think&gt; 拖慢响应）</span>
+            <input type="checkbox" name="llm_disable_thinking" ${s.llm_disable_thinking !== false ? "checked" : ""} />
+          </div>
+          <div class="toggle-row">
+            <span>启用 PC 本地独立 2.4G 无线麦常驻监听（自动屏蔽 JBL 蓝牙麦）</span>
+            <input type="checkbox" name="enable_local_mic" ${s.enable_local_mic ? "checked" : ""} />
+          </div>
+        </div>
+
+        <div style="grid-column:1 / -1;">
+          <button type="submit" class="btn primary" style="width:100%;">保存设置并立即生效</button>
+        </div>
+      </form>
+    </section>
+  `;
+
+  container.querySelector("#btn-refresh-health")?.addEventListener("click", async () => {
+    cachedDevices = null;
+    await refreshSettings();
+    showToast("状态已刷新");
+  });
+
+  container.querySelector("#btn-test-llm")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    try {
+      const res = await apiFetch("/api/settings/test-llm", { method: "POST" });
+      if (res.online) {
+        showToast(`连通成功（${res.latency_ms}ms）：${res.sample_reply}`, 4000);
+      } else {
+        showToast(res.error || "连接失败", 4000);
+      }
+    } catch (err) {
+      showToast(err.message, 4000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测速";
+    }
+  });
+
+  container.querySelector("#btn-enter-dock")?.addEventListener("click", () => enterDockMode());
+
+  const capInput = container.querySelector('input[name="max_volume_cap"]');
+  const capVal = container.querySelector("#cap-val");
+  capInput?.addEventListener("input", () => {
+    if (capVal) capVal.textContent = `${capInput.value}%`;
+  });
+
+  container.querySelector("#settings-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    const patch = {
+      output_device_name: fd.get("output_device_name") || "",
+      max_volume_cap: Number(fd.get("max_volume_cap")) / 100,
+      role_name: fd.get("role_name") || "白猫",
+      wake_word: fd.get("wake_word") || "白猫白猫",
+      child_name: fd.get("child_name") || "宝宝",
+      child_age_months: Number(fd.get("child_age_months") || 24),
+      llm_base_url: fd.get("llm_base_url"),
+      llm_model: fd.get("llm_model") || "auto",
+      tts_engine: fd.get("tts_engine") || "sherpa",
+      input_device_name: fd.get("input_device_name") || "",
+      auto_save_utterance_clips: e.currentTarget.querySelector('[name="auto_save_utterance_clips"]').checked,
+      enable_bilibili_search: e.currentTarget.querySelector('[name="enable_bilibili_search"]').checked,
+      llm_disable_thinking: e.currentTarget.querySelector('[name="llm_disable_thinking"]').checked,
+      enable_local_mic: e.currentTarget.querySelector('[name="enable_local_mic"]').checked,
+    };
+    try {
+      await apiFetch("/api/settings", { method: "PATCH", body: patch });
+      await refreshSettings();
+      showToast("设置已保存并生效");
+    } catch (err) {
+      showToast(err.message, 4000);
+    }
+  });
+}

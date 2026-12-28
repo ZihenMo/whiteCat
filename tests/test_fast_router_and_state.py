@@ -1,0 +1,216 @@
+"""Verify fast-path OpenCode KV-cache protection, echo lock, volume cap, and LLM thinking strip."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.ai.fast_router import route_fast_path
+from app.ai.llm import LLMResponse, clean_spoken_reply, strip_thinking_tags, trim_to_toddler_sentences
+from app.ai.tts.sherpa_tts import sanitize_tts_text, split_speech_segments
+from app.audio.player import AudioPlayer, NullAudioSink
+from app.audio.state_machine import InteractionStateMachine
+from app.config import AppConfig
+from app.db.database import init_database
+from app.db.models import Repository
+from app.media.fetcher import BilibiliFetcher
+from app.media.library import MediaLibrary
+
+
+class _SpyLLM:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def probe_models(self) -> list[str]:
+        return ["qwen4-35b-a3b"]
+
+    async def chat_with_tools(self, user_text: str, *, context_hint: str = "") -> LLMResponse:
+        self.calls.append(user_text)
+        return LLMResponse(reply_text="白猫在呢，宝宝真可爱！")
+
+
+class _StubTTS:
+    name = "stub"
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+        self.calls: list[tuple[str, float | None, bool]] = []
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        speed: float | None = None,
+        poetic: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        self.spoken.append(text)
+        self.calls.append((text, speed, poetic))
+        return np.zeros(1600, dtype=np.float32), 16000
+
+
+class _StubASR:
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self, fixed_text: str = "") -> None:
+        self.fixed_text = fixed_text
+
+    async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+        return self.fixed_text
+
+
+def test_strip_thinking_tags_and_toddler_sentence_limit():
+    """Prevents Qwen4-35B-A3b <think> blocks or long lectures from reaching TTS."""
+    raw = "<think>我应该先分析一下儿童心理学...</think>小鸭子嘎嘎叫！宝宝想听儿歌吗？第三句多余的解释。"
+    assert strip_thinking_tags(raw) == "小鸭子嘎嘎叫！宝宝想听儿歌吗？第三句多余的解释。"
+    trimmed = trim_to_toddler_sentences(raw, max_sentences=2)
+    assert "<think>" not in trimmed
+    assert "第三句" not in trimmed
+    assert trimmed.endswith("吗？")
+
+    unclosed = "<think>推理还没结束就被截断了"
+    assert strip_thinking_tags(unclosed) == ""
+
+
+def test_ear_safe_max_volume_cap_cannot_be_exceeded(tmp_path: Path):
+    """Prevents loud volume commands from exceeding toddler hearing safety cap."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.audio.max_volume_cap = 0.65
+    cfg.audio.default_volume = 0.50
+
+    player = AudioPlayer(cfg, sink=NullAudioSink())
+    assert player.set_volume(0.99) == pytest.approx(0.65)
+    assert player.adjust_volume(0.50) == pytest.approx(0.65)
+    assert player.set_volume(0.0) == pytest.approx(0.05)
+
+    # Lowering cap must immediately clamp current volume downward when above new cap
+    assert player.set_volume(0.60) == pytest.approx(0.60)
+    player.set_max_volume_cap(0.40)
+    assert player.volume == pytest.approx(0.40)
+
+
+def test_fast_router_handles_high_frequency_commands_locally():
+    """Prevents common playback/recitation commands from hitting LM Studio and evicting OpenCode KV cache."""
+    tracks = [
+        {"id": 1, "title": "咏鹅", "category": "poem", "lyrics_text": "鹅，鹅，鹅，曲项向天歌。", "is_blacklisted": False},
+        {"id": 2, "title": "小燕子", "category": "song", "lyrics_text": "", "is_blacklisted": False},
+    ]
+
+    assert route_fast_path("白猫暂停", tracks).params["action"] == "pause"
+    assert route_fast_path("再听一遍", tracks).params["action"] == "replay"
+    assert route_fast_path("声音小一点", tracks).params["action"] == "volume_down"
+    assert route_fast_path("开始磨耳朵", tracks).kind == "play_weekly"
+
+    rec_start = route_fast_path("下面背一下小燕子", tracks)
+    assert rec_start.kind == "start_recording"
+    assert rec_start.params["matched_track"]["title"] == "小燕子"
+    assert route_fast_path("录完了", tracks, is_recording=True).kind == "stop_recording"
+
+    play_local = route_fast_path("放一首小燕子", tracks)
+    assert play_local.kind == "play_track"
+    assert play_local.params["track"]["title"] == "小燕子"
+
+    recite = route_fast_path("白猫念咏鹅", tracks)
+    assert recite.kind == "play_track"
+    assert recite.params["prefer_mode"] == "tts"
+
+    online = route_fast_path("放一首两只老虎", tracks)
+    assert online.kind == "search_online"
+    assert online.params["query"] == "两只老虎"
+
+    utter = route_fast_path("鹅鹅鹅", tracks)
+    assert utter.kind == "toddler_utterance"
+    assert utter.params["track"]["title"] == "咏鹅"
+
+
+@pytest.mark.asyncio
+async def test_state_machine_fast_path_skips_llm_and_sets_echo_cooldown(tmp_path: Path):
+    """Verifies fast-path utterance saves WAV clip, speaks with echo cooldown, and makes 0 LLM calls."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.audio.echo_cooldown_ms = 500
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=True)
+
+    repo = Repository(cfg.db_path)
+    lib = MediaLibrary(cfg, repo)
+    fetcher = BilibiliFetcher(cfg, repo)
+    player = AudioPlayer(cfg, sink=NullAudioSink())
+    spy_llm = _SpyLLM()
+    stub_tts = _StubTTS()
+    stub_asr = _StubASR(fixed_text="鹅鹅鹅")
+
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=lib,
+        fetcher=fetcher,
+        player=player,
+        asr=stub_asr,  # type: ignore[arg-type]
+        tts=stub_tts,  # type: ignore[arg-type]
+        llm=spy_llm,  # type: ignore[arg-type]
+    )
+
+    pcm = np.full(8000, 0.05, dtype=np.float32)
+    result = await sm.handle_audio_utterance(pcm, sample_rate=16000, source="web_ptt")
+    assert result["route"] == "fast"
+    assert result["action"] == "toddler_utterance"
+    assert spy_llm.calls == []  # OpenCode LM Studio untouched!
+    assert sm.is_listening_suppressed is True  # Inside 500ms post-speech echo cooldown
+    assert Path(result["moment"]["audio_clip_path"]).exists()
+
+    # Dialogue log must be persisted for traceability
+    dialogues = await repo.list_dialogues(limit=5)
+    assert len(dialogues) == 1
+    assert dialogues[0]["transcript"] == "鹅鹅鹅"
+
+    await player.interrupt()
+
+
+def test_clean_spoken_reply_preserves_full_adult_answer_without_markdown():
+    """Prevents adult parenting/knowledge answers from being truncated to 2 short toddler sentences."""
+    raw = (
+        "<think>思考过程</think>两岁宝宝发脾气是很正常的自我意识发展阶段。\n"
+        "- 第一步：大人先保持冷静，蹲下来接纳情绪。\n"
+        "- 第二步：给出两个简单选择帮助转移注意力。\n"
+        "- 第三步：等情绪平复后再简短说明规则。"
+    )
+    cleaned = clean_spoken_reply(raw)
+    assert "<think>" not in cleaned
+    assert "- " not in cleaned
+    assert "第一步" in cleaned and "第三步" in cleaned
+
+
+def test_tts_text_sanitization_and_poetic_clause_pacing():
+    """Prevents Matcha OOV symbols (《》“”~) and ensures poem recitation pauses between lines."""
+    assert "《" not in sanitize_tts_text("《咏鹅》~“白毛浮绿水”")
+    segments = split_speech_segments("鹅，鹅，鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", poetic=True)
+    assert len(segments) >= 4
+    assert all(pause >= 0.24 for _, pause in segments)
+
+
+@pytest.mark.asyncio
+async def test_player_defaults_to_no_loop_and_enforces_single_channel_interrupt(tmp_path: Path):
+    """Prevents default auto-looping and guarantees interrupting playback never overlaps streams."""
+    import asyncio
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    sink = NullAudioSink(simulate_realtime=True)
+    player = AudioPlayer(cfg, sink=sink)
+    assert player.snapshot.repeat_mode == "off"
+
+    long_pcm = np.zeros(16000 * 2, dtype=np.float32)
+    t1 = asyncio.create_task(player.play_tts_pcm(long_pcm, 16000))
+    await asyncio.sleep(0.06)
+    await player.interrupt()
+    await t1
+
+    t2 = asyncio.create_task(player.play_tts_pcm(np.zeros(4000, dtype=np.float32), 16000))
+    await t2
+    assert sink.max_concurrent_streams == 1

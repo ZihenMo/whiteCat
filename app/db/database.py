@@ -1,0 +1,162 @@
+"""SQLite database initialization, schema migrations, and poem seeding."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import aiosqlite
+
+from app.media.pinyin_utils import build_pinyin_index
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    pinyin TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'song' CHECK(category IN ('poem', 'song', 'story')),
+    author TEXT NOT NULL DEFAULT '',
+    lyrics_text TEXT NOT NULL DEFAULT '',
+    imagery_note TEXT NOT NULL DEFAULT '',
+    audio_path TEXT,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    source_type TEXT NOT NULL DEFAULT 'local' CHECK(source_type IN ('local', 'bilibili_cache', 'tts_only')),
+    source_url TEXT NOT NULL DEFAULT '',
+    is_blacklisted INTEGER NOT NULL DEFAULT 0,
+    play_count INTEGER NOT NULL DEFAULT 0,
+    utterance_count INTEGER NOT NULL DEFAULT 0,
+    last_played_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_category ON tracks(category);
+CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(playlist_id, track_id)
+);
+
+CREATE TABLE IF NOT EXISTS play_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL DEFAULT 'audio' CHECK(mode IN ('audio', 'tts_recite')),
+    listened_sec REAL NOT NULL DEFAULT 0.0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    played_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_logs_played_at ON play_logs(played_at);
+CREATE INDEX IF NOT EXISTS idx_play_logs_track_id ON play_logs(track_id);
+
+CREATE TABLE IF NOT EXISTS toddler_moments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    moment_type TEXT NOT NULL DEFAULT 'auto_utterance' CHECK(moment_type IN ('auto_utterance', 'manual_recording')),
+    transcript TEXT NOT NULL DEFAULT '',
+    audio_clip_path TEXT,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT '',
+    is_starred INTEGER NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_moments_recorded_at ON toddler_moments(recorded_at);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS dialogue_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL DEFAULT 'ptt',
+    transcript TEXT NOT NULL DEFAULT '',
+    route TEXT NOT NULL DEFAULT '',
+    reply_text TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_dialogue_logs_created_at ON dialogue_logs(created_at);
+"""
+
+
+async def init_database(db_path: Path, seed_poems: bool = True) -> None:
+    """Create schema, default weekly playlist, and initial 20 toddler poems if absent."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(db_path) as db:
+        await db.executescript(SCHEMA_SQL)
+        # Ensure default weekly rotation playlist exists
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO playlists (slug, name, description)
+            VALUES ('weekly_rotation', '本周主听清单', '2岁磨耳朵固定循环清单，窄而深地反复听')
+            """
+        )
+
+        if seed_poems:
+            cursor = await db.execute("SELECT COUNT(*) FROM tracks WHERE category = 'poem'")
+            row = await cursor.fetchone()
+            existing_poems = row[0] if row else 0
+            if existing_poems == 0:
+                await _seed_default_poems(db)
+
+        await db.commit()
+
+
+async def _seed_default_poems(db: aiosqlite.Connection) -> None:
+    seed_file = Path(__file__).resolve().parent / "seed_poems.json"
+    poems = json.loads(seed_file.read_text(encoding="utf-8"))
+
+    cursor = await db.execute("SELECT id FROM playlists WHERE slug = 'weekly_rotation'")
+    row = await cursor.fetchone()
+    weekly_id = row[0] if row else None
+
+    weekly_pos = 0
+    for poem in poems:
+        title = poem["title"]
+        lyrics = poem.get("lyrics_text", "")
+        pinyin = build_pinyin_index(title, lyrics)
+        cur = await db.execute(
+            """
+            INSERT INTO tracks (
+                title, pinyin, category, author, lyrics_text, imagery_note,
+                audio_path, duration_sec, source_type, source_url
+            ) VALUES (?, ?, 'poem', ?, ?, ?, NULL, 0.0, 'tts_only', '')
+            """,
+            (
+                title,
+                pinyin,
+                poem.get("author", ""),
+                lyrics,
+                poem.get("imagery_note", ""),
+            ),
+        )
+        track_id = cur.lastrowid
+        if weekly_id is not None and poem.get("in_default_weekly"):
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO playlist_items (playlist_id, track_id, position)
+                VALUES (?, ?, ?)
+                """,
+                (weekly_id, track_id, weekly_pos),
+            )
+            weekly_pos += 1

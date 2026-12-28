@@ -1,0 +1,18 @@
+{
+  "name": "白猫 · 宝宝语音伴侣",
+  "short_name": "白猫",
+  "description": "无屏纯本地儿童 AI 语音伴侣家长遥控与磨耳朵成长记录",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FCF9F3",
+  "theme_color": "#FCF9F3",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
