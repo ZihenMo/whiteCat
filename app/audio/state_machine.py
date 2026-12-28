@@ -182,7 +182,7 @@ class InteractionStateMachine:
         base_speed = float(self.config.voice_models.sherpa_tts_speed)
         poem_speed = round(max(0.55, base_speed * self.config.voice_models.poem_speed_ratio), 3)
 
-        intro = f"古诗，{title}，作者{author}。" if author else f"古诗，{title}。"
+        intro = f"{title}，{author}。" if author else f"{title}。"
         verse_text = f"{intro}{lyrics}" if lyrics else intro
         closing_text = f"{title}念完啦，想再听一遍可以说再听一遍。"
         outro_text = f"{imagery}{closing_text}" if imagery else closing_text
@@ -191,7 +191,7 @@ class InteractionStateMachine:
         # Cache key depends on active TTS engine/detail + text + speed so switching voices refreshes cleanly
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        sig_src = f"v2|{self.tts.name}|{self.tts.detail}|{poem_speed}|{verse_text}|{outro_text}"
+        sig_src = f"v3_natural|{self.tts.name}|{self.tts.detail}|{poem_speed}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
@@ -208,7 +208,7 @@ class InteractionStateMachine:
                     raw = wf.readframes(wf.getnframes())
                     full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             else:
-                # Slow poetic verses + gentle conversational imagery/closing stitched into ONE seamless WAV!
+                # Single continuous natural pass for verses (no artificial dead pauses!) + gentle outro
                 verse_pcm, sr = await self.tts.synthesize(verse_text, speed=poem_speed, poetic=True)
                 if verse_pcm.size == 0:
                     return 0.0
@@ -222,9 +222,9 @@ class InteractionStateMachine:
                     start_cue = _resample_linear(start_cue, cue_sr, sr)
                     end_cue = _resample_linear(end_cue, cue_sr, sr)
 
-                gap_after_start = np.zeros(int(sr * 0.25), dtype=np.float32)
-                gap_before_end = np.zeros(int(sr * 0.60), dtype=np.float32)
-                gap_before_outro = np.zeros(int(sr * 0.28), dtype=np.float32)
+                gap_after_start = np.zeros(int(sr * 0.20), dtype=np.float32)
+                gap_before_end = np.zeros(int(sr * 0.45), dtype=np.float32)
+                gap_before_outro = np.zeros(int(sr * 0.25), dtype=np.float32)
 
                 segments = [start_cue, gap_after_start, verse_pcm, gap_before_end, end_cue]
                 if outro_pcm.size > 0:

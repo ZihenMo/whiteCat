@@ -60,7 +60,7 @@ class VoiceModelsConfig(BaseModel):
     sherpa_tts_fallback_dir: str = "models/matcha-icefall-zh-baker"
     sherpa_tts_vocoder: str = "models/vocos-22khz-univ.onnx"
     sherpa_tts_sid: int = 52
-    sherpa_tts_speed: float = 0.96
+    sherpa_tts_speed: float = 1.0
     poem_speed_ratio: float = Field(default=0.80, ge=0.50, le=1.0)
     cosyvoice_base_url: str = "http://127.0.0.1:50000"
     cosyvoice_ref_audio: str = "data/assets/voice_ref/parent_ref.wav"

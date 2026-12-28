@@ -130,6 +130,7 @@ class SherpaTTSEngine:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._tts = None
+        self._is_kokoro = False
         self.is_ready = False
         self.detail = "uninitialized"
         self._try_load()
@@ -176,6 +177,7 @@ class SherpaTTSEngine:
                     provider="cpu",
                 )
                 self._tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=model_cfg))
+                self._is_kokoro = True
                 self._sid = int(self.config.voice_models.sherpa_tts_sid)
                 self.is_ready = True
                 self.detail = f"kokoro v1.1 CPU (sid={self._sid})"
@@ -259,18 +261,60 @@ class SherpaTTSEngine:
             return np.zeros(0, dtype=np.float32), 22050
 
         def _gen() -> tuple[np.ndarray, int]:
-            pieces: list[np.ndarray] = []
-            sr = 22050
             sid = getattr(self, "_sid", 0)
+            if self._is_kokoro:
+                # Kokoro handles Chinese punctuation & poetic cadence natively in a single pass.
+                # NEVER chop poems into 5-char fragments with forced dead silence (breaks prosody/tones).
+                cleaned = sanitize_tts_text(text)
+                if not cleaned:
+                    return np.zeros(0, dtype=np.float32), 24000
+                # Only chunk very long passages (>140 chars) at sentence boundaries
+                chunks: list[str] = []
+                if len(cleaned) <= 140:
+                    chunks = [cleaned]
+                else:
+                    buf = ""
+                    parts = _SENTENCE_SPLIT_RE.split(cleaned)
+                    i = 0
+                    while i < len(parts):
+                        sent = (parts[i] + (parts[i + 1] if i + 1 < len(parts) else "")).strip()
+                        i += 2
+                        if not sent:
+                            continue
+                        if buf and len(buf) + len(sent) > 140:
+                            chunks.append(buf)
+                            buf = sent
+                        else:
+                            buf += sent
+                    if buf:
+                        chunks.append(buf)
+
+                pieces: list[np.ndarray] = []
+                sr = 24000
+                for idx, chunk_text in enumerate(chunks):
+                    audio = self._tts.generate(chunk_text, sid=sid, speed=spd)
+                    samples = np.asarray(audio.samples, dtype=np.float32)
+                    sr = int(audio.sample_rate)
+                    if samples.size == 0:
+                        continue
+                    pieces.append(samples)
+                    if idx < len(chunks) - 1:
+                        pieces.append(np.zeros(int(sr * 0.15), dtype=np.float32))
+                if not pieces:
+                    return np.zeros(0, dtype=np.float32), sr
+                full = np.concatenate(pieces)
+                return apply_cosine_fades(full, sr, fade_in_ms=20.0, fade_out_ms=220.0), sr
+
+            # Legacy Matcha / VITS path
+            pieces = []
+            sr = 22050
             for idx, (seg_text, pause_sec) in enumerate(segments):
-                # Append terminal Chinese period for Kokoro prosody closure (prevents open-vowel trailing artifacts)
                 spoken_seg = seg_text if seg_text.endswith(("。", "！", "？")) else f"{seg_text}。"
                 audio = self._tts.generate(spoken_seg, sid=sid, speed=spd)
                 samples = np.asarray(audio.samples, dtype=np.float32)
                 sr = int(audio.sample_rate)
                 if samples.size == 0:
                     continue
-                # Gentle micro-fade on each phrase to prevent clicks between clauses
                 is_last = idx == len(segments) - 1
                 samples = apply_cosine_fades(
                     samples,

@@ -59,8 +59,8 @@ voice_models:
   sherpa_tts_fallback_dir: "models/matcha-icefall-zh-baker"
   sherpa_tts_vocoder: "models/vocos-22khz-univ.onnx"
   sherpa_tts_sid: 52
-  sherpa_tts_speed: 0.96
-  # 朗诵古诗比正常语速放慢约 20%~23%（落在 Kokoro 最自然清澈的慢速区间）
+  sherpa_tts_speed: 1.0
+  # 朗诵古诗比正常语速慢 20%（整首整段自然合成，不强拆诗句/不插入死静音）
   poem_speed_ratio: 0.80
   # 可选：CosyVoice2 本地流式服务地址（需克隆家长声线时启用）
   cosyvoice_base_url: "http://127.0.0.1:50000"
