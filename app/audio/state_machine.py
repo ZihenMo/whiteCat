@@ -486,6 +486,7 @@ class InteractionStateMachine:
     async def play_animal_sfx(self, animal: dict[str, Any], *, announce: bool = True) -> dict[str, Any]:
         """Play a smooth 6-8s local animal sound clip once (never loops, never abrupt)."""
         await self._cancel_animal_game_task()
+        await self._set_state("THINKING", f"收到：{animal['name']}")
         await self.player.interrupt()
         if not animal.get("available") or not animal.get("audio_path"):
             await self.speak(f"本地还没有下载{animal['name']}的原声文件哦。")
@@ -507,6 +508,7 @@ class InteractionStateMachine:
     ) -> dict[str, Any]:
         """Randomly play 2-3 animal sounds with a 5-second pause between them, then stop cleanly."""
         await self._cancel_animal_game_task()
+        await self._set_state("THINKING", "已收到猜动物请求")
         await self.player.interrupt()
 
         available = self.sfx.list_animals(only_available=True)
@@ -601,12 +603,12 @@ class InteractionStateMachine:
             return {"status": "ignored_too_short"}
 
         # Stop any active game sequence or speech/media immediately BEFORE waiting for _busy_lock
+        await self._set_state("THINKING", "已收到，正在听...")
         await self._cancel_animal_game_task()
         await self.player.interrupt()
 
         async with self._busy_lock:
             t0 = time.monotonic()
-            await self._set_state("THINKING", "正在识别...")
             transcript = await self.asr.transcribe(pcm_float32, sample_rate)
             logger.info("[ASR][%s] transcript=%r (%.0fms)", source, transcript, (time.monotonic() - t0) * 1000)
             cleaned_tr = clean_text(transcript)
@@ -624,12 +626,12 @@ class InteractionStateMachine:
         clean = text.strip()
         if not clean:
             return {"status": "empty"}
+        await self._set_state("THINKING", "已收到，正在听...")
         await self._cancel_animal_game_task()
         await self.player.interrupt()
         async with self._busy_lock:
             t0 = time.monotonic()
             logger.info("[TEXT] transcript=%r", clean)
-            await self._set_state("THINKING", clean)
             await self._emit("asr_transcript", {"text": clean, "source": "text"})
             return await self._dispatch_transcript(
                 clean, raw_pcm=None, sample_rate=self.config.audio.sample_rate, source="text", started_at=t0
@@ -822,17 +824,29 @@ class InteractionStateMachine:
         params = action.params
 
         if kind == "conversation_dismiss":
+            if self.config.companion.continuous_conversation_enabled:
+                self.config.companion.continuous_conversation_enabled = False
+                if self.repo is not None:
+                    try:
+                        await self.repo.set_settings({"continuous_conversation_enabled": False})
+                    except Exception:
+                        logger.exception("Failed to persist continuous conversation off")
+                await self._emit(
+                    "settings_updated",
+                    {"settings": {"continuous_conversation_enabled": False}},
+                )
             reply = random.choice([None, "是！", "喵呜～"])
             if reply:
                 await self.speak(reply)
             else:
-                await self._set_state("IDLE", "白猫已退下")
+                await self._set_state("IDLE", "白猫已退下，等待唤醒")
             return {
                 "route": "fast",
                 "action": kind,
                 "reply": reply or "",
                 "dismissed": True,
                 "conversation_continue": False,
+                "continuous_conversation_enabled": False,
             }
 
         if kind == "start_animal_game":

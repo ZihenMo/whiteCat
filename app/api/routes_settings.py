@@ -19,6 +19,21 @@ async def health(request: Request) -> dict[str, Any]:
     rt = request.app.state.runtime
     lan_ip = detect_lan_ip()
     models = await rt.llm.probe_models()
+    configured_model = (rt.config.llm.model or "").strip()
+    server_reachable = bool(getattr(rt.llm, "server_reachable", False))
+    if configured_model and configured_model.lower() != "auto" and models:
+        configured_loaded = any(m.lower() == configured_model.lower() for m in models)
+    else:
+        configured_loaded = bool(models)
+    llm_online = bool(models) and configured_loaded
+    if not server_reachable and not models:
+        llm_detail = "LM Studio 服务未连接"
+    elif not models:
+        llm_detail = "服务已连接，但本地模型尚未加载"
+    elif not configured_loaded:
+        llm_detail = f"配置模型 {configured_model} 尚未加载"
+    else:
+        llm_detail = f"已加载 {len(models)} 个模型"
     return {
         "status": "ok",
         "version": __version__,
@@ -36,7 +51,9 @@ async def health(request: Request) -> dict[str, Any]:
                 "base_url": rt.config.llm.base_url,
                 "configured_model": rt.config.llm.model,
                 "available_models": models,
-                "online": rt.llm.server_reachable or len(models) > 0,
+                "online": llm_online,
+                "server_reachable": server_reachable,
+                "detail": llm_detail,
                 "disable_thinking": rt.config.llm.disable_thinking,
             },
         },
@@ -67,11 +84,26 @@ async def test_llm_connection(request: Request) -> dict[str, Any]:
     t0 = time.monotonic()
     models = await rt.llm.probe_models()
     if not models:
+        err = (
+            f"已连接 {rt.config.llm.base_url}，但本地模型尚未加载，请先在 LM Studio 中加载模型"
+            if getattr(rt.llm, "server_reachable", False)
+            else f"无法连接 {rt.config.llm.base_url}，请确认 LM Studio 本地服务已开启"
+        )
         return {
             "online": False,
             "models": [],
             "latency_ms": int((time.monotonic() - t0) * 1000),
-            "error": f"无法连接 {rt.config.llm.base_url}，请确认 LM Studio 本地服务已开启",
+            "error": err,
+        }
+    configured_model = (rt.config.llm.model or "").strip()
+    if configured_model and configured_model.lower() != "auto" and not any(
+        m.lower() == configured_model.lower() for m in models
+    ):
+        return {
+            "online": False,
+            "models": models,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"配置模型 {configured_model} 尚未加载，请先加载模型或把模型名改为 auto",
         }
     resp = await rt.llm.chat_with_tools("打个招呼吧")
     return {

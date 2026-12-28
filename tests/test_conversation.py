@@ -184,7 +184,57 @@ async def test_dismiss_random_reply_and_ending_without_llm(tmp_path: Path, monke
     assert outcomes == ["", "是！", "喵呜～"]
     assert tts.spoken == ["是！", "喵呜～"]
     assert llm.calls == []
+    assert cfg.companion.continuous_conversation_enabled is False
+    saved = await repo.get_all_settings()
+    assert saved["continuous_conversation_enabled"] is False
     assert any("[ROUTE=fast] action=conversation_dismiss" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_ends_continuous_session_and_returns_to_wake_standby():
+    sm = _FakeSM()
+    sm.state = "IDLE"
+    im = _make_manager(sm)
+    await im._arm_conversation("c1", via="ptt")
+    assert im.conversation_active is True
+
+    await im._after_turn_result(
+        "c1",
+        {"route": "fast", "action": "conversation_dismiss", "dismissed": True, "conversation_continue": False},
+        via="stream",
+        from_stream=True,
+    )
+    assert sm.state == "IDLE"
+    assert im.conversation_active is False
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is False
+        and data.get("reason") == "dismissed"
+        for event, data in sm.events
+    )
+
+    # Once dismissed, VAD conversation is off: a chunk cannot trigger a turn without wake word.
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    assert sm.utterances == []
+
+
+@pytest.mark.asyncio
+async def test_disabling_continuous_mode_stops_active_session_and_returns_to_standby():
+    sm = _FakeSM()
+    sm.state = "LISTENING"
+    im = _make_manager(sm)
+    await im._arm_conversation("c1", via="ptt")
+    im.config.companion.continuous_conversation_enabled = False
+
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    assert im.conversation_active is False
+    assert sm.state == "IDLE"
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is False
+        and data.get("reason") == "dismissed"
+        for event, data in sm.events
+    )
 
 
 @pytest.mark.asyncio

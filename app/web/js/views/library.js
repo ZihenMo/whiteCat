@@ -1,9 +1,10 @@
 /** Tab 2: Weekly Ear-Training Rotation, Track Library, Bulk MP3 Upload, and Bilibili Search/Import. */
 
-import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js";
+import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229d";
 
 export function renderLibraryView(container, ctx) {
   const { store, showToast, refreshLibrary, renderActiveTab } = ctx;
+  const runListening = ctx.withListeningPending || ((task) => task());
   const role = store.settings.role_name || "白猫";
 
   const filtered = (store.tracks || []).filter((t) => {
@@ -177,7 +178,7 @@ export function renderLibraryView(container, ctx) {
 
   container.querySelector("#btn-lib-play-weekly")?.addEventListener("click", async () => {
     try {
-      await apiFetch("/api/playback/control", { method: "POST", body: { action: "play_weekly" } });
+      await runListening(() => apiFetch("/api/playback/control", { method: "POST", body: { action: "play_weekly" } }));
       showToast("开始播放本周主听清单");
     } catch (err) {
       showToast(err.message);
@@ -190,7 +191,7 @@ export function renderLibraryView(container, ctx) {
       const id = Number(btn.dataset.play);
       const mode = btn.dataset.mode || "auto";
       try {
-        await apiFetch(`/api/tracks/${id}/play`, { method: "POST", body: { prefer_mode: mode } });
+        await runListening(() => apiFetch(`/api/tracks/${id}/play`, { method: "POST", body: { prefer_mode: mode } }));
         showToast("已开始播放");
       } catch (err) {
         showToast(err.message);

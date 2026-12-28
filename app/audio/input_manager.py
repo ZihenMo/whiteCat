@@ -263,7 +263,7 @@ class AudioInputManager:
                     await self.sm._set_state("IDLE")
             return
         if result.get("dismissed"):
-            await self._end_conversation(reason="dismissed", set_idle=False, force_emit=True)
+            await self._end_conversation(reason="dismissed", set_idle=True, force_emit=True)
             return
         if from_stream and self._active_stream_client != client_id:
             await self._end_conversation(reason="stream_stopped", set_idle=False)
@@ -408,6 +408,9 @@ class AudioInputManager:
 
         # 3. Active continuous conversation: VAD directly, no wake word needed.
         if self._conversation_active:
+            if not self._conversation_enabled():
+                await self._end_conversation(reason="dismissed", set_idle=True)
+                return
             if self._conversation_client_id != client_id:
                 await self._end_conversation(reason="client_changed", set_idle=False)
                 return

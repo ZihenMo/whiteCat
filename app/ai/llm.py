@@ -304,16 +304,13 @@ class LMStudioClient:
                 self.server_reachable = True
                 payload = resp.json()
                 data = payload.get("data") or []
-                models = [
+                return [
                     str(item["id"])
                     for item in data
                     if isinstance(item, dict)
                     and item.get("id")
                     and "embed" not in str(item["id"]).lower()
                 ]
-                if not models and self.config.llm.model and self.config.llm.model.lower() != "auto":
-                    return [self.config.llm.model]
-                return models
         except Exception as exc:
             self.server_reachable = False
             logger.debug("LLM server probe failed: %s", exc)

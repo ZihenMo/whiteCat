@@ -42,11 +42,18 @@ class _FakeTTS:
 
 
 class _FakeLLM:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        models: list[str] | None = None,
+        *,
+        server_reachable: bool = True,
+    ) -> None:
         self.call_count = 0
+        self.models = ["qwen4-35b-a3b"] if models is None else list(models)
+        self.server_reachable = server_reachable
 
     async def probe_models(self) -> list[str]:
-        return ["qwen4-35b-a3b"]
+        return list(self.models)
 
     async def chat_with_tools(
         self,
@@ -74,12 +81,20 @@ def _make_wav_bytes(duration_sec: float = 0.5, sr: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def _build_test_client(tmp_path: Path, asr_text: str = "鹅鹅鹅"):
+def _build_test_client(
+    tmp_path: Path,
+    asr_text: str = "鹅鹅鹅",
+    *,
+    llm: _FakeLLM | None = None,
+    llm_model: str | None = None,
+):
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     cfg.audio.enable_local_mic = False
     cfg.audio.max_volume_cap = 0.70
-    fake_llm = _FakeLLM()
+    if llm_model is not None:
+        cfg.llm.model = llm_model
+    fake_llm = llm or _FakeLLM()
     app = create_app(
         cfg,
         audio_sink=NullAudioSink(),
@@ -288,6 +303,111 @@ def test_ws_ptt_stop_does_not_block_receive_loop(tmp_path: Path):
             assert seen.index("pong") < seen.index("command_result")
 
 
+async def test_probe_models_does_not_fabricate_configured_model_when_empty(monkeypatch):
+    """LM Studio may return data: [] while reachable; health must not claim the configured model is loaded."""
+    from app.ai.llm import LMStudioClient
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"object": "list", "data": []}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers: dict | None = None) -> _Resp:
+            return _Resp()
+
+    monkeypatch.setattr("app.ai.llm.httpx.AsyncClient", _FakeAsyncClient)
+    cfg = AppConfig()
+    cfg.llm.base_url = "http://127.0.0.1:47832/v1"
+    cfg.llm.model = "qwen4-35b-a3b-ud-iq4_xs"
+    llm = LMStudioClient(cfg)
+    assert await llm.probe_models() == []
+    assert llm.server_reachable is True
+
+
+def test_health_reports_unloaded_model_when_server_reachable_without_models(tmp_path: Path):
+    """Prevents green/online LLM status when local server is reachable but no model is loaded."""
+    server_dir = tmp_path / "unloaded"
+    server_dir.mkdir()
+    llm = _FakeLLM(models=[], server_reachable=True)
+    client, _ = _build_test_client(server_dir, llm=llm)
+    with client:
+        info = client.get("/api/health").json()["engines"]["llm"]
+        assert info["online"] is False
+        assert info["server_reachable"] is True
+        assert info["available_models"] == []
+        assert "未加载" in info["detail"]
+
+        test_res = client.post("/api/settings/test-llm").json()
+        assert test_res["online"] is False
+        assert "尚未加载" in test_res["error"]
+        assert llm.call_count == 0
+
+
+def test_health_reports_offline_when_llm_server_unreachable(tmp_path: Path):
+    """Distinguishes an unreachable LLM server from a reachable server with no loaded model."""
+    offline_dir = tmp_path / "offline"
+    offline_dir.mkdir()
+    llm = _FakeLLM(models=[], server_reachable=False)
+    client, _ = _build_test_client(offline_dir, llm=llm)
+    with client:
+        info = client.get("/api/health").json()["engines"]["llm"]
+        assert info["online"] is False
+        assert info["server_reachable"] is False
+        assert "未连接" in info["detail"]
+
+        test_res = client.post("/api/settings/test-llm").json()
+        assert test_res["online"] is False
+        assert "无法连接" in test_res["error"]
+
+
+def test_health_reports_configured_model_not_loaded(tmp_path: Path):
+    """Keeps LLM offline when the server has another model loaded than the configured one."""
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    llm = _FakeLLM(models=["other-model"], server_reachable=True)
+    client, _ = _build_test_client(
+        mismatch_dir,
+        llm=llm,
+        llm_model="qwen4-35b-a3b-ud-iq4_xs",
+    )
+    with client:
+        info = client.get("/api/health").json()["engines"]["llm"]
+        assert info["online"] is False
+        assert info["server_reachable"] is True
+        assert info["available_models"] == ["other-model"]
+        assert "配置模型" in info["detail"]
+
+        test_res = client.post("/api/settings/test-llm").json()
+        assert test_res["online"] is False
+        assert "配置模型" in test_res["error"]
+        assert llm.call_count == 0
+
+
+def test_health_reports_online_when_configured_model_loaded(tmp_path: Path):
+    """Confirms the default fake LLM with loaded models still reports online/reachable."""
+    online_dir = tmp_path / "online"
+    online_dir.mkdir()
+    llm = _FakeLLM(models=["qwen4-35b-a3b"], server_reachable=True)
+    client, _ = _build_test_client(online_dir, llm=llm)
+    with client:
+        info = client.get("/api/health").json()["engines"]["llm"]
+        assert info["online"] is True
+        assert info["server_reachable"] is True
+        assert info["available_models"] == ["qwen4-35b-a3b"]
+
+
 def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Path):
     """Prevents regressing removed home clutter, unsafe markdown, or old settings copy."""
     from pathlib import Path as _Path
@@ -300,16 +420,38 @@ def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Pat
     markdown_js = (web / "js" / "markdown.js").read_text(encoding="utf-8")
     css = (web / "styles" / "main.css").read_text(encoding="utf-8")
 
+    animals_js = (web / "js" / "views" / "animals.js").read_text(encoding="utf-8")
     assert "speech-dock" in index_html
+    assert 'id="state-pill"' in index_html
+    assert '<button id="state-pill"' in index_html
+    assert "待唤醒" in index_html
     assert "markdown.js" in app_js
     assert "conversation_state" in app_js
+    assert "settings_updated" in app_js
+    assert "在听" in app_js
+    assert "STOPPABLE_STATES" in app_js
+    assert 'action: "interrupt"' in app_js
+    assert "withListeningPending" in app_js
+    assert "handsfree-toggle" not in home_js
+    assert "btn-hero-stop" not in home_js
     assert "text-drawer" not in home_js
     assert "now-playing" not in home_js
     assert "volume-rail" in home_js
+    assert "input type=\"range\"" not in home_js
+    assert "setPointerCapture" in home_js
+    assert "pointermove" in home_js
+    assert "松开发送" in home_js
+    assert "withListeningPending" in animals_js
+    assert "handsFreeWake: true" in app_js
+    assert "toggleHandsFreeWake" not in app_js
     assert "全本地离线闭环" not in settings_js
     assert "自动屏蔽 JBL 蓝牙麦" not in settings_js
+    assert "模型未加载" in settings_js
+    assert "server_reachable" in settings_js
     assert "settings-advanced-modal" in settings_js
     assert "ui-switch" in css
     assert "speech-dock" in css
+    assert "state-pill.stoppable" in css
+    assert ".status-dot.warn" in css
     assert "escapeHtml" in markdown_js
     assert "javascript:" not in markdown_js

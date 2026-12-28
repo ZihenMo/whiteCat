@@ -86,7 +86,17 @@ export class MicStreamer {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
     if (ctx.state === "suspended") {
-      await ctx.resume();
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("audio context suspended")), 700)),
+        ]);
+      } catch (_) {
+        try { await ctx.close(); } catch (_) {}
+        stream.getTracks().forEach((t) => t.stop());
+        if (mySession !== this._sessionId) return false;
+        throw new Error("浏览器需要先点按页面授权音频，请按住首页按钮说话");
+      }
     }
 
     if (mySession !== this._sessionId) {

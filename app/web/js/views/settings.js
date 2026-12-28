@@ -1,6 +1,6 @@
 /** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229d";
 
 let cachedDevices = null;
 
@@ -70,6 +70,10 @@ export async function renderSettingsView(container, ctx) {
   const resolvedModel = s.llm_model && s.llm_model !== "auto"
     ? s.llm_model
     : llmModel[0] || "自动探测";
+  const llmOnline = Boolean(engines.llm?.online);
+  const llmReachable = Boolean(engines.llm?.server_reachable);
+  const llmDotClass = llmOnline ? "online" : llmReachable ? "warn" : "offline";
+  const llmStatusText = llmOnline ? "就绪" : llmReachable ? "模型未加载" : "未连接";
 
   const closeExistingModal = () => {
     document.getElementById("settings-advanced-modal")?.remove();
@@ -156,10 +160,10 @@ export async function renderSettingsView(container, ctx) {
         </div>
       </div>
       <div class="status-summary">
-        <div class="status-line">
-          <span class="status-dot ${engines.llm?.online ? "online" : "offline"}"></span>
+        <div class="status-line" title="${escapeHtml(engines.llm?.detail || "")}">
+          <span class="status-dot ${llmDotClass}"></span>
           <span class="status-label">大模型</span>
-          <span class="status-value">${engines.llm?.online ? "在线" : "离线"} · ${escapeHtml(resolvedModel)}</span>
+          <span class="status-value">${llmStatusText} · ${escapeHtml(resolvedModel)}</span>
         </div>
         <div class="status-line">
           <span class="status-dot ${engines.kws?.ready ? "online" : "offline"}"></span>
@@ -186,7 +190,7 @@ export async function renderSettingsView(container, ctx) {
       <div class="setting-row">
         <div class="setting-row-main">
           <div class="setting-row-title">开启连续对话</div>
-          <div class="setting-row-desc">唤醒或点按说完后继续聆听，无需重复唤醒</div>
+          <div class="setting-row-desc">唤醒或点按说完后继续聆听；说“退下吧”会关闭本模式并回到待唤醒</div>
         </div>
         ${switchHtml("set-continuous-enabled", continuousEnabled, "开启连续对话")}
       </div>

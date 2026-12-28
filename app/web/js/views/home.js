@@ -1,10 +1,11 @@
-/** Tab 1: Giant circular voice orb, vertical volume rail, and icon-only hands-free/stop controls. */
+/** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and borderless vertical volume slider. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229b";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
+import { apiFetch } from "/static/js/api.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
 
 let _ctxRef = null;
 let _windowReleaseBound = false;
+let _volumeDragging = false;
 
 export function setOrbAudioLevel(level) {
   const stage = document.getElementById("orb-stage");
@@ -30,19 +31,13 @@ async function _handleGlobalPointerRelease() {
   updateHomeViewInPlace(store);
   await micStreamer.stop();
 
-  const resumeHandsFree = store.resumeHandsFreeAfterPtt;
-  store.resumeHandsFreeAfterPtt = false;
-  const continuousEnabled = store.settings.continuous_conversation_enabled !== false;
-  if (!resumeHandsFree && !continuousEnabled) return;
-
   store.streamStarting = true;
   try {
     const ok = await micStreamer.start("stream");
-    if (resumeHandsFree) store.handsFreeWake = Boolean(ok);
-    if (!ok) store.handsFreeWake = false;
+    store.handsFreeWake = Boolean(ok);
   } catch (err) {
     store.handsFreeWake = false;
-    showToast?.(err.message || "无法继续监听，请重新点按说话", 3600);
+    showToast?.(err.message || "无法继续免提监听，请重新点按说话", 3600);
   } finally {
     store.streamStarting = false;
   }
@@ -51,14 +46,16 @@ async function _handleGlobalPointerRelease() {
 
 export function mountHomeView(container, ctx) {
   _ctxRef = ctx;
-  const { store, micStreamer, showToast, toggleHandsFreeWake } = ctx;
+  _volumeDragging = false;
+  const { store, micStreamer, showToast } = ctx;
   const micOk = MicStreamer.isSupported();
   const pb = store.playback || {};
-  const volPct = Math.round(Number(pb.volume ?? 0.5) * 100);
   const capPct = Math.round(Number(pb.max_volume_cap ?? 0.7) * 100);
+  const volPct = Math.max(5, Math.min(Math.round(Number(pb.volume ?? 0.5) * 100), capPct));
+  const initialRatio = (volPct - 5) / Math.max(1, capPct - 5);
 
   container.innerHTML = `
-    <section class="card voice-hero">
+    <section class="card voice-hero home-voice-panel">
       <div class="orb-layout">
         <div id="orb-stage" class="orb-stage">
           <div class="orb-ring r3"></div>
@@ -72,20 +69,23 @@ export function mountHomeView(container, ctx) {
         </div>
         <div class="volume-rail" aria-label="音量控制">
           <span class="volume-rail-icon" aria-hidden="true">🔊</span>
-          <div class="volume-rail-track">
-            <input type="range" id="vol-slider" class="v-slider" min="5" max="${capPct}" value="${Math.min(volPct, capPct)}" aria-label="音量" />
+          <div
+            class="volume-rail-track"
+            id="vol-track"
+            role="slider"
+            tabindex="0"
+            aria-label="音量"
+            aria-orientation="vertical"
+            aria-valuemin="5"
+            aria-valuemax="${capPct}"
+            aria-valuenow="${volPct}"
+            style="--vol-ratio:${initialRatio.toFixed(4)}"
+          >
+            <div class="volume-rail-fill" aria-hidden="true"></div>
+            <div class="volume-rail-thumb" id="vol-thumb" aria-hidden="true"></div>
           </div>
           <span class="volume-rail-value" id="vol-label">${volPct}%</span>
         </div>
-      </div>
-
-      <div class="voice-mode-bar">
-        <button class="mode-icon-btn" id="btn-handsfree-toggle" type="button" aria-label="开启免提唤醒" aria-pressed="false" title="开启免提唤醒">
-          <span class="mode-icon" aria-hidden="true">👂</span>
-        </button>
-        <button class="mode-icon-btn danger" id="btn-hero-stop" type="button" aria-label="停止打断" title="停止打断">
-          <span class="mode-icon" aria-hidden="true">⏹</span>
-        </button>
       </div>
 
       ${
@@ -98,9 +98,12 @@ export function mountHomeView(container, ctx) {
 
   async function ctrl(action, value = undefined) {
     try {
-      await apiFetch("/api/playback/control", { method: "POST", body: { action, value } });
+      const res = await apiFetch("/api/playback/control", { method: "POST", body: { action, value } });
+      if (res && res.playback) store.playback = { ...store.playback, ...res.playback };
+      return true;
     } catch (err) {
       showToast(err.message);
+      return false;
     }
   }
 
@@ -120,50 +123,113 @@ export function mountHomeView(container, ctx) {
       orbBtn.setPointerCapture(e.pointerId);
     } catch (_) {}
 
-    // Pause hands-free or continuous listening before direct PTT.
-    if (store.handsFreeWake) {
-      store.resumeHandsFreeAfterPtt = true;
-      store.handsFreeWake = false;
-      store.conversationActive = false;
-      await micStreamer.stop();
-    } else {
-      store.resumeHandsFreeAfterPtt = false;
-      if (micStreamer.isActive && micStreamer.mode === "stream") {
-        store.conversationActive = false;
-        await micStreamer.stop();
-      }
-    }
-
     store.pttHolding = true;
+    store.conversationActive = false;
+    store.handsFreeWake = false;
     updateHomeViewInPlace(store);
+
+    // Pause hands-free stream listening before direct PTT.
+    if (micStreamer.isActive || micStreamer.mode) {
+      await micStreamer.stop();
+    }
+    if (!store.pttHolding) return;
+
     try {
       const started = await micStreamer.start("ptt");
-      if (!started) {
+      if (!started && store.pttHolding) {
         store.pttHolding = false;
-        store.resumeHandsFreeAfterPtt = false;
         updateHomeViewInPlace(store);
       }
     } catch (err) {
-      store.pttHolding = false;
-      store.resumeHandsFreeAfterPtt = false;
+      if (store.pttHolding) store.pttHolding = false;
       updateHomeViewInPlace(store);
       showToast(err.message, 4000);
     }
   });
 
-  container.querySelector("#btn-handsfree-toggle")?.addEventListener("click", () => toggleHandsFreeWake());
-  container.querySelector("#btn-hero-stop")?.addEventListener("click", () => {
-    ctrl("interrupt");
-    showToast("已停止播放");
-  });
-
-  const volSlider = container.querySelector("#vol-slider");
+  const volTrack = container.querySelector("#vol-track");
   const volLabel = container.querySelector("#vol-label");
-  volSlider?.addEventListener("input", () => {
-    if (volLabel) volLabel.textContent = `${volSlider.value}%`;
+  const readCap = () => Math.round(Number(store.playback?.max_volume_cap ?? pb.max_volume_cap ?? 0.7) * 100);
+  let committedValue = volPct;
+
+  const paintVolume = (value) => {
+    const cap = readCap();
+    const clamped = Math.max(5, Math.min(cap, Math.round(value)));
+    const ratio = (clamped - 5) / Math.max(1, cap - 5);
+    store.playback.volume = clamped / 100;
+    if (volTrack) {
+      volTrack.style.setProperty("--vol-ratio", ratio.toFixed(4));
+      volTrack.setAttribute("aria-valuemax", String(cap));
+      volTrack.setAttribute("aria-valuenow", String(clamped));
+      volTrack.title = `音量 ${clamped}% · 护耳上限 ${cap}%`;
+    }
+    if (volLabel) {
+      volLabel.textContent = `${clamped}%`;
+      volLabel.title = `护耳上限 ${cap}%`;
+    }
+    return clamped;
+  };
+
+  const valueFromClientY = (clientY) => {
+    const rect = volTrack.getBoundingClientRect();
+    if (!rect.height) return committedValue;
+    const ratio = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+    const cap = readCap();
+    return 5 + ratio * (cap - 5);
+  };
+
+  const commitVolume = async (value) => {
+    const clamped = Math.max(5, Math.min(readCap(), Math.round(value)));
+    if (clamped === committedValue) return;
+    const ok = await ctrl("volume", clamped / 100);
+    if (ok) {
+      committedValue = clamped;
+    } else {
+      paintVolume(committedValue);
+    }
+  };
+
+  volTrack?.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    _volumeDragging = true;
+    volTrack.classList.add("dragging");
+    try {
+      volTrack.setPointerCapture(e.pointerId);
+    } catch (_) {}
+    paintVolume(valueFromClientY(e.clientY));
   });
-  volSlider?.addEventListener("change", (e) => {
-    ctrl("volume", Number(e.target.value) / 100);
+  volTrack?.addEventListener("pointermove", (e) => {
+    if (!_volumeDragging) return;
+    e.preventDefault();
+    paintVolume(valueFromClientY(e.clientY));
+  });
+  const endVolumeDrag = (e) => {
+    if (!_volumeDragging) return;
+    _volumeDragging = false;
+    volTrack.classList.remove("dragging");
+    try {
+      if (e?.pointerId !== undefined && volTrack.hasPointerCapture?.(e.pointerId)) {
+        volTrack.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
+    const finalValue = Math.round(Number(store.playback?.volume ?? 0.5) * 100);
+    commitVolume(finalValue);
+  };
+  volTrack?.addEventListener("pointerup", endVolumeDrag);
+  volTrack?.addEventListener("pointercancel", endVolumeDrag);
+  volTrack?.addEventListener("lostpointercapture", endVolumeDrag);
+  volTrack?.addEventListener("keydown", (e) => {
+    const cap = readCap();
+    const current = Math.round(Number(store.playback?.volume ?? 0.5) * 100);
+    let next = null;
+    if (e.key === "ArrowUp" || e.key === "ArrowRight") next = Math.min(cap, current + 5);
+    else if (e.key === "ArrowDown" || e.key === "ArrowLeft") next = Math.max(5, current - 5);
+    else if (e.key === "Home") next = 5;
+    else if (e.key === "End") next = cap;
+    if (next === null) return;
+    e.preventDefault();
+    const painted = paintVolume(next);
+    commitVolume(painted);
   });
 
   updateHomeViewInPlace(store);
@@ -203,43 +269,38 @@ export function updateHomeViewInPlace(store) {
         : "说完停顿一下自动识别";
     }
   } else if (isThinking) {
-    if (orbIcon) orbIcon.textContent = "⏳";
-    if (orbLabel) orbLabel.textContent = "思考中...";
-    if (orbSub) orbSub.textContent = "长按可随时打断";
+    if (orbIcon) orbIcon.textContent = "👂";
+    if (orbLabel) orbLabel.textContent = "在听...";
+    if (orbSub) orbSub.textContent = "已收到，正在准备回应";
   } else if (isSpeaking) {
     if (orbIcon) orbIcon.textContent = "🔊";
     if (orbLabel) orbLabel.textContent = `${role}正在回答`;
     if (orbSub) orbSub.textContent = "按住可随时打断重说";
   } else if (store.handsFreeWake) {
-    if (orbIcon) orbIcon.textContent = "👂";
-    if (orbLabel) orbLabel.textContent = `喊“${ww}”`;
-    if (orbSub) orbSub.textContent = "免提唤醒已开 · 长按也可直接说";
+    if (orbIcon) orbIcon.textContent = "🎙️";
+    if (orbLabel) orbLabel.textContent = "按住说话";
+    if (orbSub) orbSub.textContent = `喊“${ww}”免提 · 也可按住说话，松开发送`;
   } else {
     if (orbIcon) orbIcon.textContent = "🎙️";
     if (orbLabel) orbLabel.textContent = "按住说话";
-    if (orbSub) orbSub.textContent = "松开立即识别执行";
+    if (orbSub) orbSub.textContent = "按住说话，松开发送";
   }
 
-  const hfBtn = document.getElementById("btn-handsfree-toggle");
-  if (hfBtn) {
-    hfBtn.classList.toggle("active", store.handsFreeWake);
-    hfBtn.setAttribute("aria-pressed", store.handsFreeWake ? "true" : "false");
-    const label = store.handsFreeWake ? `免提唤醒已开启（${ww}）` : `开启免提唤醒（${ww}）`;
-    hfBtn.setAttribute("aria-label", label);
-    hfBtn.title = label;
-  }
-
+  if (_volumeDragging) return;
   const volPct = Math.round(Number(store.playback?.volume ?? 0) * 100);
   const capPct = Math.round(Number(store.playback?.max_volume_cap ?? 0.7) * 100);
-  const slider = document.getElementById("vol-slider");
-  if (slider) {
-    slider.max = String(capPct);
-    slider.value = String(Math.min(volPct, capPct));
-    slider.title = `音量 ${volPct}% · 护耳上限 ${capPct}%`;
+  const clamped = Math.max(5, Math.min(volPct, capPct));
+  const ratio = (clamped - 5) / Math.max(1, capPct - 5);
+  const track = document.getElementById("vol-track");
+  if (track) {
+    track.style.setProperty("--vol-ratio", ratio.toFixed(4));
+    track.setAttribute("aria-valuemax", String(capPct));
+    track.setAttribute("aria-valuenow", String(clamped));
+    track.title = `音量 ${volPct}% · 护耳上限 ${capPct}%`;
   }
   const volLabel = document.getElementById("vol-label");
   if (volLabel) {
-    volLabel.textContent = `${volPct}%`;
+    volLabel.textContent = `${clamped}%`;
     volLabel.title = `护耳上限 ${capPct}%`;
   }
 }

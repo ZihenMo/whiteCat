@@ -1,9 +1,10 @@
 /** Tab 3: Simple Random 2-3 Animal Sound Guessing Sequence (5s pause, no buttons) & 6-8s Soundboard. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229d";
 
 export function renderAnimalsView(container, ctx) {
   const { store, showToast, refreshAnimals } = ctx;
+  const runListening = ctx.withListeningPending || ((task) => task());
   const animals = store.animals || [];
   const game = store.animalGame || {
     active: false,
@@ -88,7 +89,7 @@ export function renderAnimalsView(container, ctx) {
 
   container.querySelector("#btn-game-start")?.addEventListener("click", async () => {
     try {
-      const res = await apiFetch("/api/game/animals/start", { method: "POST", body: { gap_sec: 5.0 } });
+      const res = await runListening(() => apiFetch("/api/game/animals/start", { method: "POST", body: { gap_sec: 5.0 } }));
       if (res.game) store.animalGame = res.game;
       await refreshAnimals();
     } catch (err) {
@@ -111,7 +112,7 @@ export function renderAnimalsView(container, ctx) {
     btn.addEventListener("click", async () => {
       const id = btn.dataset.playAnimal;
       try {
-        await apiFetch(`/api/sfx/animals/${id}/play?announce=false`, { method: "POST" });
+        await runListening(() => apiFetch(`/api/sfx/animals/${id}/play?announce=false`, { method: "POST" }));
       } catch (err) {
         showToast(err.message);
       }

@@ -1,13 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229b";
-import { renderMarkdown } from "/static/js/markdown.js?v=20261229b";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229b";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261229b";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229b";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261229b";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229b";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229d";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229d";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261229d";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261229d";
 
 export const store = {
   tab: "home",
@@ -41,10 +41,10 @@ export const store = {
   bilibiliCandidates: [],
   momentsStarredOnly: false,
   dockActive: false,
-  handsFreeWake: false,
+  handsFreeWake: true,
   pttHolding: false,
   conversationActive: false,
-  resumeHandsFreeAfterPtt: false,
+  pendingListening: 0,
   streamStarting: false,
 };
 
@@ -218,13 +218,37 @@ function showReplyDock(text, role) {
 }
 
 const STATE_MAP = {
-  IDLE: { label: "待命", cls: "" },
+  IDLE: { label: "待唤醒", cls: "" },
   LISTENING: { label: "聆听中", cls: "listening" },
-  THINKING: { label: "思考中", cls: "speaking" },
+  THINKING: { label: "在听", cls: "processing" },
   SPEAKING: { label: "播报中", cls: "speaking" },
   PLAYING_MEDIA: { label: "播放中", cls: "playing" },
   RECORDING_CLIP: { label: "录制宝宝中", cls: "recording" },
 };
+
+const STOPPABLE_STATES = new Set(["SPEAKING", "PLAYING_MEDIA"]);
+
+function getEffectiveState() {
+  if (store.pendingListening > 0 && store.interactionState === "IDLE" && store.playback.status !== "playing") {
+    return "THINKING";
+  }
+  return store.interactionState === "IDLE" && store.playback.status === "playing"
+    ? "PLAYING_MEDIA"
+    : store.interactionState;
+}
+
+async function withListeningPending(task) {
+  store.pendingListening += 1;
+  updateHeader();
+  syncHomeSafely();
+  try {
+    return await task();
+  } finally {
+    store.pendingListening = Math.max(0, store.pendingListening - 1);
+    updateHeader();
+    syncHomeSafely();
+  }
+}
 
 function updateHeader() {
   const titleEl = document.getElementById("brand-title");
@@ -238,14 +262,15 @@ function updateHeader() {
   if (dotEl) {
     dotEl.className = `ws-dot ${store.wsOnline ? "online" : "offline"}`;
   }
-  const effectiveState =
-    store.interactionState === "IDLE" && store.playback.status === "playing"
-      ? "PLAYING_MEDIA"
-      : store.interactionState;
+  const effectiveState = getEffectiveState();
   const meta = STATE_MAP[effectiveState] || STATE_MAP.IDLE;
+  const stoppable = STOPPABLE_STATES.has(effectiveState);
   if (pillEl) {
     pillEl.textContent = meta.label;
-    pillEl.className = `state-pill ${meta.cls}`;
+    pillEl.className = `state-pill ${meta.cls}${stoppable ? " stoppable" : ""}`.trim();
+    pillEl.title = stoppable ? "点击停止" : meta.label;
+    pillEl.setAttribute("aria-label", stoppable ? `${meta.label}，点击停止` : meta.label);
+    pillEl.setAttribute("aria-disabled", stoppable ? "false" : "true");
   }
 
   if (store.dockActive) {
@@ -271,10 +296,12 @@ async function startConversationFollowupStream() {
   if (micStreamer.isActive && micStreamer.mode === "stream") return;
   store.streamStarting = true;
   try {
-    await micStreamer.start("stream");
+    const started = await micStreamer.start("stream");
+    store.handsFreeWake = Boolean(started);
   } catch (err) {
     console.warn("startConversationFollowupStream failed:", err);
     store.conversationActive = false;
+    store.handsFreeWake = false;
     showToast(err.message || "无法继续监听，请重新点按说话", 3800);
   } finally {
     store.streamStarting = false;
@@ -316,16 +343,26 @@ export const socket = new BaiMaoSocket(
       updateHeader();
       syncHomeSafely();
       if (store.tab === "moments") renderActiveTab();
+    } else if (event === "settings_updated") {
+      store.settings = { ...store.settings, ...(data.settings || {}) };
+      if (store.tab === "settings") renderActiveTab();
+      updateHeader();
+      syncHomeSafely();
     } else if (event === "conversation_state") {
       store.conversationActive = Boolean(data.active);
       if (store.conversationActive) {
-        if (!store.handsFreeWake && !store.pttHolding && !store.resumeHandsFreeAfterPtt) {
+        if (!store.handsFreeWake && !store.pttHolding) {
           startConversationFollowupStream();
         }
       } else {
         const reason = String(data.reason || "");
+        const ww = store.settings.wake_word || "白猫白猫";
         if (reason === "timeout") showToast("对话已休眠，可再次唤醒", 2600);
-        else if (reason === "dismissed") showToast("白猫已退下", 2200);
+        else if (reason === "dismissed") {
+          store.settings = { ...store.settings, continuous_conversation_enabled: false };
+          showToast(`已关闭连续对话，等待唤醒“${ww}”`, 3000);
+          refreshSettings();
+        }
         if (
           !store.handsFreeWake &&
           micStreamer.isActive &&
@@ -381,9 +418,13 @@ export const socket = new BaiMaoSocket(
         micStreamer.stop();
       }
     }
-    // Safari reconnect: re-enable hands-free stream mode if it was active.
-    if (online && store.handsFreeWake && micStreamer.isActive && micStreamer.mode === "stream") {
-      socket.sendJson({ type: "stream_mode_start" });
+    // Default hands-free mode: automatically open stream listening and restore after reconnect.
+    if (online && store.handsFreeWake) {
+      if (micStreamer.isActive && micStreamer.mode === "stream") {
+        socket.sendJson({ type: "stream_mode_start" });
+      } else if (!store.pttHolding && !store.dockActive) {
+        startDefaultHandsFree();
+      }
     }
     updateHeader();
   }
@@ -462,35 +503,23 @@ export function applyLocalSettings(updated) {
   syncHomeSafely();
 }
 
-export async function toggleHandsFreeWake() {
-  if (store.handsFreeWake) {
+async function startDefaultHandsFree() {
+  if (!store.handsFreeWake || store.dockActive || store.pttHolding || store.streamStarting) return;
+  if (micStreamer.isActive && micStreamer.mode === "stream") return;
+  if (!MicStreamer.isSupported()) {
     store.handsFreeWake = false;
-    store.conversationActive = false;
-    await micStreamer.stop();
-    showToast("已关闭免提唤醒监听");
     updateHeader();
     syncHomeSafely();
     return;
   }
-  if (micStreamer.isActive && micStreamer.mode === "stream" && store.conversationActive) {
-    store.handsFreeWake = true;
-    showToast("免提唤醒已开启，对话结束后继续等待唤醒");
-    updateHeader();
-    syncHomeSafely();
-    return;
-  }
-  if (store.streamStarting) return;
   store.streamStarting = true;
   try {
     const started = await micStreamer.start("stream");
-    if (started) {
-      store.handsFreeWake = true;
-      const ww = store.settings.wake_word || "白猫白猫";
-      showToast(`免提唤醒已开启！喊“${ww}”即可唤醒`, 3000);
-    }
+    store.handsFreeWake = Boolean(started);
   } catch (err) {
+    console.warn("startDefaultHandsFree failed:", err);
     store.handsFreeWake = false;
-    showToast(err.message || "无法开启免提唤醒", 4000);
+    showToast("请按住首页按钮说话以授权麦克风，松开会自动进入免提模式", 4200);
   } finally {
     store.streamStarting = false;
     updateHeader();
@@ -525,11 +554,11 @@ export async function enterDockMode() {
 
 export async function exitDockMode() {
   store.dockActive = false;
-  store.handsFreeWake = false;
-  store.conversationActive = false;
-  await micStreamer.stop();
   document.getElementById("dock-overlay")?.classList.add("hidden");
   showToast("已退出纯黑底座收音模式");
+  if (!micStreamer.isActive && store.handsFreeWake) {
+    await startDefaultHandsFree();
+  }
   updateHeader();
   syncHomeSafely();
 }
@@ -537,6 +566,7 @@ export async function exitDockMode() {
 export function renderActiveTab() {
   const container = document.getElementById("view-container");
   if (!container) return;
+  container.classList.toggle("view-home", store.tab === "home");
   const ctx = {
     store,
     socket,
@@ -549,7 +579,7 @@ export function renderActiveTab() {
     applySettings: applyLocalSettings,
     renderActiveTab,
     enterDockMode,
-    toggleHandsFreeWake,
+    withListeningPending,
   };
   if (store.tab === "home") mountHomeView(container, ctx);
   else if (store.tab === "library") renderLibraryView(container, ctx);
@@ -583,6 +613,20 @@ function bindNavigation() {
   });
 
   document.getElementById("speech-dock-close")?.addEventListener("click", () => hideSpeechDock());
+
+  document.getElementById("state-pill")?.addEventListener("click", async () => {
+    if (!STOPPABLE_STATES.has(getEffectiveState())) return;
+    try {
+      const res = await apiFetch("/api/playback/control", { method: "POST", body: { action: "interrupt" } });
+      if (res?.interaction_state) store.interactionState = res.interaction_state;
+      if (res?.playback) store.playback = { ...store.playback, ...res.playback };
+      updateHeader();
+      syncHomeSafely();
+      showToast("已停止", 1600);
+    } catch (err) {
+      showToast(err.message || "停止失败", 3000);
+    }
+  });
 
   // Foreground-only continuous conversation: stop mic stream when page goes hidden.
   let resumeStreamOnVisible = false;
