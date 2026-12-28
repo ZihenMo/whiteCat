@@ -21,7 +21,7 @@ export function flashWakeAnimation() {
   // Force reflow to replay animation
   void stage.offsetWidth;
   stage.classList.add("woken");
-  setTimeout(() => stage.classList.remove("woken"), 1000);
+  setTimeout(() => stage.classList.remove("woken"), 1400);
 }
 
 function repeatLabel(mode) {
@@ -338,20 +338,16 @@ export function updateHomeViewInPlace(store) {
     hfBtn.textContent = store.handsFreeWake ? `👂 免提唤醒已开启（${ww}）` : `👂 开启免提唤醒“${ww}”`;
   }
 
-  // 2. Live dialogue feed
+  // 2. Live dialogue feed (recognized text now lives in top navigation bar; show BaiMao reply here)
   const feedEl = document.getElementById("live-feed");
   const tRow = document.getElementById("feed-transcript-row");
   const rRow = document.getElementById("feed-reply-row");
   if (feedEl) {
-    const hasAny = Boolean(store.lastTranscript || store.lastReply);
-    feedEl.classList.toggle("hidden", !hasAny);
-    if (tRow) {
-      tRow.classList.toggle("hidden", !store.lastTranscript);
-      const tSpan = document.getElementById("feed-transcript");
-      if (tSpan) tSpan.textContent = store.lastTranscript;
-    }
+    if (tRow) tRow.classList.add("hidden");
+    const hasReply = Boolean(store.lastReply);
+    feedEl.classList.toggle("hidden", !hasReply);
     if (rRow) {
-      rRow.classList.toggle("hidden", !store.lastReply);
+      rRow.classList.toggle("hidden", !hasReply);
       const roleSpan = document.getElementById("feed-role");
       const rSpan = document.getElementById("feed-reply");
       if (roleSpan) roleSpan.textContent = `${role}：`;

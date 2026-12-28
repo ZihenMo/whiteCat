@@ -114,7 +114,7 @@ export class MicStreamer {
       if (!this.isActive || mySession !== this._sessionId) return;
       const input = event.inputBuffer.getChannelData(0);
 
-      // Compute normalized RMS voice level for live ripple animation (~20Hz)
+      // Compute perceptual RMS voice level for vivid live ripple animation (~22Hz)
       const now = performance.now();
       if (this.onLevel && now - this._lastLevelEmit >= 45) {
         this._lastLevelEmit = now;
@@ -123,7 +123,8 @@ export class MicStreamer {
           sumSq += input[i] * input[i];
         }
         const rms = Math.sqrt(sumSq / (input.length / 4));
-        const normalized = Math.min(1, Math.max(0, (rms - 0.006) * 7.5));
+        const boosted = Math.max(0, (rms - 0.0022) * 20.0);
+        const normalized = Math.min(1, Math.pow(boosted, 0.60));
         this.onLevel(normalized);
       }
 

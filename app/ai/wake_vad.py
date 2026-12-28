@@ -116,21 +116,24 @@ class WakeWordEngine:
                 joiner=str(joiner),
                 num_threads=min(2, self.config.voice_models.num_threads),
                 keywords_file=str(kw_path),
-                keywords_score=2.2,
-                keywords_threshold=0.14,
+                keywords_score=2.4,
+                keywords_threshold=0.12,
                 provider="cpu",
             )
             self._stream = self._spotter.create_stream()
             self.is_ready = True
             self.detail = f"CPU KWS ready ({self.wake_word})"
-            logger.info("KWS initialized with lines=%s (score=2.2, threshold=0.14)", kw_lines)
+            logger.info("KWS initialized with lines=%s (score=2.4, threshold=0.12)", kw_lines)
         except Exception as exc:
             self.detail = f"KWS init failed: {exc}"
             logger.warning("Failed to init sherpa-onnx KWS: %s", exc)
 
     def reset(self) -> None:
         if self._spotter is not None and self._stream is not None:
-            self._spotter.reset_stream(self._stream)
+            if hasattr(self._spotter, "reset_stream"):
+                self._spotter.reset_stream(self._stream)
+            elif hasattr(self._spotter, "reset"):
+                self._spotter.reset(self._stream)
 
     def accept_waveform(self, pcm_float32: np.ndarray, sample_rate: int = 16000) -> str | None:
         """Feed 16kHz float32 audio samples; returns detected keyword string if woken."""
@@ -192,7 +195,11 @@ class VadEngine:
 
     def reset(self) -> None:
         if self._vad is not None:
-            self._vad.clear()
+            # sherpa-onnx >= 2.0 renamed VoiceActivityDetector.clear() -> reset()
+            if hasattr(self._vad, "reset"):
+                self._vad.reset()
+            elif hasattr(self._vad, "clear"):
+                self._vad.clear()
         self._energy_speech_buf.clear()
         self._energy_silence_samples = 0
         self._energy_in_speech = False

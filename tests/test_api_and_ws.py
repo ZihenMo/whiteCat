@@ -177,3 +177,41 @@ def test_pwa_shell_and_manifest_served(tmp_path: Path):
 
         js_resp = client.get("/static/js/app.js")
         assert js_resp.status_code == 200
+        assert "no-store" in js_resp.headers.get("cache-control", "")
+
+
+def test_ws_stream_mode_handles_sherpa2_vad_reset(tmp_path: Path):
+    """Prevents sherpa-onnx >=2.0 VoiceActivityDetector.reset() rename from crashing hands-free WS."""
+    client, _ = _build_test_client(tmp_path)
+
+    class _Sherpa2OnlyResetVad:
+        """Simulates sherpa-onnx 2.0.4 VoiceActivityDetector which removed .clear() in favor of .reset()."""
+
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+        def accept_waveform(self, _samples: list[float]) -> None:
+            pass
+
+        def empty(self) -> bool:
+            return True
+
+    with client:
+        fake_vad = _Sherpa2OnlyResetVad()
+        client.app.state.runtime.vad._vad = fake_vad
+        with client.websocket_connect("/ws/client") as ws:
+            init_msg = ws.receive_json()
+            assert init_msg["event"] == "init"
+            ws.send_json({"type": "stream_mode_start"})
+            ack = ws.receive_json()
+            assert ack["event"] == "stream_mode"
+            assert ack["data"]["active"] is True
+            assert fake_vad.reset_calls == 1
+            ws.send_bytes((np.zeros(1600, dtype=np.int16)).tobytes())
+            ws.send_json({"type": "stream_mode_stop"})
+            stop_ack = ws.receive_json()
+            assert stop_ack["event"] == "stream_mode"
+            assert stop_ack["data"]["active"] is False

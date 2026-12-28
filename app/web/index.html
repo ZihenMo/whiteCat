@@ -18,9 +18,15 @@
     <header class="top-bar">
       <div class="brand">
         <img src="/static/icon.svg" alt="白猫" class="brand-logo" />
-        <div>
-          <h1 id="brand-title">白猫伴侣</h1>
-          <div class="subtitle" id="output-device-label">连接中...</div>
+        <div id="brand-text-wrap" class="brand-text-wrap">
+          <div id="brand-default" class="brand-default">
+            <h1 id="brand-title">白猫伴侣</h1>
+            <div class="subtitle" id="output-device-label">连接中...</div>
+          </div>
+          <div id="top-heard-box" class="top-heard-box" aria-live="polite">
+            <span class="top-heard-tag">听到</span>
+            <span id="top-heard-text" class="top-heard-text"></span>
+          </div>
         </div>
       </div>
       <div class="status-group">

@@ -51,7 +51,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 18px;
+  gap: 10px;
+  padding: 12px 16px;
   background: rgba(252, 249, 243, 0.92);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -61,24 +62,95 @@ html, body {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .brand-logo {
   width: 38px;
   height: 38px;
   border-radius: 12px;
+  flex-shrink: 0;
+}
+
+.brand-text-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+}
+
+.brand-default {
+  width: 100%;
+  min-width: 0;
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 0.42s ease, transform 0.42s ease;
+}
+
+.brand-text-wrap.showing-heard .brand-default {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
+.top-heard-box {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition: opacity 0.36s ease, transform 0.36s ease;
+}
+
+.brand-text-wrap.showing-heard .top-heard-box {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.top-heard-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.top-heard-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .brand h1 {
   font-size: 17px;
   margin: 0;
   font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .subtitle {
   font-size: 12px;
   color: var(--ink-muted);
-  max-width: 190px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -88,6 +160,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .ws-dot {
@@ -293,30 +366,31 @@ input[type="range"] {
 
 .orb-ring {
   position: absolute;
-  inset: 14px;
+  inset: 12px;
   border-radius: 50%;
-  border: 2px solid rgba(232, 141, 90, 0.24);
+  border: 2.5px solid rgba(232, 141, 90, 0.30);
   pointer-events: none;
   opacity: 0;
-  transform: scale(0.92);
-  transition: transform 0.08s linear, opacity 0.16s ease, border-color 0.2s ease;
+  transform: scale(0.94);
+  transition: transform 0.07s linear, opacity 0.14s ease, border-color 0.2s ease;
 }
 
 .orb-stage.listening .orb-ring.r1,
 .orb-stage.handsfree .orb-ring.r1 {
-  opacity: calc(0.28 + var(--mic-level) * 0.7);
-  transform: scale(calc(0.98 + var(--mic-level) * 0.26));
+  opacity: calc(0.32 + var(--mic-level) * 0.68);
+  transform: scale(calc(1.01 + var(--mic-level) * 0.32));
 }
 
 .orb-stage.listening .orb-ring.r2,
 .orb-stage.handsfree .orb-ring.r2 {
-  opacity: calc(0.16 + var(--mic-level) * 0.55);
-  transform: scale(calc(1.04 + var(--mic-level) * 0.42));
+  opacity: calc(0.20 + var(--mic-level) * 0.60);
+  transform: scale(calc(1.08 + var(--mic-level) * 0.50));
 }
 
-.orb-stage.listening .orb-ring.r3 {
-  opacity: calc(0.10 + var(--mic-level) * 0.40);
-  transform: scale(calc(1.10 + var(--mic-level) * 0.58));
+.orb-stage.listening .orb-ring.r3,
+.orb-stage.handsfree .orb-ring.r3 {
+  opacity: calc(0.12 + var(--mic-level) * 0.50);
+  transform: scale(calc(1.15 + var(--mic-level) * 0.68));
 }
 
 .orb-stage.listening .orb-ring {
@@ -330,8 +404,13 @@ input[type="range"] {
 }
 
 .orb-stage.woken .orb-ring {
-  border-color: rgba(232, 141, 90, 0.75);
-  animation: orbWakeBurst 0.9s ease-out;
+  border-color: rgba(232, 141, 90, 0.92);
+  border-width: 3.5px;
+  animation: orbWakeBurst 1.25s ease-out;
+}
+
+.orb-stage.woken .voice-orb {
+  animation: orbWakeBounce 0.75s ease-out;
 }
 
 .orb-stage.thinking .orb-ring.r1,
@@ -342,8 +421,14 @@ input[type="range"] {
 }
 
 @keyframes orbWakeBurst {
-  0% { opacity: 0.95; transform: scale(0.95); }
-  100% { opacity: 0; transform: scale(1.48); }
+  0% { opacity: 1; transform: scale(0.96); }
+  100% { opacity: 0; transform: scale(1.58); }
+}
+
+@keyframes orbWakeBounce {
+  0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(232, 141, 90, 0.65); }
+  35% { transform: scale(1.08); box-shadow: 0 0 0 22px rgba(232, 141, 90, 0.25); }
+  100% { transform: scale(1); box-shadow: 0 0 0 34px rgba(232, 141, 90, 0); }
 }
 
 @keyframes orbIdlePulse {
@@ -382,6 +467,7 @@ input[type="range"] {
 }
 
 .orb-stage.handsfree:not(.listening) .voice-orb {
+  transform: scale(calc(1 + var(--mic-level) * 0.055));
   background: radial-gradient(circle at 32% 28%, #6EB193, #4D8B6F 68%, #3B7359);
   box-shadow: 0 14px 30px rgba(77, 139, 111, 0.32), inset 0 2px 6px rgba(255, 255, 255, 0.3);
 }

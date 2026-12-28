@@ -1,12 +1,12 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261228e";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261228e";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261228e";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261228e";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261228e";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261228e";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261228e";
+import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261228f";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261228f";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261228f";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261228f";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261228f";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261228f";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261228f";
 
 export const store = {
   tab: "home",
@@ -46,6 +46,30 @@ export const store = {
 };
 
 let toastTimer = null;
+let heardFadeTimer = null;
+
+export function showTopHeardTranscript(text, holdMs = 5500) {
+  const wrap = document.getElementById("brand-text-wrap");
+  const textEl = document.getElementById("top-heard-text");
+  if (!wrap || !textEl) return;
+  const clean = String(text || "").trim();
+  clearTimeout(heardFadeTimer);
+  if (!clean) {
+    wrap.classList.remove("showing-heard");
+    return;
+  }
+  textEl.textContent = `“${clean}”`;
+  wrap.classList.add("showing-heard");
+  heardFadeTimer = setTimeout(() => {
+    // If still thinking/speaking, hold a bit longer, then fade back to title when idle
+    if (store.interactionState === "THINKING" || store.interactionState === "SPEAKING") {
+      heardFadeTimer = setTimeout(() => wrap.classList.remove("showing-heard"), 3500);
+    } else {
+      wrap.classList.remove("showing-heard");
+    }
+  }, holdMs);
+}
+
 export function showToast(msg, durationMs = 2600) {
   const el = document.getElementById("toast");
   if (!el) return;
@@ -121,16 +145,25 @@ export const socket = new BaiMaoSocket(
       syncHomeSafely();
     } else if (event === "state_changed") {
       store.interactionState = data.state || "IDLE";
+      if (store.interactionState === "IDLE" && store.lastTranscript) {
+        // Gently fade top-bar transcript back to brand title ~3.2s after interaction finishes
+        clearTimeout(heardFadeTimer);
+        heardFadeTimer = setTimeout(() => {
+          document.getElementById("brand-text-wrap")?.classList.remove("showing-heard");
+        }, 3200);
+      }
       updateHeader();
       syncHomeSafely();
       if (store.tab === "moments") renderActiveTab();
     } else if (event === "wake_detected") {
-      showToast(`已唤醒「${data.keyword || store.settings.wake_word || "白猫白猫"}」，请说话...`, 2200);
+      showToast(`✨ 已唤醒「${data.keyword || store.settings.wake_word || "白猫白猫"}」，请说话...`, 2400);
+      showTopHeardTranscript(`${data.keyword || store.settings.wake_word || "白猫白猫"}（已唤醒，请说...）`, 8000);
       flashWakeAnimation();
       updateHeader();
       syncHomeSafely();
     } else if (event === "asr_transcript") {
       store.lastTranscript = data.text || "";
+      showTopHeardTranscript(store.lastTranscript, 6500);
       updateHeader();
       syncHomeSafely();
     } else if (event === "baimao_reply") {

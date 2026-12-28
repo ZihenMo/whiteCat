@@ -94,7 +94,7 @@ async def websocket_client(ws: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.debug("WebSocket client %s closed with error: %s", client_id, exc)
+        logger.warning("WebSocket client %s closed with error: %s", client_id, exc, exc_info=True)
     finally:
         rt.input_manager.stop_continuous_client(client_id)
         rt.ws_clients.discard(ws)
