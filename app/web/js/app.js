@@ -1,12 +1,12 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket } from "/static/js/api.js";
-import { MicStreamer } from "/static/js/audio_capture.js";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js";
-import { renderLibraryView } from "/static/js/views/library.js";
-import { renderAnimalsView } from "/static/js/views/animals.js";
-import { renderMomentsView } from "/static/js/views/moments.js";
-import { renderSettingsView } from "/static/js/views/settings.js";
+import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261228d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261228d";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261228d";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261228d";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261228d";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261228d";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261228d";
 
 export const store = {
   tab: "home",
@@ -312,6 +312,14 @@ function bindNavigation() {
       else if (tab === "moments") refreshMoments();
       else if (tab === "settings") refreshSettings();
     });
+  });
+
+  // Hard-reload button in top bar for iOS Home Screen standalone PWA mode (no Safari address bar)
+  document.getElementById("btn-app-reload")?.addEventListener("click", () => {
+    showToast("正在强制刷新页面与最新配置...", 1200);
+    setTimeout(() => {
+      window.location.replace(`/?r=${Date.now()}`);
+    }, 150);
   });
 
   // Double-tap to exit pitch-black OLED dock mode

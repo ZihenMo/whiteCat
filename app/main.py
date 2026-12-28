@@ -7,9 +7,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_library import router as library_router
@@ -68,6 +68,18 @@ def create_app(
     app.include_router(ws_router)
 
     web_dir = Path(__file__).resolve().parent / "web"
+    asset_ver = str(int(__import__("time").time()))
+
+    @app.middleware("http")
+    async def no_cache_web_assets(request: Request, call_next):
+        response = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.startswith("/static/") or p == "/manifest.json":
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
     if web_dir.exists():
         app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
@@ -76,8 +88,12 @@ def create_app(
             return FileResponse(str(web_dir / "manifest.json"), media_type="application/manifest+json")
 
         @app.get("/")
-        async def index() -> FileResponse:
-            return FileResponse(str(web_dir / "index.html"))
+        async def index() -> HTMLResponse:
+            html = (web_dir / "index.html").read_text(encoding="utf-8")
+            # Inject fresh boot asset version so iOS Home Screen Web Apps never get stuck on stale JS/CSS
+            html = html.replace("/static/styles/main.css", f"/static/styles/main.css?v={asset_ver}")
+            html = html.replace("/static/js/app.js", f"/static/js/app.js?v={asset_ver}")
+            return HTMLResponse(html)
 
     return app
 

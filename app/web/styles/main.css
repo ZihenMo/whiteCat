@@ -99,6 +99,27 @@ html, body {
 .ws-dot.online { background: var(--sage); box-shadow: 0 0 0 4px var(--sage-soft); }
 .ws-dot.offline { background: var(--danger); }
 
+.icon-reload-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.25s ease, background 0.15s ease;
+}
+.icon-reload-btn:active {
+  transform: rotate(180deg) scale(0.92);
+  background: var(--accent-soft);
+}
+
 .state-pill {
   font-size: 12px;
   font-weight: 600;

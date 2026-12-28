@@ -61,7 +61,7 @@ class EdgeTTSEngine:
 
         # Single WebSocket call per synthesis avoids Microsoft Bing concurrent-connection throttling!
         if poetic:
-            rate_str = "-38%"
+            rate_str = "-22%"
             spoken = cleaned
             timeout_sec = 12.0
         elif speed is not None:

@@ -155,7 +155,7 @@ export async function renderSettingsView(container, ctx) {
 
         <div class="field">
           <label>TTS 语音引擎（均 0 显存占用）</label>
-          <select name="tts_engine">
+          <select name="tts_engine" id="sel-tts-engine">
             <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>Kokoro v1.1-zh 本地神经语音（推荐 · 纯离线极速 · 0 联网超时）</option>
             <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 在线神经语音（需稳定网络/代理 · 超时自动回退本地）</option>
             <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
@@ -163,25 +163,33 @@ export async function renderSettingsView(container, ctx) {
           </select>
         </div>
 
-        <div class="field">
-          <label>本地 Kokoro 女声音色</label>
-          <select name="sherpa_tts_sid">
-            <option value="52" ${Number(s.sherpa_tts_sid ?? 52) === 52 ? "selected" : ""}>暖心女声 zf_088（默认 · 清晰流畅）</option>
-            <option value="48" ${Number(s.sherpa_tts_sid ?? 52) === 48 ? "selected" : ""}>温柔女声 zf_084（舒缓亲切）</option>
-            <option value="3" ${Number(s.sherpa_tts_sid ?? 52) === 3 ? "selected" : ""}>清亮女声 zf_001（标准童趣）</option>
-            <option value="18" ${Number(s.sherpa_tts_sid ?? 52) === 18 ? "selected" : ""}>柔和女声 zf_026（温和耐听）</option>
-          </select>
+        <div class="field" id="field-kokoro-voice" style="${(s.tts_engine || "sherpa") === "sherpa" ? "" : "display:none;"}">
+          <label>本地 Kokoro 音色（当前生效）</label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <select name="sherpa_tts_sid" style="flex:1;">
+              <option value="52" ${Number(s.sherpa_tts_sid ?? 52) === 52 ? "selected" : ""}>暖心女声 zf_088（默认 · 清晰流畅）</option>
+              <option value="48" ${Number(s.sherpa_tts_sid ?? 52) === 48 ? "selected" : ""}>温柔女声 zf_084（舒缓亲切）</option>
+              <option value="3" ${Number(s.sherpa_tts_sid ?? 52) === 3 ? "selected" : ""}>清亮女声 zf_001（标准童趣）</option>
+              <option value="18" ${Number(s.sherpa_tts_sid ?? 52) === 18 ? "selected" : ""}>柔和女声 zf_026（温和耐听）</option>
+              <option value="58" ${Number(s.sherpa_tts_sid ?? 52) === 58 ? "selected" : ""}>阳光男声 zm_009（自然清晰）</option>
+              <option value="68" ${Number(s.sherpa_tts_sid ?? 52) === 68 ? "selected" : ""}>沉稳男声 zm_022（厚实温和）</option>
+            </select>
+            <button type="button" class="btn sm btn-test-tts">🔊 试听</button>
+          </div>
         </div>
 
-        <div class="field">
-          <label>Edge-TTS 在线音色（仅选 Edge-TTS 时生效）</label>
-          <select name="edge_tts_voice">
-            <option value="zh-CN-XiaoxiaoNeural" ${s.edge_tts_voice === "zh-CN-XiaoxiaoNeural" ? "selected" : ""}>晓晓（温暖亲切女声 · 推荐）</option>
-            <option value="zh-CN-XiaoyiNeural" ${s.edge_tts_voice === "zh-CN-XiaoyiNeural" ? "selected" : ""}>晓伊（甜美活泼女声）</option>
-            <option value="zh-CN-XiaohanNeural" ${s.edge_tts_voice === "zh-CN-XiaohanNeural" ? "selected" : ""}>晓涵（温柔舒缓女声）</option>
-            <option value="zh-CN-YunxiNeural" ${s.edge_tts_voice === "zh-CN-YunxiNeural" ? "selected" : ""}>云希（温和阳光男声）</option>
-            <option value="zh-CN-YunyangNeural" ${s.edge_tts_voice === "zh-CN-YunyangNeural" ? "selected" : ""}>云扬（沉稳清晰男声）</option>
-          </select>
+        <div class="field" id="field-edge-voice" style="${s.tts_engine === "edge" ? "" : "display:none;"}">
+          <label>Edge-TTS 在线音色（当前生效）</label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <select name="edge_tts_voice" style="flex:1;">
+              <option value="zh-CN-XiaoxiaoNeural" ${s.edge_tts_voice === "zh-CN-XiaoxiaoNeural" ? "selected" : ""}>晓晓（温暖亲切女声 · 推荐）</option>
+              <option value="zh-CN-XiaoyiNeural" ${s.edge_tts_voice === "zh-CN-XiaoyiNeural" ? "selected" : ""}>晓伊（甜美活泼女声）</option>
+              <option value="zh-CN-XiaohanNeural" ${s.edge_tts_voice === "zh-CN-XiaohanNeural" ? "selected" : ""}>晓涵（温柔舒缓女声）</option>
+              <option value="zh-CN-YunxiNeural" ${s.edge_tts_voice === "zh-CN-YunxiNeural" ? "selected" : ""}>云希（温和阳光男声）</option>
+              <option value="zh-CN-YunyangNeural" ${s.edge_tts_voice === "zh-CN-YunyangNeural" ? "selected" : ""}>云扬（沉稳清晰男声）</option>
+            </select>
+            <button type="button" class="btn sm btn-test-tts">🔊 试听</button>
+          </div>
         </div>
 
         <div class="field">
@@ -246,6 +254,43 @@ export async function renderSettingsView(container, ctx) {
   const capVal = container.querySelector("#cap-val");
   capInput?.addEventListener("input", () => {
     if (capVal) capVal.textContent = `${capInput.value}%`;
+  });
+
+  const engineSel = container.querySelector("#sel-tts-engine");
+  const kokoroField = container.querySelector("#field-kokoro-voice");
+  const edgeField = container.querySelector("#field-edge-voice");
+  engineSel?.addEventListener("change", () => {
+    const eng = engineSel.value;
+    if (kokoroField) kokoroField.style.display = eng === "sherpa" ? "" : "none";
+    if (edgeField) edgeField.style.display = eng === "edge" ? "" : "none";
+  });
+
+  container.querySelectorAll(".btn-test-tts").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const form = container.querySelector("#settings-form");
+      if (!form) return;
+      btn.disabled = true;
+      btn.textContent = "试听中...";
+      try {
+        const fd = new FormData(form);
+        await apiFetch("/api/settings", {
+          method: "PATCH",
+          body: {
+            tts_engine: fd.get("tts_engine") || "sherpa",
+            sherpa_tts_sid: Number(fd.get("sherpa_tts_sid") || 52),
+            edge_tts_voice: fd.get("edge_tts_voice") || "zh-CN-XiaoxiaoNeural",
+          },
+        });
+        const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
+        await refreshSettings();
+        showToast(`试听：${res.detail || res.engine} (${res.elapsed_ms}ms)`, 3200);
+      } catch (err) {
+        showToast(err.message || "试听失败", 3500);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔊 试听";
+      }
+    });
   });
 
   container.querySelector("#settings-form")?.addEventListener("submit", async (e) => {

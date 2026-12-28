@@ -84,6 +84,24 @@ async def test_llm_connection(request: Request) -> dict[str, Any]:
     }
 
 
+@router.post("/settings/test-tts")
+async def test_tts_voice(request: Request) -> dict[str, Any]:
+    """Audition the active TTS engine and voice on the speaker immediately."""
+    rt = request.app.state.runtime
+    await rt.player.interrupt()
+    role = rt.config.companion.role_name or "白猫"
+    sample = f"你好呀，我是{role}，现在你听到的是当前选中的声音。"
+    t0 = time.monotonic()
+    dur = await rt.state_machine.speak(sample)
+    return {
+        "ok": dur > 0,
+        "engine": rt.tts.name,
+        "detail": rt.tts.detail,
+        "duration_sec": round(dur, 2),
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
 @router.post("/settings/voice-ref")
 async def upload_voice_ref(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
     rt = request.app.state.runtime
