@@ -208,6 +208,7 @@ class LMStudioClient:
             api_key=self.config.llm.api_key or "lm-studio",
             timeout=self.config.llm.timeout_sec,
             max_retries=0,
+            http_client=httpx.AsyncClient(trust_env=False, timeout=self.config.llm.timeout_sec),
         )
 
     def refresh_config(self) -> None:
@@ -221,7 +222,7 @@ class LMStudioClient:
         if self.config.llm.api_key:
             headers["Authorization"] = f"Bearer {self.config.llm.api_key}"
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
                 resp = await client.get(url, headers=headers)
                 resp.raise_for_status()
                 payload = resp.json()
