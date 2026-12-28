@@ -238,8 +238,7 @@ class InteractionStateMachine:
         lyrics = (track.get("lyrics_text") or "").strip()
         imagery = (track.get("imagery_note") or "").strip()
 
-        base_speed = float(self.config.voice_models.sherpa_tts_speed)
-        poem_speed = round(max(0.55, base_speed * self.config.voice_models.poem_speed_ratio), 3)
+        poem_speed = round(max(0.55, float(self.config.voice_models.poem_speed_ratio)), 3)
 
         intro = f"{title}，{author}。" if author else f"{title}。"
         verse_text = f"{intro}{lyrics}" if lyrics else intro
@@ -247,10 +246,11 @@ class InteractionStateMachine:
         outro_text = f"{imagery}{closing_text}" if imagery else closing_text
         display_text = f"{verse_text}{imagery}" if imagery else verse_text
 
-        # Cache key depends on active TTS engine/detail + text + speed so switching voices refreshes cleanly
+        # Cache key depends on active TTS engine + speaker voice + text + speed so switching voices refreshes cleanly
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        sig_src = f"v3_natural|{self.tts.name}|{self.tts.detail}|{poem_speed}|{verse_text}|{outro_text}"
+        voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
+        sig_src = f"v4_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
@@ -267,11 +267,11 @@ class InteractionStateMachine:
                     raw = wf.readframes(wf.getnframes())
                     full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             else:
-                # Single continuous natural pass for verses (no artificial dead pauses!) + gentle outro
+                # Single continuous natural pass for verses (Qwen3-TTS slow poetic prosody) + gentle outro
                 verse_pcm, sr = await self.tts.synthesize(verse_text, speed=poem_speed, poetic=True)
                 if verse_pcm.size == 0:
                     return 0.0
-                outro_pcm, outro_sr = await self.tts.synthesize(outro_text, speed=base_speed, poetic=False)
+                outro_pcm, outro_sr = await self.tts.synthesize(outro_text, speed=1.0, poetic=False)
                 if outro_pcm.size > 0 and outro_sr != sr:
                     outro_pcm = _resample_linear(outro_pcm, outro_sr, sr)
 

@@ -53,15 +53,14 @@ class VoiceModelsConfig(BaseModel):
     kws_model_dir: str = "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
     vad_model_path: str = "models/silero_vad.onnx"
     asr_model_dir: str = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    tts_engine: str = "sherpa"  # "sherpa" (kokoro v1.1-zh offline, fast & zero network flake) | "edge" | "cosyvoice" | "system"
-    edge_tts_voice: str = "zh-CN-XiaoxiaoNeural"
-    edge_tts_proxy: str = ""
-    sherpa_tts_model_dir: str = "models/kokoro-multi-lang-v1_1"
-    sherpa_tts_fallback_dir: str = "models/matcha-icefall-zh-baker"
-    sherpa_tts_vocoder: str = "models/vocos-22khz-univ.onnx"
-    sherpa_tts_sid: int = 52
-    sherpa_tts_speed: float = 1.0
-    poem_speed_ratio: float = Field(default=0.80, ge=0.50, le=1.0)
+    tts_engine: str = "qwen3"  # "qwen3" (Qwen3-TTS-12Hz-0.6B-CustomVoice local) | "cosyvoice" | "system"
+    qwen3_tts_repo_id: str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    qwen3_tts_model_dir: str = "models/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    qwen3_tts_voice: str = "serena"  # serena (温柔舒缓女声) | vivian | sohee | uncle_fu | dylan | eric
+    qwen3_tts_device: str = "auto"  # "auto" (cuda:0 bfloat16 sdpa -> cpu) | "cuda:0" | "cpu"
+    qwen3_poem_instruct: str = "用温柔舒缓、语速较慢、富有诗意韵律的语气朗诵古诗，咬字清晰，停顿自然"
+    qwen3_chat_instruct: str = ""
+    poem_speed_ratio: float = Field(default=0.92, ge=0.50, le=1.0)
     cosyvoice_base_url: str = "http://127.0.0.1:50000"
     cosyvoice_ref_audio: str = "data/assets/voice_ref/parent_ref.wav"
     cosyvoice_ref_text: str = ""

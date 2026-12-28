@@ -11,7 +11,7 @@ from fastapi import WebSocket
 
 from app.ai.asr import SenseVoiceASR
 from app.ai.llm import LMStudioClient
-from app.ai.tts.base import TTSEngine, create_tts_engine
+from app.ai.tts.base import TTSEngine, create_tts_engine, normalize_tts_engine_name
 from app.ai.wake_vad import VadEngine, WakeWordEngine
 from app.audio.input_manager import AudioInputManager
 from app.audio.player import AudioPlayer, AudioSink
@@ -65,11 +65,7 @@ class AppRuntime:
         self.vad = VadEngine(self.config)
         self.asr = asr or SenseVoiceASR(self.config)
         self.tts = tts or create_tts_engine(self.config)
-        self._sherpa_tts_cache: TTSEngine | None = None
-        if self.tts.name == "sherpa_cpu":
-            self._sherpa_tts_cache = self.tts
-        elif getattr(self.tts, "fallback", None) is not None and getattr(self.tts.fallback, "name", "") == "sherpa_cpu":
-            self._sherpa_tts_cache = self.tts.fallback
+        self._qwen3_tts_cache: TTSEngine | None = self.tts if self.tts.name == "qwen3_tts" else None
         self.llm = llm or LMStudioClient(self.config)
 
         self.state_machine = InteractionStateMachine(
@@ -140,9 +136,7 @@ class AppRuntime:
             "llm_disable_thinking",
             "llm_timeout_sec",
             "tts_engine",
-            "sherpa_tts_sid",
-            "edge_tts_voice",
-            "edge_tts_proxy",
+            "qwen3_tts_voice",
             "enable_bilibili_search",
         }
         cleaned = {k: v for k, v in patch.items() if k in valid_keys}
@@ -187,38 +181,27 @@ class AppRuntime:
         if "llm_timeout_sec" in cleaned:
             self.config.llm.timeout_sec = max(1.0, min(60.0, float(cleaned["llm_timeout_sec"])))
             self.llm.refresh_config()
-        old_engine = self.config.voice_models.tts_engine
+        old_engine = normalize_tts_engine_name(self.config.voice_models.tts_engine)
         if "tts_engine" in cleaned:
-            self.config.voice_models.tts_engine = str(cleaned["tts_engine"]).strip().lower()
-        if "sherpa_tts_sid" in cleaned:
-            sid = max(0, min(102, int(cleaned["sherpa_tts_sid"])))
-            self.config.voice_models.sherpa_tts_sid = sid
-            if self._sherpa_tts_cache is not None and hasattr(self._sherpa_tts_cache, "set_speaker"):
-                self._sherpa_tts_cache.set_speaker(sid)
-        if "edge_tts_voice" in cleaned:
-            self.config.voice_models.edge_tts_voice = str(cleaned["edge_tts_voice"]).strip() or "zh-CN-XiaoxiaoNeural"
-        if "edge_tts_proxy" in cleaned:
-            self.config.voice_models.edge_tts_proxy = str(cleaned["edge_tts_proxy"]).strip()
+            self.config.voice_models.tts_engine = normalize_tts_engine_name(str(cleaned["tts_engine"]))
+        if "qwen3_tts_voice" in cleaned:
+            voice = str(cleaned["qwen3_tts_voice"]).strip() or "serena"
+            self.config.voice_models.qwen3_tts_voice = voice
+            if self._qwen3_tts_cache is not None and hasattr(self._qwen3_tts_cache, "set_speaker"):
+                self._qwen3_tts_cache.set_speaker(voice)
+            elif self.tts.name == "qwen3_tts" and hasattr(self.tts, "set_speaker"):
+                self.tts.set_speaker(voice)
 
-        new_engine = self.config.voice_models.tts_engine
+        new_engine = normalize_tts_engine_name(self.config.voice_models.tts_engine)
+        self.config.voice_models.tts_engine = new_engine
         if new_engine != old_engine:
-            # Reuse already-loaded 347MB Kokoro ONNX model instead of reloading from disk (0ms switch!)
-            if new_engine in ("sherpa", "kokoro", "matcha") and self._sherpa_tts_cache is not None:
-                self.tts = self._sherpa_tts_cache
-            elif new_engine in ("edge", "edge_tts") and self._sherpa_tts_cache is not None:
-                from app.ai.tts.edge_tts_engine import EdgeTTSEngine
-
-                self.tts = EdgeTTSEngine(self.config, fallback=self._sherpa_tts_cache)
+            if new_engine == "qwen3" and self._qwen3_tts_cache is not None:
+                self.tts = self._qwen3_tts_cache
             else:
                 self.tts = create_tts_engine(self.config)
-                if self.tts.name == "sherpa_cpu":
-                    self._sherpa_tts_cache = self.tts
+                if self.tts.name == "qwen3_tts":
+                    self._qwen3_tts_cache = self.tts
             self.state_machine.tts = self.tts
-        elif self.tts.name == "edge_tts" and hasattr(self.tts, "set_voice"):
-            self.tts.set_voice(
-                self.config.voice_models.edge_tts_voice,
-                self.config.voice_models.edge_tts_proxy,
-            )
         if "enable_bilibili_search" in cleaned:
             self.config.media.enable_bilibili_search = bool(cleaned["enable_bilibili_search"])
 
@@ -244,10 +227,8 @@ class AppRuntime:
             "llm_model": self.config.llm.model,
             "llm_disable_thinking": self.config.llm.disable_thinking,
             "llm_timeout_sec": self.config.llm.timeout_sec,
-            "tts_engine": self.config.voice_models.tts_engine,
-            "sherpa_tts_sid": self.config.voice_models.sherpa_tts_sid,
-            "edge_tts_voice": self.config.voice_models.edge_tts_voice,
-            "edge_tts_proxy": self.config.voice_models.edge_tts_proxy,
+            "tts_engine": normalize_tts_engine_name(self.config.voice_models.tts_engine),
+            "qwen3_tts_voice": self.config.voice_models.qwen3_tts_voice,
             "active_tts_engine": self.tts.name,
             "active_tts_detail": self.tts.detail,
             "enable_bilibili_search": self.config.media.enable_bilibili_search,

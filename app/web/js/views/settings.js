@@ -47,7 +47,7 @@ export async function renderSettingsView(container, ctx) {
   container.innerHTML = `
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">🩺 本地引擎运行状态（纯 CPU 语音 · 0 显存抢占）</h2>
+        <h2 class="card-title">🩺 本地引擎运行状态（全本地离线闭环 · 零云端超时）</h2>
         <button class="btn sm" id="btn-refresh-health">刷新</button>
       </div>
       <div class="list">
@@ -154,39 +154,24 @@ export async function renderSettingsView(container, ctx) {
         </div>
 
         <div class="field">
-          <label>TTS 语音引擎（均 0 显存占用）</label>
+          <label>TTS 语音引擎（全本地离线）</label>
           <select name="tts_engine" id="sel-tts-engine">
-            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>Kokoro v1.1-zh 本地神经语音（推荐 · 0ms 切换男女声 · 0 联网超时）</option>
-            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 在线神经语音（需直连微软 WebSocket，代理拦截会自动回退）</option>
+            <option value="qwen3" ${(s.tts_engine || "qwen3") === "qwen3" ? "selected" : ""}>Qwen3-TTS-0.6B 本地语音大模型（推荐 · 温婉诗词女声 · 0ms 切音色）</option>
             <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
             <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
           </select>
         </div>
 
-        <div class="field" id="field-kokoro-voice" style="${(s.tts_engine || "sherpa") === "sherpa" ? "" : "display:none;"}">
-          <label>本地 Kokoro 音色（当前生效）</label>
+        <div class="field" id="field-qwen3-voice" style="${(s.tts_engine || "qwen3") === "qwen3" ? "" : "display:none;"}">
+          <label>Qwen3-TTS 音色选择</label>
           <div style="display:flex;gap:8px;align-items:center;">
-            <select name="sherpa_tts_sid" style="flex:1;">
-              <option value="52" ${Number(s.sherpa_tts_sid ?? 52) === 52 ? "selected" : ""}>暖心女声 zf_088（默认 · 清晰流畅）</option>
-              <option value="48" ${Number(s.sherpa_tts_sid ?? 52) === 48 ? "selected" : ""}>温柔女声 zf_084（舒缓亲切）</option>
-              <option value="3" ${Number(s.sherpa_tts_sid ?? 52) === 3 ? "selected" : ""}>清亮女声 zf_001（标准童趣）</option>
-              <option value="18" ${Number(s.sherpa_tts_sid ?? 52) === 18 ? "selected" : ""}>柔和女声 zf_026（温和耐听）</option>
-              <option value="58" ${Number(s.sherpa_tts_sid ?? 52) === 58 ? "selected" : ""}>阳光男声 zm_009（自然清晰）</option>
-              <option value="68" ${Number(s.sherpa_tts_sid ?? 52) === 68 ? "selected" : ""}>沉稳男声 zm_022（厚实温和）</option>
-            </select>
-            <button type="button" class="btn sm btn-test-tts">🔊 试听</button>
-          </div>
-        </div>
-
-        <div class="field" id="field-edge-voice" style="${s.tts_engine === "edge" ? "" : "display:none;"}">
-          <label>Edge-TTS 在线音色（当前生效）</label>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <select name="edge_tts_voice" style="flex:1;">
-              <option value="zh-CN-XiaoxiaoNeural" ${s.edge_tts_voice === "zh-CN-XiaoxiaoNeural" ? "selected" : ""}>晓晓（温暖亲切女声 · 推荐）</option>
-              <option value="zh-CN-XiaoyiNeural" ${s.edge_tts_voice === "zh-CN-XiaoyiNeural" ? "selected" : ""}>晓伊（甜美活泼女声）</option>
-              <option value="zh-CN-XiaohanNeural" ${s.edge_tts_voice === "zh-CN-XiaohanNeural" ? "selected" : ""}>晓涵（温柔舒缓女声）</option>
-              <option value="zh-CN-YunxiNeural" ${s.edge_tts_voice === "zh-CN-YunxiNeural" ? "selected" : ""}>云希（温和阳光男声）</option>
-              <option value="zh-CN-YunyangNeural" ${s.edge_tts_voice === "zh-CN-YunyangNeural" ? "selected" : ""}>云扬（沉稳清晰男声）</option>
+            <select name="qwen3_tts_voice" style="flex:1;">
+              <option value="serena" ${(s.qwen3_tts_voice || "serena").toLowerCase() === "serena" ? "selected" : ""}>Serena（温柔舒缓女声 · 默认诗词朗诵推荐）</option>
+              <option value="vivian" ${(s.qwen3_tts_voice || "").toLowerCase() === "vivian" ? "selected" : ""}>Vivian（清亮灵动女声）</option>
+              <option value="sohee" ${(s.qwen3_tts_voice || "").toLowerCase() === "sohee" ? "selected" : ""}>Sohee（柔和温婉女声）</option>
+              <option value="uncle_fu" ${(s.qwen3_tts_voice || "").toLowerCase() === "uncle_fu" ? "selected" : ""}>Uncle Fu（醇厚沉稳男声）</option>
+              <option value="dylan" ${(s.qwen3_tts_voice || "").toLowerCase() === "dylan" ? "selected" : ""}>Dylan（自然阳光男声）</option>
+              <option value="eric" ${(s.qwen3_tts_voice || "").toLowerCase() === "eric" ? "selected" : ""}>Eric（亲切活泼男声）</option>
             </select>
             <button type="button" class="btn sm btn-test-tts">🔊 试听</button>
           </div>
@@ -257,12 +242,10 @@ export async function renderSettingsView(container, ctx) {
   });
 
   const engineSel = container.querySelector("#sel-tts-engine");
-  const kokoroField = container.querySelector("#field-kokoro-voice");
-  const edgeField = container.querySelector("#field-edge-voice");
+  const qwen3Field = container.querySelector("#field-qwen3-voice");
   engineSel?.addEventListener("change", () => {
     const eng = engineSel.value;
-    if (kokoroField) kokoroField.style.display = eng === "sherpa" ? "" : "none";
-    if (edgeField) edgeField.style.display = eng === "edge" ? "" : "none";
+    if (qwen3Field) qwen3Field.style.display = eng === "qwen3" ? "" : "none";
   });
 
   container.querySelectorAll(".btn-test-tts").forEach((btn) => {
@@ -276,18 +259,13 @@ export async function renderSettingsView(container, ctx) {
         await apiFetch("/api/settings", {
           method: "PATCH",
           body: {
-            tts_engine: fd.get("tts_engine") || "sherpa",
-            sherpa_tts_sid: Number(fd.get("sherpa_tts_sid") || 52),
-            edge_tts_voice: fd.get("edge_tts_voice") || "zh-CN-XiaoxiaoNeural",
+            tts_engine: fd.get("tts_engine") || "qwen3",
+            qwen3_tts_voice: fd.get("qwen3_tts_voice") || "serena",
           },
         });
         const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
         await refreshSettings();
-        if (res.used_fallback) {
-          showToast(`⚠️ Edge-TTS 当前代理连接微软超时，已自动回退为本地 ${res.actual_detail}！请切换回“Kokoro 本地语音”以零延迟更换男/女声`, 5500);
-        } else {
-          showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
-        }
+        showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
       } catch (err) {
         showToast(err.message || "试听失败", 3500);
       } finally {
@@ -309,9 +287,8 @@ export async function renderSettingsView(container, ctx) {
       child_age_months: Number(fd.get("child_age_months") || 24),
       llm_base_url: fd.get("llm_base_url"),
       llm_model: fd.get("llm_model") || "auto",
-      tts_engine: fd.get("tts_engine") || "sherpa",
-      sherpa_tts_sid: Number(fd.get("sherpa_tts_sid") || 52),
-      edge_tts_voice: fd.get("edge_tts_voice") || "zh-CN-XiaoxiaoNeural",
+      tts_engine: fd.get("tts_engine") || "qwen3",
+      qwen3_tts_voice: fd.get("qwen3_tts_voice") || "serena",
       input_device_name: fd.get("input_device_name") || "",
       auto_save_utterance_clips: e.currentTarget.querySelector('[name="auto_save_utterance_clips"]').checked,
       enable_bilibili_search: e.currentTarget.querySelector('[name="enable_bilibili_search"]').checked,

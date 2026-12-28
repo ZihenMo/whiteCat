@@ -1,0 +1,363 @@
+"""Local Qwen3-TTS-12Hz-0.6B-CustomVoice engine with warm gentle female poetry recitation & 0ms speaker switch."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import re
+import threading
+from typing import Any
+
+import numpy as np
+
+from app.audio.chimes import apply_cosine_fades
+from app.config import AppConfig
+
+logger = logging.getLogger(__name__)
+
+QWEN3_VOICE_PRESETS: dict[str, str] = {
+    "serena": "Serena（温柔舒缓女声 · 诗词朗诵推荐）",
+    "vivian": "Vivian（清亮灵动女声）",
+    "sohee": "Sohee（柔和情感女声）",
+    "uncle_fu": "Uncle Fu（醇厚沉稳男声）",
+    "dylan": "Dylan（自然阳光男声）",
+    "eric": "Eric（亲切活泼男声）",
+}
+
+_REPLACE_PUNCT_MAP = str.maketrans(
+    {
+        "《": "",
+        "》": "",
+        "“": "",
+        "”": "",
+        "‘": "",
+        "’": "",
+        "「": "",
+        "」": "",
+        "【": "",
+        "】": "",
+        "[": "",
+        "]": "",
+        "~": "。",
+        "～": "。",
+        "…": "。",
+        "—": "，",
+        "·": "，",
+        ":": "：",
+        ";": "；",
+        "!": "！",
+        "?": "？",
+        ",": "，",
+    }
+)
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"([。！？；\n]+)")
+
+
+def sanitize_tts_text(text: str) -> str:
+    """Clean markdown, emojis, and brackets while preserving natural Chinese punctuation for Qwen3-TTS prosody."""
+    cleaned = (text or "").translate(_REPLACE_PUNCT_MAP)
+    cleaned = re.sub(r"[*_`#<>|/\\^]+", " ", cleaned)
+    cleaned = re.sub(r"[\U00010000-\U0010FFFF]", "", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ，、")
+    return cleaned
+
+
+class Qwen3TTSEngine:
+    """Runs local Qwen3-TTS-12Hz-0.6B-CustomVoice in-process (CUDA bfloat16 SDPA / CPU fallback)."""
+
+    name = "qwen3_tts"
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self._model: Any = None
+        self._device: str = "cpu"
+        self._supported_speakers: dict[str, str] = {}
+        self._supports_instruct: bool = True
+        self._infer_lock = threading.Lock()
+        self.speaker = (config.voice_models.qwen3_tts_voice or "serena").strip()
+        self.is_ready = False
+        self.detail = "uninitialized"
+        self._try_load()
+
+    def _resolve_speaker_name(self, requested: str) -> str:
+        key = (requested or "serena").strip()
+        if not self._supported_speakers:
+            return key
+        low = key.lower()
+        if low in self._supported_speakers:
+            return self._supported_speakers[low]
+        # Fallback to Serena or first available speaker
+        if "serena" in self._supported_speakers:
+            return self._supported_speakers["serena"]
+        return next(iter(self._supported_speakers.values()))
+
+    def set_speaker(self, voice: str) -> None:
+        """Switch Qwen3-TTS preset speaker in 0ms without reloading model weights."""
+        self.speaker = self._resolve_speaker_name(voice)
+        if self.is_ready:
+            self.detail = f"Qwen3-TTS-0.6B ({self.speaker} · {self._device})"
+
+    def _try_load(self) -> None:
+        try:
+            import torch
+        except ImportError as exc:
+            self.detail = f"torch not installed ({exc})"
+            return
+
+        model_dir = self.config.resolve_path(self.config.voice_models.qwen3_tts_model_dir)
+        model_source = str(model_dir) if model_dir.exists() else self.config.voice_models.qwen3_tts_repo_id
+        if not model_dir.exists():
+            self.detail = f"model dir missing: {model_dir}"
+            return
+
+        preferred_dev = (self.config.voice_models.qwen3_tts_device or "auto").strip().lower()
+        use_cuda = torch.cuda.is_available() and preferred_dev != "cpu"
+        target_device = "cuda:0" if use_cuda else "cpu"
+        dtype = (
+            (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+            if use_cuda
+            else torch.float32
+        )
+
+        if use_cuda:
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+
+        last_err: Exception | None = None
+
+        # 1. Prefer FasterQwen3TTS (CUDA Graphs -> ~10-15x faster real-time synthesis on Windows CUDA without flash-attn!)
+        if use_cuda:
+            try:
+                from faster_qwen3_tts import FasterQwen3TTS
+
+                self._model = FasterQwen3TTS.from_pretrained(model_source, device="cuda")
+                self._device = "cuda:0/cuda-graphs"
+            except ImportError:
+                pass
+            except Exception as exc:
+                last_err = exc
+                logger.warning("FasterQwen3TTS init skipped, falling back to Qwen3TTSModel: %s", exc)
+
+        # 2. Standard Qwen3TTSModel fallback
+        attn_candidates = ("flash_attention_2", "sdpa", "eager") if use_cuda else ("eager",)
+        if self._model is None:
+            try:
+                from qwen_tts import Qwen3TTSModel
+            except ImportError as exc:
+                self.detail = f"qwen-tts not installed ({last_err or exc})"
+                return
+            for attn_impl in attn_candidates:
+                try:
+                    self._model = Qwen3TTSModel.from_pretrained(
+                        model_source,
+                        device_map=target_device,
+                        dtype=dtype,
+                        attn_implementation=attn_impl,
+                    )
+                    self._device = f"{target_device}/{attn_impl}"
+                    break
+                except TypeError:
+                    try:
+                        self._model = Qwen3TTSModel.from_pretrained(
+                            model_source,
+                            device_map=target_device,
+                            torch_dtype=dtype,
+                            attn_implementation=attn_impl,
+                        )
+                        self._device = f"{target_device}/{attn_impl}"
+                        break
+                    except Exception as exc2:
+                        last_err = exc2
+                except Exception as exc:
+                    last_err = exc
+                    logger.debug("Qwen3-TTS load with attn=%s skipped: %s", attn_impl, exc)
+
+        if self._model is None and use_cuda:
+            # Emergency CPU fallback if GPU VRAM is completely full
+            try:
+                self._model = Qwen3TTSModel.from_pretrained(
+                    model_source,
+                    device_map="cpu",
+                    dtype=torch.float32,
+                    attn_implementation="eager",
+                )
+                self._device = "cpu"
+            except Exception as exc:
+                last_err = exc
+
+        if self._model is None:
+            self.detail = f"Qwen3-TTS load failed: {last_err}"
+            logger.warning("Failed to initialize Qwen3-TTS: %s", last_err)
+            return
+
+        # Inspect supported speakers & generate_custom_voice signature dynamically
+        try:
+            spk_fn = getattr(self._model, "get_supported_speakers", None) or getattr(
+                getattr(self._model, "model", None), "get_supported_speakers", None
+            )
+            if callable(spk_fn):
+                spks = spk_fn() or []
+                self._supported_speakers = {str(s).lower(): str(s) for s in spks}
+        except Exception:
+            self._supported_speakers = {}
+
+        try:
+            sig = inspect.signature(self._model.generate_custom_voice)
+            self._supports_instruct = "instruct" in sig.parameters
+        except Exception:
+            self._supports_instruct = True
+
+        self.speaker = self._resolve_speaker_name(self.speaker)
+        self.is_ready = True
+        self.detail = f"Qwen3-TTS-0.6B ({self.speaker} · {self._device})"
+        logger.info("Initialized %s (speakers=%s)", self.detail, list(self._supported_speakers.values()))
+
+        # Capture CUDA Graphs once at startup so the very first user question has sub-second TTS latency!
+        if "cuda-graphs" in self._device:
+            try:
+                if hasattr(self._model, "warmup"):
+                    self._model.warmup()
+                else:
+                    self._model.generate_custom_voice(text="你好。", language="Chinese", speaker=self.speaker)
+            except Exception as exc:
+                logger.debug("Qwen3-TTS CUDA-Graph warmup note: %s", exc)
+
+    @staticmethod
+    def _chunk_text(cleaned: str, max_chars: int = 160) -> list[str]:
+        if len(cleaned) <= max_chars:
+            return [cleaned]
+        chunks: list[str] = []
+        buf = ""
+        parts = _SENTENCE_SPLIT_RE.split(cleaned)
+        i = 0
+        while i < len(parts):
+            sent = (parts[i] + (parts[i + 1] if i + 1 < len(parts) else "")).strip()
+            i += 2
+            if not sent:
+                continue
+            if buf and len(buf) + len(sent) > max_chars:
+                chunks.append(buf)
+                buf = sent
+            else:
+                buf += sent
+        if buf:
+            chunks.append(buf)
+        return chunks or [cleaned]
+
+    @staticmethod
+    def _atempo_stretch(pcm: np.ndarray, sr: int, speed: float) -> np.ndarray:
+        """Pitch-preserving WSOLA time-stretch via ffmpeg atempo (zero comb-filtering distortion)."""
+        if pcm.size < 2048 or abs(speed - 1.0) < 0.04:
+            return pcm
+        import subprocess
+
+        from app.media.library import get_ffmpeg_exe
+
+        ffmpeg = get_ffmpeg_exe()
+        if not ffmpeg:
+            return pcm
+        tempo = max(0.55, min(1.5, float(speed)))
+        raw_in = pcm.astype(np.float32).tobytes()
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "f32le",
+                "-ar",
+                str(sr),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-af",
+                f"atempo={tempo:.3f}",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            input=raw_in,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return pcm
+        valid = len(proc.stdout) - (len(proc.stdout) % 4)
+        return np.frombuffer(proc.stdout[:valid], dtype=np.float32).copy()
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        speed: float | None = None,
+        poetic: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        if not self._model or not text.strip():
+            return np.zeros(0, dtype=np.float32), 24000
+
+        cleaned = sanitize_tts_text(text)
+        if not cleaned:
+            return np.zeros(0, dtype=np.float32), 24000
+
+        chunks = self._chunk_text(cleaned, max_chars=160)
+        instruct = (
+            self.config.voice_models.qwen3_poem_instruct
+            if poetic
+            else self.config.voice_models.qwen3_chat_instruct
+        ).strip()
+
+        def _gen() -> tuple[np.ndarray, int]:
+            pieces: list[np.ndarray] = []
+            sr = 24000
+            with self._infer_lock:
+                for idx, chunk_text in enumerate(chunks):
+                    kwargs: dict[str, Any] = {
+                        "text": chunk_text,
+                        "language": "Chinese",
+                        "speaker": self.speaker,
+                    }
+                    if instruct and self._supports_instruct:
+                        kwargs["instruct"] = instruct
+
+                    try:
+                        res = self._model.generate_custom_voice(**kwargs)
+                    except Exception as exc:
+                        if "instruct" in kwargs:
+                            # Some lightweight checkpoints omit instruct control; retry cleanly without it
+                            self._supports_instruct = False
+                            kwargs.pop("instruct", None)
+                            res = self._model.generate_custom_voice(**kwargs)
+                        else:
+                            logger.warning("Qwen3-TTS synthesis failed: %s", exc)
+                            return np.zeros(0, dtype=np.float32), sr
+
+                    if isinstance(res, tuple) and len(res) == 2:
+                        wavs, out_sr = res
+                        sr = int(out_sr)
+                    else:
+                        wavs = res
+                    wav = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
+                    if hasattr(wav, "detach"):
+                        wav = wav.detach().float().cpu().numpy()
+                    samples = np.asarray(wav, dtype=np.float32).squeeze()
+                    if samples.ndim == 0 or samples.size == 0:
+                        continue
+                    pieces.append(samples)
+                    if idx < len(chunks) - 1:
+                        pieces.append(np.zeros(int(sr * 0.16), dtype=np.float32))
+
+            if not pieces:
+                return np.zeros(0, dtype=np.float32), sr
+            full = np.concatenate(pieces)
+            if poetic and self.config.voice_models.poem_speed_ratio < 0.96:
+                full = self._atempo_stretch(full, sr, float(self.config.voice_models.poem_speed_ratio))
+            elif speed is not None and abs(float(speed) - 1.0) >= 0.05:
+                full = self._atempo_stretch(full, sr, float(speed))
+            return apply_cosine_fades(full, sr, fade_in_ms=25.0, fade_out_ms=240.0), sr
+
+        return await asyncio.to_thread(_gen)

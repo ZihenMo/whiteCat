@@ -1,4 +1,4 @@
-"""TTS abstract base and factory with zero-VRAM CPU default."""
+"""TTS abstract base and factory defaulting to local Qwen3-TTS-0.6B."""
 
 from __future__ import annotations
 
@@ -26,37 +26,33 @@ class TTSEngine(Protocol):
     ) -> tuple[np.ndarray, int]: ...
 
 
+def normalize_tts_engine_name(raw: str | None) -> str:
+    """Normalize legacy TTS engine identifiers ('sherpa'/'kokoro'/'edge') to 'qwen3'."""
+    val = (raw or "qwen3").strip().lower()
+    if val in ("qwen3", "qwen3_tts", "edge", "edge_tts", "sherpa", "kokoro", "matcha", ""):
+        return "qwen3"
+    if val in ("cosyvoice", "system"):
+        return val
+    return "qwen3"
+
+
 def create_tts_engine(config: AppConfig) -> TTSEngine:
-    """Instantiate configured TTS engine with clean fallback chain (Edge -> Local Sherpa -> System)."""
-    choice = (config.voice_models.tts_engine or "edge").strip().lower()
+    """Instantiate configured local TTS engine (Qwen3-TTS-0.6B primary -> OS fallback if not downloaded)."""
+    choice = normalize_tts_engine_name(config.voice_models.tts_engine)
 
     if choice == "cosyvoice":
         from app.ai.tts.cosyvoice import CosyVoiceTTSEngine
 
         return CosyVoiceTTSEngine(config)
 
-    if choice in ("edge", "edge_tts"):
-        from app.ai.tts.edge_tts_engine import EdgeTTSEngine
-        from app.ai.tts.sherpa_tts import SherpaTTSEngine
-        from app.ai.tts.system_tts import SystemTTSEngine
+    if choice == "qwen3":
+        from app.ai.tts.qwen3_tts import Qwen3TTSEngine
 
-        local_fallback: TTSEngine = SherpaTTSEngine(config)
-        if not local_fallback.is_ready:
-            local_fallback = SystemTTSEngine(config)
-        engine = EdgeTTSEngine(config, fallback=local_fallback)
-        if engine.is_ready:
-            return engine
-        logger.warning("edge-tts not available (%s); falling back to %s", engine.detail, local_fallback.name)
-        return local_fallback
-
-    if choice in ("sherpa", "kokoro", "matcha"):
-        from app.ai.tts.sherpa_tts import SherpaTTSEngine
-
-        engine = SherpaTTSEngine(config)
+        engine = Qwen3TTSEngine(config)
         if engine.is_ready:
             return engine
         logger.warning(
-            "sherpa-onnx CPU TTS models not found (%s); falling back to system TTS until models are downloaded.",
+            "Qwen3-TTS-0.6B not ready (%s); falling back to system TTS until model is installed.",
             engine.detail,
         )
 

@@ -12,8 +12,8 @@
   - 输出锁死 `JBL Pulse 3` 立体声（Windows WASAPI 44.1kHz A2DP），绝不调用蓝牙内置麦克风；
   - 全局单声道硬件互斥锁：任何新交互或打断都会**彻底停止**上一段播放，杜绝多声音叠加；
   - 默认**不循环、不列表循环**，除非明确语音指令（“单曲循环 / 列表循环”）或手动切换。
-- **全 CPU 零显存语音栈 + 复用已部署大模型（与 OpenCode 和平共存）**：
-  - **0 显存语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD）+ `SenseVoice-Small` ASR（~140ms）+ `Matcha` 离线中文神经 TTS（~156ms）**全部跑在 CPU + 内存**，不占用 RTX 4080 Super 显存；
+- **全本地离线语音栈 + 复用已部署大模型（零云端超时）**：
+  - **本地语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD + `SenseVoice-Small` ASR，纯 CPU）+ **`Qwen3-TTS-12Hz-0.6B-CustomVoice`** 本地语音大模型（默认 `Serena` 温柔舒缓女声，原生契合古诗韵律，0ms 切换多款男女音色，彻底移除在线 Edge-TTS 与旧版 Kokoro）；
   - **本地快车道护缓存**：播控、本周磨耳朵、直接点播、宝宝背诗识别与录音开关零 LLM 调用，**不冲掉 OpenCode 的 KV Cache**；
   - **大人 & 宝宝双模式问答**：直接复用 Windows PC 上通过 **Strata**（或 LM Studio）部署的 `Qwen4-35B-A3b`（关闭 `<think>` 思考链，热态 Tool Calling 约 470ms），大人正常提问给出自然清晰的口语回答，宝宝互动则温和简短。
 - **2 岁磨耳朵固定歌单与成长留声机**：
@@ -47,13 +47,13 @@ AiBot/
 │   ├── runtime.py                  # 运行时装配、持久化设置热更新、WebSocket 广播
 │   ├── db/                         # SQLite 异步仓储（tracks/playlists/play_logs/toddler_moments/dialogue_logs）
 │   ├── audio/                      # 单声道音频播放引擎、合成提示音、统一输入管线与状态机
-│   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice/TTS、本地快车道、Strata/LM Studio 客户端
+│   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice、Qwen3-TTS-0.6B、本地快车道、Strata 客户端
 │   ├── media/                      # 拼音与诗句模糊匹配、本地曲库扫描、B站安全检索与响度标准化缓存
 │   ├── api/                        # REST 路由与 /ws/client 双向音频/事件通道
 │   └── web/                        # 移动端优先 PWA（原生 ES Modules，零 Node 构建依赖）
 ├── scripts/
 │   ├── setup_lan_https.py          # 一键生成支持 hostname.local + 局域网 IP 的自签 Root CA 与 TLS 证书
-│   ├── download_models.py          # 下载 4 套零显存 CPU 语音模型（VAD / KWS / SenseVoice / Matcha）
+│   ├── download_models.py          # 下载本地语音模型（Silero VAD / KWS / SenseVoice / Qwen3-TTS-0.6B）
 │   ├── download_animal_sfx.py      # 下载并标准化 12 种 3～5 秒真实动物原声到 data/assets/sfx/animals/
 │   ├── deploy_windows.sh           # 从 macOS 通过 SSH 同步代码与音效包至 Windows PC
 │   ├── start_baimao_http.bat       # Windows 手动启动脚本（双栈 / HTTP）
@@ -81,14 +81,14 @@ uv pip install --python .venv\Scripts\python.exe -e ".[voice,dev]"
 
 复制 `config.example.yaml` 为 `config.yaml`（已被 `.gitignore` 忽略，避免泄露本地 API Key），填入你的本地大模型地址（例如 Strata `http://127.0.0.1:47832/v1` 或 LM Studio `http://127.0.0.1:1234/v1`）、`api_key` 与 `model`（或填 `"auto"` 自动探测）。
 
-### 3. 下载零显存 CPU 语音模型（首次）
+### 3. 下载本地离线语音模型（首次）
 
 ```bash
 python scripts/download_models.py
 # 如需走代理：python scripts/download_models.py --proxy http://127.0.0.1:7897
 ```
 
-仅下载 4 个纯 CPU 语音小模型到 `models/`（`silero_vad.onnx`、`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`、`SenseVoice-Small`、`matcha-icefall-zh-baker + vocos`），不会下载或干扰你已有的大语言模型。
+下载 `silero_vad.onnx`、`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`、`SenseVoice-Small` 与 `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` 到 `models/`，不会重复下载或干扰你已有的大语言模型。
 
 ### 4. 生成局域网 HTTPS 证书（解锁 iPhone Safari 麦克风）
 

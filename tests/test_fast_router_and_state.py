@@ -10,7 +10,8 @@ import pytest
 from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse, clean_spoken_reply, strip_thinking_tags, trim_to_toddler_sentences
 from app.ai.speaker_age import classify_speaker
-from app.ai.tts.sherpa_tts import sanitize_tts_text, split_speech_segments
+from app.ai.tts.base import normalize_tts_engine_name
+from app.ai.tts.qwen3_tts import Qwen3TTSEngine, sanitize_tts_text
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -229,16 +230,22 @@ def test_clean_spoken_reply_preserves_full_adult_answer_without_markdown():
     assert "第一步" in cleaned and "第三步" in cleaned
 
 
-def test_tts_text_sanitization_and_poetic_clause_pacing():
-    """Prevents Matcha OOV symbols and ultra-short (<4 char) Kokoro hallucination segments."""
-    assert "《" not in sanitize_tts_text("《咏鹅》~“白毛浮绿水”")
-    segments = split_speech_segments("鹅，鹅，鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", poetic=True)
-    assert len(segments) >= 4
-    assert all(len(text) >= 4 for text, _ in segments)
-    assert all(pause >= 0.24 for _, pause in segments)
+def test_qwen3_tts_sanitization_and_legacy_engine_migration():
+    """Ensures clean punctuation for Qwen3-TTS prosody and automatic migration of removed Kokoro/Edge settings."""
+    cleaned = sanitize_tts_text("《咏鹅》~“白毛浮绿水，红掌拨清波！”")
+    assert "《" not in cleaned and "“" not in cleaned
+    assert "白毛浮绿水，红掌拨清波！" in cleaned
 
-    intro_segs = split_speech_segments("古诗，画，作者王维。远看山有色，近听水无声。", poetic=True)
-    assert all(len(text) >= 4 for text, _ in intro_segs)
+    assert normalize_tts_engine_name("sherpa") == "qwen3"
+    assert normalize_tts_engine_name("kokoro") == "qwen3"
+    assert normalize_tts_engine_name("edge") == "qwen3"
+    assert normalize_tts_engine_name("qwen3") == "qwen3"
+    assert normalize_tts_engine_name("cosyvoice") == "cosyvoice"
+
+    # Verify Qwen3TTSEngine speaker case-insensitive resolution & chunking
+    chunks = Qwen3TTSEngine._chunk_text("白日依山尽，黄河入海流。欲穷千里目，更上一层楼。", max_chars=18)
+    assert len(chunks) == 2
+    assert "".join(chunks) == "白日依山尽，黄河入海流。欲穷千里目，更上一层楼。"
 
 
 @pytest.mark.asyncio

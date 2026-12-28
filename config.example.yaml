@@ -42,26 +42,25 @@ llm:
   temperature: 0.6
 
 voice_models:
-  # 纯 CPU 运行，0 显存占用，与 4080 Super 上的 Qwen4-35B-A3b 零争抢
+  # KWS / VAD / SenseVoice ASR 纯 CPU 运行；TTS 使用本地 Qwen3-TTS-12Hz-0.6B-CustomVoice（约 1.4G 显存或 CPU）
   models_dir: "models"
   num_threads: 8
   kws_model_dir: "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
   vad_model_path: "models/silero_vad.onnx"
   asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
   # TTS 引擎选择:
-  #   "sherpa"   -> 纯本地离线 CPU 神经语音（推荐 · Kokoro v1.1-zh，0 显存，0 联网超时）
-  #   "edge"     -> 微软晓晓/晓伊在线神经语音（需稳定网络/代理，超时自动回退本地）
+  #   "qwen3"    -> 阿里通义 Qwen3-TTS-12Hz-0.6B-CustomVoice 本地大模型语音（默认 Serena 温婉女声，纯离线零超时）
   #   "cosyvoice"-> 可选本地克隆家长声线
-  tts_engine: "sherpa"
-  edge_tts_voice: "zh-CN-XiaoxiaoNeural"
-  edge_tts_proxy: ""
-  sherpa_tts_model_dir: "models/kokoro-multi-lang-v1_1"
-  sherpa_tts_fallback_dir: "models/matcha-icefall-zh-baker"
-  sherpa_tts_vocoder: "models/vocos-22khz-univ.onnx"
-  sherpa_tts_sid: 52
-  sherpa_tts_speed: 1.0
-  # 朗诵古诗比正常语速慢 20%（整首整段自然合成，不强拆诗句/不插入死静音）
-  poem_speed_ratio: 0.80
+  #   "system"   -> 操作系统自带兜底语音
+  tts_engine: "qwen3"
+  qwen3_tts_repo_id: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+  qwen3_tts_model_dir: "models/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+  qwen3_tts_voice: "serena"
+  qwen3_tts_device: "auto"
+  qwen3_poem_instruct: "用温柔舒缓、语速较慢、富有诗意韵律的语气朗诵古诗，咬字清晰，停顿自然"
+  qwen3_chat_instruct: ""
+  # 古诗朗诵附加语速微调系数（配合上方自然语言慢读指令，0.92 温婉从容且不变调）
+  poem_speed_ratio: 0.92
   # 可选：CosyVoice2 本地流式服务地址（需克隆家长声线时启用）
   cosyvoice_base_url: "http://127.0.0.1:50000"
   cosyvoice_ref_audio: "data/assets/voice_ref/parent_ref.wav"

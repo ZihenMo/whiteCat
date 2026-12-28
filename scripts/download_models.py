@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download zero-VRAM CPU offline voice models for BaiMao (KWS + Silero VAD + SenseVoice + Matcha TTS)."""
+"""Download local voice models for BaiMao (KWS + Silero VAD + SenseVoice ASR + Qwen3-TTS-0.6B)."""
 
 from __future__ import annotations
 
@@ -30,24 +30,6 @@ MODELS = {
         "filename": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2",
         "extract": True,
         "check": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt",
-    },
-    "tts": {
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2",
-        "filename": "matcha-icefall-zh-baker.tar.bz2",
-        "extract": True,
-        "check": "matcha-icefall-zh-baker/tokens.txt",
-    },
-    "vocoder": {
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx",
-        "filename": "vocos-22khz-univ.onnx",
-        "extract": False,
-        "check": "vocos-22khz-univ.onnx",
-    },
-    "kokoro": {
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2",
-        "filename": "kokoro-multi-lang-v1_1.tar.bz2",
-        "extract": True,
-        "check": "kokoro-multi-lang-v1_1/model.onnx",
     },
 }
 
@@ -137,7 +119,17 @@ def main() -> None:
             target.unlink(missing_ok=True)
         print(f"[OK] {key} ready", flush=True)
 
-    print("\nAll selected zero-VRAM CPU models are ready!", flush=True)
+    print("\nAll selected CPU KWS/VAD/ASR models are ready!", flush=True)
+    qwen_dir = models_dir / "Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    if not qwen_dir.exists():
+        try:
+            from huggingface_hub import snapshot_download
+
+            print("Downloading Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice ...", flush=True)
+            snapshot_download("Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", local_dir=str(qwen_dir))
+            print(f"[OK] Qwen3-TTS-0.6B ready at {qwen_dir}", flush=True)
+        except Exception as exc:
+            print(f"[INFO] Skipped Qwen3-TTS download ({exc}); install huggingface_hub to fetch.", flush=True)
 
 
 if __name__ == "__main__":

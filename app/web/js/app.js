@@ -1,12 +1,12 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261228f";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261228f";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261228f";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261228f";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261228f";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261228f";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261228f";
+import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261228g";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261228g";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261228g";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261228g";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261228g";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261228g";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261228g";
 
 export const store = {
   tab: "home",
