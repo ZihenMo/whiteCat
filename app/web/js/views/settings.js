@@ -1,11 +1,28 @@
-/** Tab 4: Device Lock, LM Studio (Qwen4-35B-A3b) Health, Ear-Safe Settings, and OLED Dock Mode. */
+/** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
 
 let cachedDevices = null;
 
+const TIMEOUT_OPTIONS = [
+  { value: 30, label: "30 秒" },
+  { value: 60, label: "60 秒" },
+  { value: 90, label: "90 秒" },
+  { value: 120, label: "120 秒" },
+  { value: 0, label: "持续（仅前台）" },
+];
+
+function switchHtml(id, checked, label) {
+  return `
+    <label class="ui-switch" aria-label="${escapeHtml(label)}">
+      <input type="checkbox" id="${id}" ${checked ? "checked" : ""} />
+      <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+    </label>
+  `;
+}
+
 export async function renderSettingsView(container, ctx) {
-  const { store, showToast, refreshSettings, enterDockMode } = ctx;
+  const { store, showToast, refreshSettings, enterDockMode, applySettings } = ctx;
   const s = store.settings || {};
   const h = store.health;
   const engines = (h && h.engines) || {};
@@ -19,7 +36,6 @@ export async function renderSettingsView(container, ctx) {
   }
 
   const rawOutputs = (cachedDevices && cachedDevices.outputs) || [];
-  // Filter out 8kHz HFP degraded devices and deduplicate by name (prefer WASAPI > DirectSound > MME)
   const hostRank = (api) => {
     const u = String(api || "").toUpperCase();
     if (u.includes("WASAPI")) return 3;
@@ -44,167 +60,237 @@ export async function renderSettingsView(container, ctx) {
     matchedOutName = (exact || partial)?.name || "";
   }
 
+  const timeoutValue = Number(s.continuous_conversation_timeout_sec ?? 60);
+  const timeoutOptions = TIMEOUT_OPTIONS.some((o) => o.value === timeoutValue)
+    ? TIMEOUT_OPTIONS
+    : [...TIMEOUT_OPTIONS, { value: timeoutValue, label: `${timeoutValue} 秒` }].sort((a, b) => a.value - b.value);
+  const continuousEnabled = s.continuous_conversation_enabled !== false;
+  const ttsEngine = s.tts_engine || "qwen3";
+  const llmModel = engines.llm?.available_models || [];
+  const resolvedModel = s.llm_model && s.llm_model !== "auto"
+    ? s.llm_model
+    : llmModel[0] || "自动探测";
+
+  const closeExistingModal = () => {
+    document.getElementById("settings-advanced-modal")?.remove();
+  };
+  closeExistingModal();
+
+  async function patchSettings(patch, { onSuccess, onError } = {}) {
+    try {
+      const res = await apiFetch("/api/settings", { method: "PATCH", body: patch });
+      if (res && res.settings) applySettings(res.settings);
+      showToast("已自动保存", 1300);
+      onSuccess?.(res.settings || patch);
+      return true;
+    } catch (err) {
+      showToast(err.message || "保存失败", 3600);
+      onError?.();
+      return false;
+    }
+  }
+
+  function bindAutoText(el, key, { parse = (v) => v, delay = 480 } = {}) {
+    if (!el) return;
+    let timer = null;
+    let savedRaw = el.value;
+    const commit = async () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (el.value === savedRaw) return;
+      const raw = el.value;
+      const ok = await patchSettings({ [key]: parse(raw) }, {
+        onError: () => {
+          el.value = savedRaw;
+        },
+      });
+      if (ok) savedRaw = raw;
+    };
+    el.addEventListener("input", () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(commit, delay);
+    });
+    el.addEventListener("change", commit);
+    el.addEventListener("blur", commit);
+  }
+
+  function bindAutoSelect(el, key) {
+    if (!el) return;
+    el.addEventListener("change", async () => {
+      const prev = el.dataset.savedValue ?? "";
+      const next = el.value;
+      el.dataset.savedValue = next;
+      await patchSettings({ [key]: next }, {
+        onError: () => {
+          el.value = prev;
+          el.dataset.savedValue = prev;
+        },
+      });
+    });
+  }
+
+  function bindAutoSwitch(el, key, { onChange } = {}) {
+    if (!el) return;
+    el.addEventListener("change", async () => {
+      const next = el.checked;
+      el.disabled = true;
+      const ok = await patchSettings({ [key]: next }, {
+        onError: () => {
+          el.checked = !next;
+        },
+      });
+      el.disabled = false;
+      if (ok) onChange?.(next);
+    });
+  }
+
   container.innerHTML = `
-    <section class="card">
+    <section class="card settings-status-card">
       <div class="card-header">
-        <h2 class="card-title">🩺 本地引擎运行状态（全本地离线闭环 · 零云端超时）</h2>
-        <button class="btn sm" id="btn-refresh-health">刷新</button>
+        <h2 class="card-title">本地引擎状态</h2>
+        <div class="card-actions">
+          <button class="btn sm" id="btn-refresh-health" type="button">刷新</button>
+          <button class="btn sm primary" id="btn-open-advanced" type="button">编辑</button>
+        </div>
       </div>
-      <div class="list">
-        <div class="list-item">
-          <div class="list-item-main">
-            <div class="list-item-title">本地大模型（Strata / LM Studio，与 OpenCode 共用）</div>
-            <div class="list-item-sub">
-              ${escapeHtml(engines.llm?.base_url || s.llm_base_url || "")}
-              · 可用模型：${(engines.llm?.available_models || []).join(", ") || "未检测到"}
-            </div>
-          </div>
-          <div class="list-item-actions">
-            <span class="badge ${engines.llm?.online ? "song" : "danger"}">${engines.llm?.online ? "在线" : "离线"}</span>
-            <button class="btn sm" id="btn-test-llm">测速</button>
-          </div>
+      <div class="status-summary">
+        <div class="status-line">
+          <span class="status-dot ${engines.llm?.online ? "online" : "offline"}"></span>
+          <span class="status-label">大模型</span>
+          <span class="status-value">${engines.llm?.online ? "在线" : "离线"} · ${escapeHtml(resolvedModel)}</span>
         </div>
-        <div class="list-item">
-          <div class="list-item-main">
-            <div class="list-item-title">唤醒词（KWS）& 端点检测（VAD）</div>
-            <div class="list-item-sub">${escapeHtml(engines.kws?.detail || "-")} · ${escapeHtml(engines.vad?.detail || "-")}</div>
-          </div>
-          <span class="badge ${engines.kws?.ready ? "song" : ""}">${engines.kws?.ready ? "CPU 就绪" : "待下载模型"}</span>
+        <div class="status-line">
+          <span class="status-dot ${engines.kws?.ready ? "online" : "offline"}"></span>
+          <span class="status-label">唤醒与端点</span>
+          <span class="status-value">${engines.kws?.ready ? "KWS 就绪" : "KWS 待就绪"} · ${engines.vad?.ready ? "VAD 就绪" : "VAD 待就绪"}</span>
         </div>
-        <div class="list-item">
-          <div class="list-item-main">
-            <div class="list-item-title">语音识别（SenseVoice-Small）</div>
-            <div class="list-item-sub">${escapeHtml(engines.asr?.detail || "-")}</div>
-          </div>
-          <span class="badge ${engines.asr?.ready ? "song" : ""}">${engines.asr?.ready ? "CPU 就绪" : "待下载模型"}</span>
+        <div class="status-line">
+          <span class="status-dot ${engines.asr?.ready ? "online" : "offline"}"></span>
+          <span class="status-label">语音识别</span>
+          <span class="status-value">${engines.asr?.ready ? "就绪" : "待就绪"} · SenseVoice</span>
         </div>
-        <div class="list-item">
-          <div class="list-item-main">
-            <div class="list-item-title">语音合成（TTS）</div>
-            <div class="list-item-sub">${escapeHtml(engines.tts?.name || "-")} · ${escapeHtml(engines.tts?.detail || "-")}</div>
-          </div>
-          <span class="badge ${engines.tts?.ready ? "song" : ""}">就绪</span>
+        <div class="status-line">
+          <span class="status-dot ${engines.tts?.ready ? "online" : "offline"}"></span>
+          <span class="status-label">语音合成</span>
+          <span class="status-value">${escapeHtml(engines.tts?.name || s.tts_engine || "TTS")} · ${engines.tts?.ready ? "就绪" : "待就绪"}</span>
         </div>
       </div>
     </section>
 
-    <section class="card">
+    <section class="card settings-group">
       <div class="card-header">
-        <h2 class="card-title">🌙 旧手机纯黑前台常驻收音底座</h2>
+        <h2 class="card-title">连续对话</h2>
       </div>
-      <div class="muted" style="margin-bottom:12px;">
-        将闲置手机插电放在桌面，开启后屏幕变纯黑防烧屏并保持常亮（Wake Lock），实时通过局域网把 16kHz 音频推给 PC 跑“${escapeHtml(s.wake_word || "白猫白猫")}”全天候唤醒，无需购买麦克风即可测试。
+      <div class="setting-row">
+        <div class="setting-row-main">
+          <div class="setting-row-title">开启连续对话</div>
+          <div class="setting-row-desc">唤醒或点按说完后继续聆听，无需重复唤醒</div>
+        </div>
+        ${switchHtml("set-continuous-enabled", continuousEnabled, "开启连续对话")}
       </div>
-      <button class="btn primary" id="btn-enter-dock" style="width:100%;">启动纯黑桌面收音底座模式</button>
+      <div class="setting-row" id="row-continuous-timeout">
+        <div class="setting-row-main">
+          <div class="setting-row-title">静默等待</div>
+          <div class="setting-row-desc">回答结束后等待多久退回待唤醒</div>
+        </div>
+        <select class="settings-select" id="set-continuous-timeout" data-saved-value="${timeoutValue}">
+          ${timeoutOptions.map((o) => `<option value="${o.value}" ${o.value === timeoutValue ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+        </select>
+      </div>
     </section>
 
-    <section class="card">
+    <section class="card settings-group">
       <div class="card-header">
-        <h2 class="card-title">🎛️ 音频物理隔离与伴侣配置</h2>
+        <h2 class="card-title">唤醒与称呼</h2>
       </div>
-      <form id="settings-form" class="form-grid two-col">
-        <div class="field">
-          <label>音频输出设备（锁死 JBL Pulse 3 立体声，避开 Hands-Free）</label>
-          <select name="output_device_name">
-            <option value="">系统默认输出</option>
-            ${outputs
-              .map((d) => {
-                const selected = matchedOutName && d.name === matchedOutName;
-                return `<option value="${escapeHtml(d.name)}" ${selected ? "selected" : ""}>
-                  ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]
-                </option>`;
-              })
-              .join("")}
-          </select>
+      <div class="setting-field">
+        <label for="set-role-name">伴侣角色名</label>
+        <input type="text" id="set-role-name" value="${escapeHtml(s.role_name || "白猫")}" />
+      </div>
+      <div class="setting-field">
+        <label for="set-wake-word">语音唤醒词</label>
+        <input type="text" id="set-wake-word" value="${escapeHtml(s.wake_word || "白猫白猫")}" />
+      </div>
+      <div class="setting-row-inline">
+        <div class="setting-field">
+          <label for="set-child-name">宝宝昵称</label>
+          <input type="text" id="set-child-name" value="${escapeHtml(s.child_name || "宝宝")}" />
         </div>
+        <div class="setting-field narrow">
+          <label for="set-child-age">月龄</label>
+          <input type="number" id="set-child-age" min="6" max="96" value="${Number(s.child_age_months || 24)}" />
+        </div>
+      </div>
+    </section>
 
-        <div class="field">
-          <label>护耳硬音量上限：<span id="cap-val">${Math.round((s.max_volume_cap || 0.7) * 100)}%</span></label>
-          <input type="range" name="max_volume_cap" min="20" max="100" value="${Math.round((s.max_volume_cap || 0.7) * 100)}" />
+    <section class="card settings-group">
+      <div class="card-header">
+        <h2 class="card-title">声音与护耳</h2>
+      </div>
+      <div class="setting-field">
+        <label for="set-output-device">音频输出设备</label>
+        <select id="set-output-device" data-saved-value="${escapeHtml(s.output_device_name || "")}">
+          <option value="">系统默认输出</option>
+          ${outputs
+            .map((d) => {
+              const selected = matchedOutName && d.name === matchedOutName;
+              return `<option value="${escapeHtml(d.name)}" ${selected ? "selected" : ""}>
+                ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]
+              </option>`;
+            })
+            .join("")}
+        </select>
+      </div>
+      <div class="setting-row setting-row-slider">
+        <div class="setting-row-main">
+          <div class="setting-row-title">护耳硬音量上限 <span id="cap-val">${Math.round((s.max_volume_cap || 0.7) * 100)}%</span></div>
+          <div class="setting-row-desc">任何播控都无法超过此安全阈值</div>
         </div>
+        <input type="range" id="set-volume-cap" min="20" max="100" value="${Math.round((s.max_volume_cap || 0.7) * 100)}" />
+      </div>
+      <div class="setting-row">
+        <div class="setting-row-main">
+          <div class="setting-row-title">PC 本地无线麦常驻监听</div>
+          <div class="setting-row-desc">启用本地独立 2.4G 无线麦</div>
+        </div>
+        ${switchHtml("set-local-mic", Boolean(s.enable_local_mic), "启用本地无线麦")}
+      </div>
+      <div class="setting-field" id="row-local-mic-name">
+        <label for="set-input-device">本地无线麦关键词（未接留空）</label>
+        <input type="text" id="set-input-device" value="${escapeHtml(s.input_device_name || "")}" placeholder="例如：Wireless Mic / USB" />
+      </div>
+    </section>
 
-        <div class="field">
-          <label>伴侣角色名</label>
-          <input type="text" name="role_name" value="${escapeHtml(s.role_name || "白猫")}" />
+    <section class="card settings-group">
+      <div class="card-header">
+        <h2 class="card-title">内容与记录</h2>
+      </div>
+      <div class="setting-row">
+        <div class="setting-row-main">
+          <div class="setting-row-title">自动保存宝宝原声</div>
+          <div class="setting-row-desc">宝宝开口匹配古诗时自动保存 WAV</div>
         </div>
+        ${switchHtml("set-auto-clips", s.auto_save_utterance_clips !== false, "自动保存宝宝原声")}
+      </div>
+      <div class="setting-row">
+        <div class="setting-row-main">
+          <div class="setting-row-title">联网补齐曲库</div>
+          <div class="setting-row-desc">本地未命中时自动搜索并缓存 B 站儿童音频</div>
+        </div>
+        ${switchHtml("set-bilibili-search", s.enable_bilibili_search !== false, "联网补齐曲库")}
+      </div>
+    </section>
 
-        <div class="field">
-          <label>语音唤醒词（支持中文自定义）</label>
-          <input type="text" name="wake_word" value="${escapeHtml(s.wake_word || "白猫白猫")}" />
-        </div>
-
-        <div class="field">
-          <label>宝宝昵称</label>
-          <input type="text" name="child_name" value="${escapeHtml(s.child_name || "宝宝")}" />
-        </div>
-
-        <div class="field">
-          <label>宝宝月龄</label>
-          <input type="number" name="child_age_months" min="6" max="84" value="${Number(s.child_age_months || 24)}" />
-        </div>
-
-        <div class="field">
-          <label>LM Studio API 地址</label>
-          <input type="url" name="llm_base_url" value="${escapeHtml(s.llm_base_url || "http://127.0.0.1:1234/v1")}" />
-        </div>
-
-        <div class="field">
-          <label>LLM 模型名（auto 自动探测已加载的 Qwen4-35B-A3b）</label>
-          <input type="text" name="llm_model" value="${escapeHtml(s.llm_model || "auto")}" />
-        </div>
-
-        <div class="field">
-          <label>TTS 语音引擎（全本地离线）</label>
-          <select name="tts_engine" id="sel-tts-engine">
-            <option value="qwen3" ${(s.tts_engine || "qwen3") === "qwen3" ? "selected" : ""}>Qwen3-TTS-0.6B 本地语音大模型（推荐 · 温婉诗词女声 · 0ms 切音色）</option>
-            <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
-            <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
-          </select>
-        </div>
-
-        <div class="field" id="field-qwen3-voice" style="${(s.tts_engine || "qwen3") === "qwen3" ? "" : "display:none;"}">
-          <label>Qwen3-TTS 音色选择</label>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <select name="qwen3_tts_voice" style="flex:1;">
-              <option value="serena" ${(s.qwen3_tts_voice || "serena").toLowerCase() === "serena" ? "selected" : ""}>Serena（温柔舒缓女声 · 默认诗词朗诵推荐）</option>
-              <option value="vivian" ${(s.qwen3_tts_voice || "").toLowerCase() === "vivian" ? "selected" : ""}>Vivian（清亮灵动女声）</option>
-              <option value="sohee" ${(s.qwen3_tts_voice || "").toLowerCase() === "sohee" ? "selected" : ""}>Sohee（柔和温婉女声）</option>
-              <option value="uncle_fu" ${(s.qwen3_tts_voice || "").toLowerCase() === "uncle_fu" ? "selected" : ""}>Uncle Fu（醇厚沉稳男声）</option>
-              <option value="dylan" ${(s.qwen3_tts_voice || "").toLowerCase() === "dylan" ? "selected" : ""}>Dylan（自然阳光男声）</option>
-              <option value="eric" ${(s.qwen3_tts_voice || "").toLowerCase() === "eric" ? "selected" : ""}>Eric（亲切活泼男声）</option>
-            </select>
-            <button type="button" class="btn sm btn-test-tts">🔊 试听</button>
-          </div>
-        </div>
-
-        <div class="field">
-          <label>PC 本地 2.4G 无线麦关键词（未接留空）</label>
-          <input type="text" name="input_device_name" value="${escapeHtml(s.input_device_name || "")}" placeholder="如：Wireless Mic / USB" />
-        </div>
-
-        <div class="field" style="grid-column:1 / -1;">
-          <div class="toggle-row">
-            <span>宝宝开口匹配古诗时自动保存原声 WAV</span>
-            <input type="checkbox" name="auto_save_utterance_clips" ${s.auto_save_utterance_clips !== false ? "checked" : ""} />
-          </div>
-          <div class="toggle-row">
-            <span>允许本地未命中时自动搜索并缓存 B站儿童音频</span>
-            <input type="checkbox" name="enable_bilibili_search" ${s.enable_bilibili_search !== false ? "checked" : ""} />
-          </div>
-          <div class="toggle-row">
-            <span>关闭 LLM 思考链（强烈建议开启，避免 35B-A3b 输出 &lt;think&gt; 拖慢响应）</span>
-            <input type="checkbox" name="llm_disable_thinking" ${s.llm_disable_thinking !== false ? "checked" : ""} />
-          </div>
-          <div class="toggle-row">
-            <span>启用 PC 本地独立 2.4G 无线麦常驻监听（自动屏蔽 JBL 蓝牙麦）</span>
-            <input type="checkbox" name="enable_local_mic" ${s.enable_local_mic ? "checked" : ""} />
-          </div>
-        </div>
-
-        <div style="grid-column:1 / -1;">
-          <button type="submit" class="btn primary" style="width:100%;">保存设置并立即生效</button>
-        </div>
-      </form>
+    <section class="card settings-group">
+      <div class="card-header">
+        <h2 class="card-title">旧手机纯黑常驻底座</h2>
+      </div>
+      <div class="setting-row-desc" style="margin-bottom:12px;">
+        将闲置手机插电放在桌面，开启后屏幕保持常亮并实时把 16kHz 音频推给 PC 跑“${escapeHtml(s.wake_word || "白猫白猫")}”全天候唤醒。
+      </div>
+      <button class="btn primary" id="btn-enter-dock" type="button" style="width:100%;">启动纯黑桌面收音底座模式</button>
     </section>
   `;
 
@@ -214,93 +300,182 @@ export async function renderSettingsView(container, ctx) {
     showToast("状态已刷新");
   });
 
-  container.querySelector("#btn-test-llm")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    btn.textContent = "测试中...";
-    try {
-      const res = await apiFetch("/api/settings/test-llm", { method: "POST" });
-      if (res.online) {
-        showToast(`连通成功（${res.latency_ms}ms）：${res.sample_reply}`, 4000);
-      } else {
-        showToast(res.error || "连接失败", 4000);
-      }
-    } catch (err) {
-      showToast(err.message, 4000);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "测速";
-    }
-  });
-
   container.querySelector("#btn-enter-dock")?.addEventListener("click", () => enterDockMode());
 
-  const capInput = container.querySelector('input[name="max_volume_cap"]');
+  const timeoutRow = container.querySelector("#row-continuous-timeout");
+  const timeoutSelect = container.querySelector("#set-continuous-timeout");
+  const applyContinuousEnabledUi = (enabled) => {
+    if (timeoutSelect) timeoutSelect.disabled = !enabled;
+    timeoutRow?.classList.toggle("is-disabled", !enabled);
+  };
+  applyContinuousEnabledUi(continuousEnabled);
+
+  bindAutoSwitch(container.querySelector("#set-continuous-enabled"), "continuous_conversation_enabled", {
+    onChange: applyContinuousEnabledUi,
+  });
+
+  if (timeoutSelect) {
+    timeoutSelect.addEventListener("change", async () => {
+      const prev = timeoutSelect.dataset.savedValue ?? "60";
+      const next = timeoutSelect.value;
+      timeoutSelect.dataset.savedValue = next;
+      await patchSettings({ continuous_conversation_timeout_sec: Number(next) }, {
+        onError: () => {
+          timeoutSelect.value = prev;
+          timeoutSelect.dataset.savedValue = prev;
+        },
+      });
+    });
+  }
+
+  bindAutoText(container.querySelector("#set-role-name"), "role_name");
+  bindAutoText(container.querySelector("#set-wake-word"), "wake_word");
+  bindAutoText(container.querySelector("#set-child-name"), "child_name");
+  bindAutoText(container.querySelector("#set-child-age"), "child_age_months", {
+    parse: (v) => Number(v),
+  });
+  bindAutoText(container.querySelector("#set-input-device"), "input_device_name");
+  bindAutoSelect(container.querySelector("#set-output-device"), "output_device_name");
+
+  bindAutoSwitch(container.querySelector("#set-local-mic"), "enable_local_mic");
+  bindAutoSwitch(container.querySelector("#set-auto-clips"), "auto_save_utterance_clips");
+  bindAutoSwitch(container.querySelector("#set-bilibili-search"), "enable_bilibili_search");
+
+  const capInput = container.querySelector("#set-volume-cap");
   const capVal = container.querySelector("#cap-val");
+  let capSaved = Number(capInput?.value || 70);
   capInput?.addEventListener("input", () => {
     if (capVal) capVal.textContent = `${capInput.value}%`;
   });
-
-  const engineSel = container.querySelector("#sel-tts-engine");
-  const qwen3Field = container.querySelector("#field-qwen3-voice");
-  engineSel?.addEventListener("change", () => {
-    const eng = engineSel.value;
-    if (qwen3Field) qwen3Field.style.display = eng === "qwen3" ? "" : "none";
+  capInput?.addEventListener("change", async () => {
+    const prev = capSaved;
+    const next = Number(capInput.value);
+    capSaved = next;
+    await patchSettings({ max_volume_cap: next / 100 }, {
+      onError: () => {
+        capSaved = prev;
+        capInput.value = String(prev);
+        if (capVal) capVal.textContent = `${prev}%`;
+      },
+    });
   });
 
-  container.querySelectorAll(".btn-test-tts").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const form = container.querySelector("#settings-form");
-      if (!form) return;
+  function openAdvancedModal() {
+    closeExistingModal();
+    const cur = store.settings || {};
+    const curTtsEngine = cur.tts_engine || "qwen3";
+    const overlay = document.createElement("div");
+    overlay.id = "settings-advanced-modal";
+    overlay.className = "modal-backdrop";
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="高级设置">
+        <div class="modal-head">
+          <h2 class="modal-title">高级设置</h2>
+          <button class="modal-close" id="adv-close" type="button" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-field">
+            <label for="adv-llm-url">LM Studio API 地址</label>
+            <input type="url" id="adv-llm-url" value="${escapeHtml(cur.llm_base_url || "http://127.0.0.1:1234/v1")}" />
+          </div>
+          <div class="setting-field">
+            <label for="adv-llm-model">LLM 模型名</label>
+            <input type="text" id="adv-llm-model" value="${escapeHtml(cur.llm_model || "auto")}" />
+            <div class="field-hint">填 auto 可自动探测已加载模型</div>
+          </div>
+          <div class="setting-field">
+            <label for="adv-tts-engine">TTS 语音引擎</label>
+            <select id="adv-tts-engine" data-saved-value="${escapeHtml(curTtsEngine)}">
+              <option value="qwen3" ${curTtsEngine === "qwen3" ? "selected" : ""}>Qwen3-TTS-0.6B 本地语音大模型（推荐）</option>
+              <option value="cosyvoice" ${curTtsEngine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
+              <option value="system" ${curTtsEngine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
+            </select>
+          </div>
+          <div class="setting-field" id="adv-qwen3-voice-field" style="${curTtsEngine === "qwen3" ? "" : "display:none;"}">
+            <label for="adv-qwen3-voice">Qwen3-TTS 音色</label>
+            <div class="input-row">
+              <select id="adv-qwen3-voice" data-saved-value="${escapeHtml(cur.qwen3_tts_voice || "serena")}">
+                <option value="serena" ${(cur.qwen3_tts_voice || "serena").toLowerCase() === "serena" ? "selected" : ""}>Serena（温柔舒缓女声）</option>
+                <option value="vivian" ${(cur.qwen3_tts_voice || "").toLowerCase() === "vivian" ? "selected" : ""}>Vivian（清亮灵动女声）</option>
+                <option value="sohee" ${(cur.qwen3_tts_voice || "").toLowerCase() === "sohee" ? "selected" : ""}>Sohee（柔和温婉女声）</option>
+                <option value="uncle_fu" ${(cur.qwen3_tts_voice || "").toLowerCase() === "uncle_fu" ? "selected" : ""}>Uncle Fu（醇厚沉稳男声）</option>
+                <option value="dylan" ${(cur.qwen3_tts_voice || "").toLowerCase() === "dylan" ? "selected" : ""}>Dylan（自然阳光男声）</option>
+                <option value="eric" ${(cur.qwen3_tts_voice || "").toLowerCase() === "eric" ? "selected" : ""}>Eric（亲切活泼男声）</option>
+              </select>
+              <button class="btn sm" id="adv-test-tts" type="button">试听</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-row-main">
+              <div class="setting-row-title">关闭思考链</div>
+              <div class="setting-row-desc">减少大模型无关推理，降低响应延迟</div>
+            </div>
+            ${switchHtml("adv-disable-thinking", cur.llm_disable_thinking !== false, "关闭思考链")}
+          </div>
+          <div class="modal-actions">
+            <button class="btn" id="adv-test-llm" type="button">测试连接</button>
+            <button class="btn primary" id="adv-done" type="button">完成</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const remove = () => overlay.remove();
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) remove();
+    });
+    overlay.querySelector("#adv-close")?.addEventListener("click", remove);
+    overlay.querySelector("#adv-done")?.addEventListener("click", remove);
+
+    bindAutoText(overlay.querySelector("#adv-llm-url"), "llm_base_url");
+    bindAutoText(overlay.querySelector("#adv-llm-model"), "llm_model");
+
+    const engineEl = overlay.querySelector("#adv-tts-engine");
+    const voiceField = overlay.querySelector("#adv-qwen3-voice-field");
+    bindAutoSelect(engineEl, "tts_engine");
+    engineEl?.addEventListener("change", () => {
+      if (voiceField) voiceField.style.display = engineEl.value === "qwen3" ? "" : "none";
+    });
+    bindAutoSelect(overlay.querySelector("#adv-qwen3-voice"), "qwen3_tts_voice");
+    bindAutoSwitch(overlay.querySelector("#adv-disable-thinking"), "llm_disable_thinking");
+
+    overlay.querySelector("#adv-test-llm")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      const prev = btn.textContent;
+      btn.textContent = "测试中...";
+      try {
+        const res = await apiFetch("/api/settings/test-llm", { method: "POST" });
+        if (res.online) showToast(`连通成功（${res.latency_ms}ms）：${res.sample_reply}`, 4000);
+        else showToast(res.error || "连接失败", 4000);
+      } catch (err) {
+        showToast(err.message, 4000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    });
+
+    overlay.querySelector("#adv-test-tts")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       btn.disabled = true;
       btn.textContent = "试听中...";
       try {
-        const fd = new FormData(form);
-        await apiFetch("/api/settings", {
-          method: "PATCH",
-          body: {
-            tts_engine: fd.get("tts_engine") || "qwen3",
-            qwen3_tts_voice: fd.get("qwen3_tts_voice") || "serena",
-          },
+        await patchSettings({
+          tts_engine: overlay.querySelector("#adv-tts-engine")?.value || "qwen3",
+          qwen3_tts_voice: overlay.querySelector("#adv-qwen3-voice")?.value || "serena",
         });
         const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
-        await refreshSettings();
         showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
       } catch (err) {
         showToast(err.message || "试听失败", 3500);
       } finally {
         btn.disabled = false;
-        btn.textContent = "🔊 试听";
+        btn.textContent = "试听";
       }
     });
-  });
+  }
 
-  container.querySelector("#settings-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const patch = {
-      output_device_name: fd.get("output_device_name") || "",
-      max_volume_cap: Number(fd.get("max_volume_cap")) / 100,
-      role_name: fd.get("role_name") || "白猫",
-      wake_word: fd.get("wake_word") || "白猫白猫",
-      child_name: fd.get("child_name") || "宝宝",
-      child_age_months: Number(fd.get("child_age_months") || 24),
-      llm_base_url: fd.get("llm_base_url"),
-      llm_model: fd.get("llm_model") || "auto",
-      tts_engine: fd.get("tts_engine") || "qwen3",
-      qwen3_tts_voice: fd.get("qwen3_tts_voice") || "serena",
-      input_device_name: fd.get("input_device_name") || "",
-      auto_save_utterance_clips: e.currentTarget.querySelector('[name="auto_save_utterance_clips"]').checked,
-      enable_bilibili_search: e.currentTarget.querySelector('[name="enable_bilibili_search"]').checked,
-      llm_disable_thinking: e.currentTarget.querySelector('[name="llm_disable_thinking"]').checked,
-      enable_local_mic: e.currentTarget.querySelector('[name="enable_local_mic"]').checked,
-    };
-    try {
-      await apiFetch("/api/settings", { method: "PATCH", body: patch });
-      await refreshSettings();
-      showToast("设置已保存并生效");
-    } catch (err) {
-      showToast(err.message, 4000);
-    }
-  });
+  container.querySelector("#btn-open-advanced")?.addEventListener("click", openAdvancedModal);
 }

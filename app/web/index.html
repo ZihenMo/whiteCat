@@ -15,24 +15,34 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <header class="top-bar">
-      <div class="brand">
-        <img src="/static/icon.svg" alt="白猫" class="brand-logo" />
-        <div id="brand-text-wrap" class="brand-text-wrap">
-          <div id="brand-default" class="brand-default">
-            <h1 id="brand-title">白猫伴侣</h1>
-            <div class="subtitle" id="output-device-label">连接中...</div>
-          </div>
-          <div id="top-heard-box" class="top-heard-box" aria-live="polite">
-            <span class="top-heard-tag">听到</span>
-            <span id="top-heard-text" class="top-heard-text"></span>
+    <header class="top-bar" id="top-bar">
+      <div class="top-bar-main">
+        <div class="brand">
+          <img src="/static/icon.svg" alt="白猫" class="brand-logo" />
+          <div class="brand-text-wrap">
+            <div class="brand-default">
+              <h1 id="brand-title">白猫伴侣</h1>
+              <div class="subtitle" id="output-device-label">连接中...</div>
+            </div>
           </div>
         </div>
+        <div class="status-group">
+          <span id="ws-dot" class="ws-dot offline" title="实时连接状态"></span>
+          <span id="state-pill" class="state-pill">待命</span>
+          <button id="btn-app-reload" class="icon-reload-btn" type="button" title="刷新页面与配置" aria-label="刷新页面">↻</button>
+        </div>
       </div>
-      <div class="status-group">
-        <span id="ws-dot" class="ws-dot offline" title="实时连接状态"></span>
-        <span id="state-pill" class="state-pill">待命</span>
-        <button id="btn-app-reload" class="icon-reload-btn" type="button" title="刷新页面与配置" aria-label="刷新页面">↻</button>
+      <div id="speech-dock" class="speech-dock" aria-live="polite">
+        <div class="speech-dock-card">
+          <div class="speech-dock-head">
+            <span class="speech-dock-tag" id="speech-dock-tag">白猫</span>
+            <div class="speech-eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+            <span class="speech-dock-status" id="speech-dock-status"></span>
+            <button class="speech-dock-close" id="speech-dock-close" type="button" aria-label="收起消息">×</button>
+          </div>
+          <div class="speech-dock-heard hidden" id="speech-dock-heard"></div>
+          <div class="speech-dock-body markdown-body" id="speech-dock-body"></div>
+        </div>
       </div>
     </header>
 

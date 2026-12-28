@@ -665,6 +665,7 @@ class InteractionStateMachine:
         )
         if fast is not None:
             res = await self._execute_fast_action(fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate)
+            res.setdefault("conversation_continue", self._should_continue_conversation(res))
             latency_ms = int((time.monotonic() - started_at) * 1000)
             logger.info("[ROUTE=fast] action=%s speaker=%s latency=%dms", fast.kind, speaker.kind, latency_ms)
             await self.repo.log_dialogue(
@@ -761,7 +762,7 @@ class InteractionStateMachine:
             {"tool": c.name, "arguments": c.arguments, "result": c.result}
             for c in llm_resp.tool_calls
         ]
-        return {
+        llm_result = {
             "route": "llm",
             "speaker": speaker.kind,
             "transcript": transcript,
@@ -769,6 +770,45 @@ class InteractionStateMachine:
             "used_fallback": llm_resp.used_fallback,
             "tools": tool_results,
         }
+        llm_result["conversation_continue"] = self._should_continue_conversation(llm_result)
+        return llm_result
+
+    def _should_continue_conversation(self, result: dict[str, Any]) -> bool:
+        """Return True when a completed turn should re-enter continuous listening."""
+        if result.get("dismissed"):
+            return False
+        action = str(result.get("action") or "")
+        if action in {
+            "start_animal_game",
+            "animal_game_stop",
+            "play_animal_sfx",
+            "stop_recording",
+            "start_recording",
+            "play_weekly",
+            "play_track",
+            "search_online",
+            "toddler_utterance",
+            "conversation_dismiss",
+        }:
+            return False
+        if self.state in ("PLAYING_MEDIA", "RECORDING_CLIP"):
+            return False
+        if self.player.snapshot.status == "playing":
+            return False
+        tools = result.get("tools") or []
+        for tool in tools:
+            name = str(tool.get("tool") or "")
+            if name in {
+                "play_weekly_playlist",
+                "play_track",
+                "start_recording_mode",
+                "start_animal_game",
+                "play_animal_sfx",
+            }:
+                return False
+        if result.get("route") == "llm":
+            return bool(result.get("reply"))
+        return True
 
     async def _execute_fast_action(
         self,
@@ -780,6 +820,20 @@ class InteractionStateMachine:
     ) -> dict[str, Any]:
         kind = action.kind
         params = action.params
+
+        if kind == "conversation_dismiss":
+            reply = random.choice([None, "是！", "喵呜～"])
+            if reply:
+                await self.speak(reply)
+            else:
+                await self._set_state("IDLE", "白猫已退下")
+            return {
+                "route": "fast",
+                "action": kind,
+                "reply": reply or "",
+                "dismissed": True,
+                "conversation_continue": False,
+            }
 
         if kind == "start_animal_game":
             res = await self.start_animal_game()

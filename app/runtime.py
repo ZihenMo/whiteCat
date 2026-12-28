@@ -127,6 +127,8 @@ class AppRuntime:
             "child_name",
             "child_age_months",
             "auto_save_utterance_clips",
+            "continuous_conversation_enabled",
+            "continuous_conversation_timeout_sec",
             "output_device_name",
             "input_device_name",
             "enable_local_mic",
@@ -154,6 +156,16 @@ class AppRuntime:
             self.config.companion.child_age_months = max(6, min(96, int(cleaned["child_age_months"])))
         if "auto_save_utterance_clips" in cleaned:
             self.config.companion.auto_save_utterance_clips = bool(cleaned["auto_save_utterance_clips"])
+        if "continuous_conversation_enabled" in cleaned:
+            self.config.companion.continuous_conversation_enabled = bool(
+                cleaned["continuous_conversation_enabled"]
+            )
+        if "continuous_conversation_timeout_sec" in cleaned:
+            raw_timeout = int(cleaned["continuous_conversation_timeout_sec"])
+            # 0 means stay listening while the page stays in foreground; finite values clamp safely.
+            self.config.companion.continuous_conversation_timeout_sec = (
+                0 if raw_timeout <= 0 else max(15, min(600, raw_timeout))
+            )
         if "output_device_name" in cleaned:
             name = str(cleaned["output_device_name"])
             self.config.audio.output_device_name = name
@@ -205,6 +217,9 @@ class AppRuntime:
         if "enable_bilibili_search" in cleaned:
             self.config.media.enable_bilibili_search = bool(cleaned["enable_bilibili_search"])
 
+        if "continuous_conversation_enabled" in cleaned or "continuous_conversation_timeout_sec" in cleaned:
+            await self.input_manager.refresh_conversation_policy()
+
         if persist and cleaned:
             await self.repo.set_settings(cleaned)
         return self.get_settings_dict()
@@ -216,6 +231,8 @@ class AppRuntime:
             "child_name": self.config.companion.child_name,
             "child_age_months": self.config.companion.child_age_months,
             "auto_save_utterance_clips": self.config.companion.auto_save_utterance_clips,
+            "continuous_conversation_enabled": self.config.companion.continuous_conversation_enabled,
+            "continuous_conversation_timeout_sec": self.config.companion.continuous_conversation_timeout_sec,
             "output_device_name": self.config.audio.output_device_name,
             "resolved_output_device": self.player.snapshot.output_device,
             "input_device_name": self.config.audio.input_device_name,

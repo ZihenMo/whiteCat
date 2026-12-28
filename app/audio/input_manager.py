@@ -1,4 +1,4 @@
-"""Unified audio input pipeline supporting Web PTT, Web always-on stream, and PC 2.4G USB mic."""
+"""Unified audio input pipeline supporting Web PTT, Web always-on stream, PC USB mic, and continuous chat."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
 
 logger = logging.getLogger(__name__)
+
+_WAKE_WAIT_TIMEOUT_SEC = 10.0
 
 
 def pcm16_bytes_to_float32(raw_bytes: bytes) -> np.ndarray:
@@ -46,19 +48,40 @@ class AudioInputManager:
         self._stream_chunk_count: dict[str, int] = {}
         self._stream_peak_rms: dict[str, float] = {}
         self._stream_asr_busy: set[str] = set()
+        self._stream_ingest_busy: set[str] = set()
+        self._stream_ingest_tasks: dict[str, asyncio.Task[None]] = {}
+        self._stream_turn_busy: set[str] = set()
+        self._stream_turn_tasks: dict[str, asyncio.Task[None]] = {}
+        self._ptt_busy: set[str] = set()
         self._active_stream_client: str | None = None
+
+        self._conversation_active: bool = False
+        self._conversation_client_id: str | None = None
+        self._conversation_origin: str = ""
+        self._conversation_deadline: float | None = None
+        self._conversation_timer_task: asyncio.Task[None] | None = None
+        self._conversation_generation: int = 0
+
         self._local_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.local_mic_active: bool = False
         self.local_mic_name: str = ""
+
+    @property
+    def conversation_active(self) -> bool:
+        return self._conversation_active
 
     # ------------------------------------------------------------------
     # WebSocket Push-to-Talk (Direct to ASR, bypasses Wake Word)
     # ------------------------------------------------------------------
 
     async def start_ptt(self, client_id: str) -> None:
+        self._cancel_stream_turn(client_id)
+        self._ptt_busy.discard(client_id)
+        self._pause_conversation_timer()
+        self.vad.reset()
+        self.kws.reset()
         self._ptt_buffers[client_id] = []
-        # Strictly stop any currently playing media or TTS speech so audio NEVER overlaps
         await self.sm.player.interrupt()
         await self.sm._set_state("LISTENING", "按住说话中...")
 
@@ -70,18 +93,188 @@ class AudioInputManager:
         if arr.size > 0:
             buf.append(arr)
 
+    def mark_ptt_processing(self, client_id: str) -> None:
+        """Block stream chunks while a PTT turn is still being transcribed or answered."""
+        self._ptt_busy.add(client_id)
+
+    def clear_ptt_processing(self, client_id: str) -> None:
+        self._ptt_busy.discard(client_id)
+
     async def stop_ptt(self, client_id: str) -> dict[str, Any]:
         chunks = self._ptt_buffers.pop(client_id, [])
         if not chunks:
-            await self.sm._set_state("IDLE")
+            if self._conversation_active and self._conversation_enabled():
+                await self._wait_echo_cooldown()
+                await self._arm_conversation(client_id, via="ptt_resume", log_event="renewed")
+            else:
+                await self.sm._set_state("IDLE")
             return {"status": "empty"}
         pcm = np.concatenate(chunks)
         if self.sm.state == "RECORDING_CLIP":
             self.sm.append_recording_pcm(pcm, self.config.audio.sample_rate)
             return {"status": "appended_to_recording"}
-        return await self.sm.handle_audio_utterance(
+        result = await self.sm.handle_audio_utterance(
             pcm, sample_rate=self.config.audio.sample_rate, source="web_ptt"
         )
+        await self._after_turn_result(client_id, result, via="ptt", from_stream=False)
+        return result
+
+    # ------------------------------------------------------------------
+    # Continuous Conversation Session (after wake or PTT)
+    # ------------------------------------------------------------------
+
+    def _conversation_enabled(self) -> bool:
+        return bool(getattr(self.config.companion, "continuous_conversation_enabled", True))
+
+    def _conversation_timeout_sec(self) -> int:
+        return int(getattr(self.config.companion, "continuous_conversation_timeout_sec", 60))
+
+    def _pause_conversation_timer(self) -> None:
+        self._conversation_generation += 1
+        task = self._conversation_timer_task
+        self._conversation_timer_task = None
+        if task is not None:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+        self._conversation_deadline = None
+
+    async def _wait_echo_cooldown(self) -> None:
+        """Wait for post-TTS echo cooldown before re-entering LISTENING and starting the timer."""
+        unlock_at = float(getattr(self.sm, "_echo_unlock_at", 0.0) or 0.0)
+        delay = unlock_at - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    async def _arm_conversation(self, client_id: str, *, via: str, log_event: str = "start") -> None:
+        if not self._conversation_enabled():
+            await self._end_conversation(reason="disabled", set_idle=True)
+            return
+        was_active = self._conversation_active
+        self._conversation_active = True
+        self._conversation_client_id = client_id
+        self._conversation_origin = via
+        self.vad.reset()
+        self.kws.reset()
+        self._stream_woken[client_id] = False
+        self._stream_woken_at.pop(client_id, None)
+        self._pause_conversation_timer()
+        timeout = max(0, self._conversation_timeout_sec())
+        if timeout > 0:
+            self._conversation_deadline = time.monotonic() + timeout
+            gen = self._conversation_generation
+            self._conversation_timer_task = asyncio.create_task(
+                self._conversation_timeout(gen), name="baimao-conversation-timeout"
+            )
+        logger.info(
+            "[CONV] %s client=%s via=%s timeout=%s",
+            "renewed" if was_active and log_event == "start" else log_event,
+            client_id,
+            via,
+            timeout if timeout > 0 else "until_foreground_exit",
+        )
+        await self.sm._emit(
+            "conversation_state",
+            {"active": True, "via": via, "timeout_sec": timeout},
+        )
+        await self.sm._set_state("LISTENING", "连续对话中...")
+
+    async def _conversation_timeout(self, generation: int) -> None:
+        timeout = max(0, self._conversation_timeout_sec())
+        try:
+            await asyncio.sleep(timeout)
+        except asyncio.CancelledError:
+            return
+        if generation != self._conversation_generation or not self._conversation_active:
+            return
+        self._conversation_timer_task = None
+        self._conversation_deadline = None
+        await self._end_conversation(reason="timeout", set_idle=True)
+
+    async def _end_conversation(self, *, reason: str, set_idle: bool, force_emit: bool = False) -> None:
+        was_active = self._conversation_active
+        client = self._conversation_client_id
+        self._conversation_active = False
+        self._conversation_client_id = None
+        self._conversation_origin = ""
+        self._pause_conversation_timer()
+        if not was_active and not force_emit:
+            return
+        logger.info("[CONV] ended client=%s reason=%s", client or "-", reason)
+        await self.sm._emit("conversation_state", {"active": False, "reason": reason})
+        self.vad.reset()
+        self.kws.reset()
+        if set_idle and self.sm.state == "LISTENING":
+            await self.sm._set_state("IDLE", "对话已结束")
+
+    async def refresh_conversation_policy(self) -> None:
+        """Apply changed continuous-conversation settings to an active session."""
+        if not self._conversation_active:
+            return
+        if not self._conversation_enabled():
+            await self._end_conversation(reason="disabled", set_idle=True)
+            return
+        timeout = max(0, self._conversation_timeout_sec())
+        self._pause_conversation_timer()
+        if timeout > 0:
+            self._conversation_deadline = time.monotonic() + timeout
+            gen = self._conversation_generation
+            self._conversation_timer_task = asyncio.create_task(
+                self._conversation_timeout(gen), name="baimao-conversation-timeout"
+            )
+        client = self._conversation_client_id or "unknown"
+        logger.info(
+            "[CONV] updated client=%s via=%s timeout=%s",
+            client,
+            self._conversation_origin or "renew",
+            timeout if timeout > 0 else "until_foreground_exit",
+        )
+        await self.sm._emit(
+            "conversation_state",
+            {
+                "active": True,
+                "via": self._conversation_origin or "renew",
+                "timeout_sec": timeout,
+            },
+        )
+
+    async def _after_turn_result(
+        self,
+        client_id: str,
+        result: dict[str, Any],
+        *,
+        via: str,
+        from_stream: bool,
+    ) -> None:
+        status = str(result.get("status") or "")
+        if status == "empty" or status.startswith("ignored"):
+            if self._conversation_active and self._conversation_enabled():
+                if from_stream and self._active_stream_client != client_id:
+                    await self._end_conversation(reason="stream_stopped", set_idle=False)
+                    return
+                await self._wait_echo_cooldown()
+                await self._arm_conversation(client_id, via=via, log_event="renewed")
+            elif self._active_stream_client == client_id:
+                await self._end_conversation(reason="idle", set_idle=False, force_emit=True)
+                if self.sm.state == "LISTENING":
+                    await self.sm._set_state("IDLE")
+            return
+        if result.get("dismissed"):
+            await self._end_conversation(reason="dismissed", set_idle=False, force_emit=True)
+            return
+        if from_stream and self._active_stream_client != client_id:
+            await self._end_conversation(reason="stream_stopped", set_idle=False)
+            return
+        should_continue = bool(result.get("conversation_continue"))
+        if should_continue and self._conversation_enabled():
+            await self._wait_echo_cooldown()
+            await self._arm_conversation(client_id, via=via, log_event="start")
+            return
+        reason = "media" if not should_continue else "disabled"
+        await self._end_conversation(reason=reason, set_idle=False, force_emit=True)
 
     # ------------------------------------------------------------------
     # Always-On Streaming Input (Web Foreground Mic OR PC 2.4G USB Mic)
@@ -95,7 +288,12 @@ class AudioInputManager:
         self._stream_peak_rms[client_id] = 0.0
         self.kws.reset()
         self.vad.reset()
-        logger.info("[STREAM] Continuous wake listening started for %s (kws_ready=%s)", client_id, self.kws.is_ready)
+        logger.info(
+            "[STREAM] Continuous wake listening started for %s (kws_ready=%s conv=%s)",
+            client_id,
+            self.kws.is_ready,
+            self._conversation_active,
+        )
 
     def stop_continuous_client(self, client_id: str) -> None:
         if self._active_stream_client == client_id:
@@ -105,9 +303,73 @@ class AudioInputManager:
         self._stream_chunk_count.pop(client_id, None)
         self._stream_peak_rms.pop(client_id, None)
         self._stream_asr_busy.discard(client_id)
+        ingest = self._stream_ingest_tasks.pop(client_id, None)
+        self._stream_ingest_busy.discard(client_id)
+        if ingest is not None and not ingest.done():
+            ingest.cancel()
+
+        if self._conversation_active and self._conversation_client_id == client_id:
+            self._conversation_active = False
+            self._conversation_client_id = None
+            self._conversation_origin = ""
+            self._pause_conversation_timer()
+            gen = self._conversation_generation
+            logger.info("[CONV] ended client=%s reason=stream_stopped", client_id)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._finalize_stream_stop(gen), name="baimao-stream-stop")
+            except RuntimeError:
+                pass
+
+    async def _finalize_stream_stop(self, generation: int) -> None:
+        if generation != self._conversation_generation:
+            return
+        if self.sm.state == "LISTENING":
+            await self.sm._set_state("IDLE", "对话已结束")
+        await self.sm._emit("conversation_state", {"active": False, "reason": "stream_stopped"})
+
+    def _cancel_stream_turn(self, client_id: str) -> None:
+        task = self._stream_turn_tasks.pop(client_id, None)
+        self._stream_turn_busy.discard(client_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def submit_stream_bytes(self, client_id: str, raw_bytes: bytes) -> None:
+        """Non-blocking WS ingest: schedule one chunk at a time and drop audio while busy."""
+        if not raw_bytes:
+            return
+        if client_id in self._ptt_busy or client_id in self._stream_turn_busy:
+            return
+        if client_id in self._stream_ingest_busy or client_id in self._stream_asr_busy:
+            return
+        if self.sm.state != "RECORDING_CLIP":
+            if self.sm.state in ("THINKING", "SPEAKING") or self.sm.is_listening_suppressed:
+                return
+        pcm = pcm16_bytes_to_float32(raw_bytes)
+        if pcm.size == 0:
+            return
+        self._stream_ingest_busy.add(client_id)
+        task = asyncio.create_task(
+            self._ingest_stream_chunk(client_id, pcm), name=f"baimao-ingest-{client_id}"
+        )
+        self._stream_ingest_tasks[client_id] = task
+
+    async def _ingest_stream_chunk(self, client_id: str, pcm: np.ndarray) -> None:
+        try:
+            await self.feed_continuous_chunk(client_id, pcm)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("[STREAM][%s] ingest failed", client_id)
+        finally:
+            self._stream_ingest_busy.discard(client_id)
+            if self._stream_ingest_tasks.get(client_id) is asyncio.current_task():
+                self._stream_ingest_tasks.pop(client_id, None)
 
     async def feed_continuous_chunk(self, client_id: str, pcm_float32: np.ndarray) -> None:
         if pcm_float32.size == 0:
+            return
+        if client_id in self._ptt_busy:
             return
         if self._active_stream_client is None:
             self.start_continuous_client(client_id)
@@ -121,8 +383,10 @@ class AudioInputManager:
                 await self.sm.stop_recording_mode(announce=True)
             return
 
-        # 2. Echo suppression lock: ignore audio while BaiMao TTS/chime is speaking + cooldown
-        if self.sm.is_listening_suppressed:
+        # 2. Echo/think/playback lock: never feed VAD/KWS while assistant is generating or speaking
+        if self.sm.is_listening_suppressed or self.sm.state == "THINKING":
+            return
+        if client_id in self._stream_turn_busy:
             return
 
         cnt = self._stream_chunk_count.get(client_id, 0) + 1
@@ -132,14 +396,28 @@ class AudioInputManager:
         self._stream_peak_rms[client_id] = peak
         if cnt == 1 or cnt % 120 == 0:
             logger.info(
-                "[STREAM][%s] chunks=%d rms=%.4f peak=%.4f woken=%s",
+                "[STREAM][%s] chunks=%d rms=%.4f peak=%.4f woken=%s conv=%s",
                 client_id,
                 cnt,
                 rms,
                 peak,
                 self._stream_woken.get(client_id, False),
+                self._conversation_active,
             )
             self._stream_peak_rms[client_id] = 0.0
+
+        # 3. Active continuous conversation: VAD directly, no wake word needed.
+        if self._conversation_active:
+            if self._conversation_client_id != client_id:
+                await self._end_conversation(reason="client_changed", set_idle=False)
+                return
+            if self._conversation_deadline is not None and time.monotonic() >= self._conversation_deadline:
+                await self._end_conversation(reason="timeout", set_idle=True)
+                return
+            segments = self.vad.feed(pcm_float32)
+            if segments:
+                self._begin_stream_turn(client_id, segments[0], via=self._conversation_origin or "conversation")
+            return
 
         woken = self._stream_woken.get(client_id, False)
         if not woken:
@@ -151,28 +429,58 @@ class AudioInputManager:
             await self._try_asr_wake_fallback(client_id, pcm_float32)
             return
 
-        # 3. Once woken, enforce a 10s listening timeout so it never stalls in LISTENING
+        # 4. Woken once: wait up to 10s for the first utterance, then hand off to conversation logic.
         woken_at = self._stream_woken_at.get(client_id, 0.0)
-        if woken_at > 0 and (time.monotonic() - woken_at) > 10.0:
+        if woken_at > 0 and (time.monotonic() - woken_at) > _WAKE_WAIT_TIMEOUT_SEC:
             flushed = self.vad.flush()
             self._stream_woken[client_id] = False
             self._stream_woken_at.pop(client_id, None)
             if flushed:
-                await self.sm.handle_audio_utterance(
-                    flushed[0], sample_rate=self.config.audio.sample_rate, source=client_id
-                )
+                self._begin_stream_turn(client_id, flushed[0], via="wake")
             else:
                 await self.sm._set_state("IDLE")
             return
 
-        # 4. Segment user speech with Silero VAD
         segments = self.vad.feed(pcm_float32)
         if segments:
-            self._stream_woken[client_id] = False
-            self._stream_woken_at.pop(client_id, None)
-            await self.sm.handle_audio_utterance(
-                segments[0], sample_rate=self.config.audio.sample_rate, source=client_id
-            )
+            self._begin_stream_turn(client_id, segments[0], via="wake")
+
+    def _begin_stream_turn(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
+        self._stream_woken[client_id] = False
+        self._stream_woken_at.pop(client_id, None)
+        self._pause_conversation_timer()
+        self._stream_turn_busy.add(client_id)
+        task = asyncio.create_task(
+            self._run_stream_utterance(client_id, segment, via=via),
+            name=f"baimao-turn-{client_id}",
+        )
+        self._stream_turn_tasks[client_id] = task
+
+    async def _run_stream_utterance(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
+        result: dict[str, Any] | None = None
+        try:
+            try:
+                result = await self.sm.handle_audio_utterance(
+                    segment, sample_rate=self.config.audio.sample_rate, source=client_id
+                )
+            except asyncio.CancelledError:
+                logger.info("[STREAM][%s] utterance turn cancelled", client_id)
+                return
+            except Exception:
+                logger.exception("[STREAM][%s] utterance turn failed", client_id)
+                result = None
+
+            if result is None:
+                if self._conversation_active:
+                    await self._arm_conversation(client_id, via=via, log_event="renewed")
+                elif self.sm.state == "LISTENING":
+                    await self.sm._set_state("IDLE")
+                return
+            await self._after_turn_result(client_id, result, via=via, from_stream=True)
+        finally:
+            self._stream_turn_busy.discard(client_id)
+            if self._stream_turn_tasks.get(client_id) is asyncio.current_task():
+                self._stream_turn_tasks.pop(client_id, None)
 
     async def _handle_wake_detected(self, client_id: str, keyword: str, *, via: str = "kws") -> None:
         logger.info("[WAKE][%s] DETECTED: %s (via=%s)", client_id, keyword, via)

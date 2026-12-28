@@ -1,12 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket } from "/static/js/api.js?v=20261229a";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229a";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229a";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261229a";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229a";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261229a";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229a";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229b";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261229b";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229b";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261229b";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229b";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261229b";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261229b";
 
 export const store = {
   tab: "home",
@@ -42,32 +43,73 @@ export const store = {
   dockActive: false,
   handsFreeWake: false,
   pttHolding: false,
-  showTextInput: false,
+  conversationActive: false,
+  resumeHandsFreeAfterPtt: false,
+  streamStarting: false,
 };
 
 let toastTimer = null;
-let heardFadeTimer = null;
+let speechDockHideTimer = null;
+let speechDockMode = "idle";
+let speechRevealFrame = null;
+let speechRevealNodes = [];
+let speechRevealFull = [];
 
-export function showTopHeardTranscript(text, holdMs = 5500) {
-  const wrap = document.getElementById("brand-text-wrap");
-  const textEl = document.getElementById("top-heard-text");
-  if (!wrap || !textEl) return;
-  const clean = String(text || "").trim();
-  clearTimeout(heardFadeTimer);
-  if (!clean) {
-    wrap.classList.remove("showing-heard");
-    return;
+function cancelSpeechReveal(restore = false) {
+  if (speechRevealFrame !== null) {
+    cancelAnimationFrame(speechRevealFrame);
+    speechRevealFrame = null;
   }
-  textEl.textContent = `“${clean}”`;
-  wrap.classList.add("showing-heard");
-  heardFadeTimer = setTimeout(() => {
-    // If still thinking/speaking, hold a bit longer, then fade back to title when idle
-    if (store.interactionState === "THINKING" || store.interactionState === "SPEAKING") {
-      heardFadeTimer = setTimeout(() => wrap.classList.remove("showing-heard"), 3500);
-    } else {
-      wrap.classList.remove("showing-heard");
+  if (restore) {
+    speechRevealNodes.forEach((node, index) => {
+      if (node && speechRevealFull[index] !== undefined) node.nodeValue = speechRevealFull[index];
+    });
+  }
+  speechRevealNodes = [];
+  speechRevealFull = [];
+}
+
+function revealSpeechProgressively(bodyEl) {
+  cancelSpeechReveal();
+  const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  const full = [];
+  let totalChars = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const value = node.nodeValue || "";
+    if (!value) continue;
+    nodes.push(node);
+    full.push(value);
+    totalChars += value.length;
+  }
+  if (!nodes.length || totalChars < 2) return;
+  speechRevealNodes = nodes;
+  speechRevealFull = full;
+  nodes.forEach((node) => {
+    node.nodeValue = "";
+  });
+  const startedAt = performance.now();
+  const duration = Math.min(2400, Math.max(520, totalChars * 28));
+  const tick = (now) => {
+    const progress = Math.min(1, (now - startedAt) / duration);
+    const eased = 1 - Math.pow(1 - progress, 2);
+    let budget = Math.round(totalChars * eased);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const value = full[i];
+      const take = Math.min(value.length, Math.max(0, budget));
+      nodes[i].nodeValue = value.slice(0, take);
+      budget -= take;
     }
-  }, holdMs);
+    if (progress < 1) {
+      speechRevealFrame = requestAnimationFrame(tick);
+    } else {
+      speechRevealFrame = null;
+      speechRevealNodes = [];
+      speechRevealFull = [];
+    }
+  };
+  speechRevealFrame = requestAnimationFrame(tick);
 }
 
 export function showToast(msg, durationMs = 2600) {
@@ -77,6 +119,102 @@ export function showToast(msg, durationMs = 2600) {
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs);
+}
+
+export function hideSpeechDock() {
+  clearTimeout(speechDockHideTimer);
+  speechDockHideTimer = null;
+  speechDockMode = "idle";
+  cancelSpeechReveal(true);
+  const dock = document.getElementById("speech-dock");
+  if (!dock) return;
+  dock.classList.remove("visible", "speaking", "reply", "heard");
+}
+
+function scheduleSpeechDockHide(ms) {
+  clearTimeout(speechDockHideTimer);
+  speechDockHideTimer = setTimeout(() => hideSpeechDock(), ms);
+}
+
+function setSpeechDock({
+  mode,
+  tag,
+  text = "",
+  html = "",
+  status = "",
+  speaking = false,
+  holdMs = 0,
+  progressive = false,
+  heard = "",
+}) {
+  const dock = document.getElementById("speech-dock");
+  if (!dock) return;
+  clearTimeout(speechDockHideTimer);
+  speechDockHideTimer = null;
+  speechDockMode = mode;
+
+  const tagEl = document.getElementById("speech-dock-tag");
+  const statusEl = document.getElementById("speech-dock-status");
+  const heardEl = document.getElementById("speech-dock-heard");
+  const bodyEl = document.getElementById("speech-dock-body");
+  if (tagEl) tagEl.textContent = tag;
+  if (statusEl) statusEl.textContent = status;
+  if (heardEl) {
+    heardEl.textContent = heard ? `听到：“${heard}”` : "";
+    heardEl.classList.toggle("hidden", !heard);
+  }
+  if (bodyEl) {
+    cancelSpeechReveal();
+    if (html) {
+      bodyEl.innerHTML = html;
+      if (progressive) revealSpeechProgressively(bodyEl);
+    } else {
+      bodyEl.textContent = text;
+    }
+  }
+  dock.classList.add("visible");
+  dock.classList.toggle("speaking", Boolean(speaking));
+  dock.classList.toggle("reply", mode === "reply");
+  dock.classList.toggle("heard", mode === "heard");
+  if (holdMs > 0) scheduleSpeechDockHide(holdMs);
+}
+
+function setSpeechDockSpeaking(speaking) {
+  const dock = document.getElementById("speech-dock");
+  if (!dock) return;
+  const statusEl = document.getElementById("speech-dock-status");
+  dock.classList.toggle("speaking", Boolean(speaking));
+  if (speechDockMode === "reply" && statusEl) {
+    statusEl.textContent = speaking ? "正在说..." : "已说完";
+  }
+}
+
+function showHeardDock(text, holdMs = 9000) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  setSpeechDock({
+    mode: "heard",
+    tag: "听到",
+    text: `“${clean}”`,
+    status: "",
+    holdMs,
+  });
+}
+
+function showReplyDock(text, role) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  const isSpeaking = store.interactionState === "SPEAKING";
+  setSpeechDock({
+    mode: "reply",
+    tag: role,
+    html: renderMarkdown(clean) || `<p>${escapeHtml(clean)}</p>`,
+    status: isSpeaking ? "正在说..." : "已说完",
+    speaking: isSpeaking,
+    holdMs: isSpeaking ? 0 : 9000,
+    progressive: true,
+    heard: store.lastTranscript || "",
+  });
 }
 
 const STATE_MAP = {
@@ -127,6 +265,22 @@ function syncHomeSafely() {
   }
 }
 
+async function startConversationFollowupStream() {
+  if (store.streamStarting || store.handsFreeWake || store.pttHolding) return;
+  if (!store.conversationActive) return;
+  if (micStreamer.isActive && micStreamer.mode === "stream") return;
+  store.streamStarting = true;
+  try {
+    await micStreamer.start("stream");
+  } catch (err) {
+    console.warn("startConversationFollowupStream failed:", err);
+    store.conversationActive = false;
+    showToast(err.message || "无法继续监听，请重新点按说话", 3800);
+  } finally {
+    store.streamStarting = false;
+  }
+}
+
 export const socket = new BaiMaoSocket(
   (event, data) => {
     if (event === "init") {
@@ -134,6 +288,10 @@ export const socket = new BaiMaoSocket(
       if (data.playback) store.playback = { ...store.playback, ...data.playback };
       if (data.settings) store.settings = { ...store.settings, ...data.settings };
       if (data.animal_game) store.animalGame = data.animal_game;
+      store.conversationActive = Boolean(data.conversation_active);
+      if (store.conversationActive && !store.handsFreeWake && !store.pttHolding) {
+        startConversationFollowupStream();
+      }
       updateHeader();
       syncHomeSafely();
     } else if (event === "animal_game_state") {
@@ -145,29 +303,65 @@ export const socket = new BaiMaoSocket(
       syncHomeSafely();
     } else if (event === "state_changed") {
       store.interactionState = data.state || "IDLE";
-      if (store.interactionState === "IDLE" && store.lastTranscript) {
-        // Gently fade top-bar transcript back to brand title ~3.2s after interaction finishes
-        clearTimeout(heardFadeTimer);
-        heardFadeTimer = setTimeout(() => {
-          document.getElementById("brand-text-wrap")?.classList.remove("showing-heard");
-        }, 3200);
+      if (store.interactionState === "SPEAKING") {
+        if (speechDockMode === "reply") setSpeechDockSpeaking(true);
+      } else if (store.interactionState === "IDLE") {
+        if (speechDockMode === "reply") {
+          setSpeechDockSpeaking(false);
+          scheduleSpeechDockHide(9000);
+        }
+      } else {
+        setSpeechDockSpeaking(false);
       }
       updateHeader();
       syncHomeSafely();
       if (store.tab === "moments") renderActiveTab();
+    } else if (event === "conversation_state") {
+      store.conversationActive = Boolean(data.active);
+      if (store.conversationActive) {
+        if (!store.handsFreeWake && !store.pttHolding && !store.resumeHandsFreeAfterPtt) {
+          startConversationFollowupStream();
+        }
+      } else {
+        const reason = String(data.reason || "");
+        if (reason === "timeout") showToast("对话已休眠，可再次唤醒", 2600);
+        else if (reason === "dismissed") showToast("白猫已退下", 2200);
+        if (
+          !store.handsFreeWake &&
+          micStreamer.isActive &&
+          micStreamer.mode === "stream" &&
+          !store.pttHolding
+        ) {
+          micStreamer.stop();
+        }
+      }
+      updateHeader();
+      syncHomeSafely();
     } else if (event === "wake_detected") {
-      showToast(`✨ 已唤醒「${data.keyword || store.settings.wake_word || "白猫白猫"}」，请说话...`, 2400);
-      showTopHeardTranscript(`${data.keyword || store.settings.wake_word || "白猫白猫"}（已唤醒，请说...）`, 8000);
+      const ww = data.keyword || store.settings.wake_word || "白猫白猫";
+      showToast(`✨ 已唤醒「${ww}」，请说话...`, 2400);
+      setSpeechDock({
+        mode: "heard",
+        tag: "已唤醒",
+        text: `请说“${ww}”，我在听...`,
+        holdMs: 6000,
+      });
       flashWakeAnimation();
       updateHeader();
       syncHomeSafely();
     } else if (event === "asr_transcript") {
       store.lastTranscript = data.text || "";
-      showTopHeardTranscript(store.lastTranscript, 6500);
+      const heard = store.lastTranscript;
+      showHeardDock(heard, 9000);
+      if (store.dockActive) {
+        const dockTranscript = document.getElementById("dock-transcript");
+        if (dockTranscript) dockTranscript.textContent = heard;
+      }
       updateHeader();
       syncHomeSafely();
     } else if (event === "baimao_reply") {
       store.lastReply = data.text || "";
+      showReplyDock(store.lastReply, store.settings.role_name || "白猫");
       updateHeader();
       syncHomeSafely();
     } else if (event === "moment_captured") {
@@ -181,7 +375,13 @@ export const socket = new BaiMaoSocket(
   },
   (online) => {
     store.wsOnline = online;
-    // Critical Safari fix: if WebSocket reconnects while Hands-Free Wake is active, re-enable stream mode!
+    if (!online && store.conversationActive) {
+      store.conversationActive = false;
+      if (micStreamer.isActive && micStreamer.mode === "stream" && !store.handsFreeWake) {
+        micStreamer.stop();
+      }
+    }
+    // Safari reconnect: re-enable hands-free stream mode if it was active.
     if (online && store.handsFreeWake && micStreamer.isActive && micStreamer.mode === "stream") {
       socket.sendJson({ type: "stream_mode_start" });
     }
@@ -256,25 +456,44 @@ export async function refreshSettings() {
   }
 }
 
+export function applyLocalSettings(updated) {
+  store.settings = { ...store.settings, ...(updated || {}) };
+  updateHeader();
+  syncHomeSafely();
+}
+
 export async function toggleHandsFreeWake() {
   if (store.handsFreeWake) {
     store.handsFreeWake = false;
+    store.conversationActive = false;
     await micStreamer.stop();
     showToast("已关闭免提唤醒监听");
+    updateHeader();
     syncHomeSafely();
     return;
   }
+  if (micStreamer.isActive && micStreamer.mode === "stream" && store.conversationActive) {
+    store.handsFreeWake = true;
+    showToast("免提唤醒已开启，对话结束后继续等待唤醒");
+    updateHeader();
+    syncHomeSafely();
+    return;
+  }
+  if (store.streamStarting) return;
+  store.streamStarting = true;
   try {
     const started = await micStreamer.start("stream");
     if (started) {
       store.handsFreeWake = true;
       const ww = store.settings.wake_word || "白猫白猫";
       showToast(`免提唤醒已开启！喊“${ww}”即可唤醒`, 3000);
-      syncHomeSafely();
     }
   } catch (err) {
     store.handsFreeWake = false;
     showToast(err.message || "无法开启免提唤醒", 4000);
+  } finally {
+    store.streamStarting = false;
+    updateHeader();
     syncHomeSafely();
   }
 }
@@ -282,9 +501,13 @@ export async function toggleHandsFreeWake() {
 export async function enterDockMode() {
   try {
     if (!store.handsFreeWake) {
-      const started = await micStreamer.start("stream");
-      if (!started) return;
-      store.handsFreeWake = true;
+      if (micStreamer.isActive && micStreamer.mode === "stream") {
+        store.handsFreeWake = true;
+      } else {
+        const started = await micStreamer.start("stream");
+        if (!started) return;
+        store.handsFreeWake = true;
+      }
     }
     store.dockActive = true;
     const overlay = document.getElementById("dock-overlay");
@@ -303,9 +526,11 @@ export async function enterDockMode() {
 export async function exitDockMode() {
   store.dockActive = false;
   store.handsFreeWake = false;
+  store.conversationActive = false;
   await micStreamer.stop();
   document.getElementById("dock-overlay")?.classList.add("hidden");
   showToast("已退出纯黑底座收音模式");
+  updateHeader();
   syncHomeSafely();
 }
 
@@ -321,6 +546,7 @@ export function renderActiveTab() {
     refreshAnimals,
     refreshMoments,
     refreshSettings,
+    applySettings: applyLocalSettings,
     renderActiveTab,
     enterDockMode,
     toggleHandsFreeWake,
@@ -337,6 +563,7 @@ function bindNavigation() {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab;
       if (!tab) return;
+      document.getElementById("settings-advanced-modal")?.remove();
       store.tab = tab;
       document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
       renderActiveTab();
@@ -353,6 +580,29 @@ function bindNavigation() {
     setTimeout(() => {
       window.location.replace(`/?r=${Date.now()}`);
     }, 150);
+  });
+
+  document.getElementById("speech-dock-close")?.addEventListener("click", () => hideSpeechDock());
+
+  // Foreground-only continuous conversation: stop mic stream when page goes hidden.
+  let resumeStreamOnVisible = false;
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden) {
+      if (micStreamer.isActive && micStreamer.mode === "stream") {
+        resumeStreamOnVisible = store.handsFreeWake;
+        store.conversationActive = false;
+        await micStreamer.stop();
+      }
+      return;
+    }
+    if (resumeStreamOnVisible && store.handsFreeWake) {
+      resumeStreamOnVisible = false;
+      try {
+        await micStreamer.start("stream");
+      } catch (err) {
+        showToast(err.message || "无法恢复免提监听", 3600);
+      }
+    }
   });
 
   // Double-tap to exit pitch-black OLED dock mode

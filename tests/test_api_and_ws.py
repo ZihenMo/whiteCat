@@ -218,3 +218,98 @@ def test_ws_stream_mode_handles_sherpa2_vad_reset(tmp_path: Path):
             stop_ack = ws.receive_json()
             assert stop_ack["event"] == "stream_mode"
             assert stop_ack["data"]["active"] is False
+
+
+def test_settings_continuous_conversation_defaults_and_persistence(tmp_path: Path):
+    """Verifies continuous conversation settings default on/60s and persist across app restarts."""
+    client, _ = _build_test_client(tmp_path)
+    with client:
+        settings = client.get("/api/settings").json()["settings"]
+        assert settings["continuous_conversation_enabled"] is True
+        assert settings["continuous_conversation_timeout_sec"] == 60
+
+        resp = client.patch(
+            "/api/settings",
+            json={
+                "continuous_conversation_enabled": False,
+                "continuous_conversation_timeout_sec": 90,
+            },
+        )
+        assert resp.status_code == 200
+        updated = resp.json()["settings"]
+        assert updated["continuous_conversation_enabled"] is False
+        assert updated["continuous_conversation_timeout_sec"] == 90
+
+        resp2 = client.patch(
+            "/api/settings", json={"continuous_conversation_timeout_sec": 0}
+        )
+        assert resp2.json()["settings"]["continuous_conversation_timeout_sec"] == 0
+
+    client2, _ = _build_test_client(tmp_path)
+    with client2:
+        reloaded = client2.get("/api/settings").json()["settings"]
+        assert reloaded["continuous_conversation_enabled"] is False
+        assert reloaded["continuous_conversation_timeout_sec"] == 0
+
+
+def test_ws_ptt_stop_does_not_block_receive_loop(tmp_path: Path):
+    """Ensures a slow PTT turn cannot stall the WebSocket receive loop (ping still answers first)."""
+    import asyncio
+
+    client, _ = _build_test_client(tmp_path)
+    with client:
+        rt = client.app.state.runtime
+
+        async def _slow_utterance(pcm, sample_rate=16000, source="web_ptt"):
+            await asyncio.sleep(0.25)
+            return {"route": "fast", "action": "ignored", "status": "ignored_filler"}
+
+        rt.state_machine.handle_audio_utterance = _slow_utterance
+
+        with client.websocket_connect("/ws/client") as ws:
+            init_msg = ws.receive_json()
+            assert init_msg["event"] == "init"
+            assert init_msg["data"]["conversation_active"] is False
+
+            ws.send_json({"type": "ptt_start"})
+            ws.send_bytes((np.ones(1600, dtype=np.int16) * 1000).tobytes())
+            ws.send_json({"type": "ptt_stop"})
+            ws.send_json({"type": "ping"})
+
+            seen: list[str] = []
+            for _ in range(20):
+                evt = ws.receive_json()
+                seen.append(evt["event"])
+                if evt["event"] == "command_result":
+                    break
+
+            assert "pong" in seen
+            assert "command_result" in seen
+            assert seen.index("pong") < seen.index("command_result")
+
+
+def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Path):
+    """Prevents regressing removed home clutter, unsafe markdown, or old settings copy."""
+    from pathlib import Path as _Path
+
+    web = _Path(__file__).resolve().parents[1] / "app" / "web"
+    index_html = (web / "index.html").read_text(encoding="utf-8")
+    app_js = (web / "js" / "app.js").read_text(encoding="utf-8")
+    home_js = (web / "js" / "views" / "home.js").read_text(encoding="utf-8")
+    settings_js = (web / "js" / "views" / "settings.js").read_text(encoding="utf-8")
+    markdown_js = (web / "js" / "markdown.js").read_text(encoding="utf-8")
+    css = (web / "styles" / "main.css").read_text(encoding="utf-8")
+
+    assert "speech-dock" in index_html
+    assert "markdown.js" in app_js
+    assert "conversation_state" in app_js
+    assert "text-drawer" not in home_js
+    assert "now-playing" not in home_js
+    assert "volume-rail" in home_js
+    assert "全本地离线闭环" not in settings_js
+    assert "自动屏蔽 JBL 蓝牙麦" not in settings_js
+    assert "settings-advanced-modal" in settings_js
+    assert "ui-switch" in css
+    assert "speech-dock" in css
+    assert "escapeHtml" in markdown_js
+    assert "javascript:" not in markdown_js

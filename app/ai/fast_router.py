@@ -16,6 +16,11 @@ from app.media.pinyin_utils import clean_text, match_toddler_utterance, match_tr
 
 _STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
 
+# Explicit dismissal commands that end continuous conversation without calling the LLM.
+_DISMISS_RE = re.compile(
+    r"^(?:(?:小)?白猫)*(?:你)?(?:先|可以)?(?:退下|退下吧|退下了|退下去|休息吧|休息一下)(?:吧|了)?(?:(?:小)?白猫)*$"
+)
+
 # Playback control patterns
 _PAUSE_RE = re.compile(r"^(?:暂停|停一下|先停|别放了|关掉|停止播放|停吧)$")
 _STOP_RE = re.compile(r"^(?:停止|闭嘴|安静|别说了|结束播放)$")
@@ -126,6 +131,10 @@ def route_fast_path(
     Anything requiring ASR typo correction, descriptive song search (e.g. '亲气歌，爸爸的爸爸叫什么'),
     or open-ended Q&A intentionally returns None so Qwen4-35B-A3b handles it intelligently!
     """
+    raw_cleaned = clean_text(transcript)
+    if _DISMISS_RE.match(raw_cleaned):
+        return FastAction(kind="conversation_dismiss")
+
     text = _strip_role_prefix(transcript, role_name=role_name)
     cleaned = clean_text(text)
     if not cleaned:

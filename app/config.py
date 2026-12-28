@@ -25,6 +25,8 @@ class CompanionConfig(BaseModel):
     child_age_months: int = 24
     auto_save_utterance_clips: bool = True
     max_reply_sentences: int = 2
+    continuous_conversation_enabled: bool = True
+    continuous_conversation_timeout_sec: int = Field(default=60, ge=0, le=3600)
 
 
 class AudioConfig(BaseModel):

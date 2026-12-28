@@ -15,6 +15,9 @@ companion:
   child_age_months: 24
   auto_save_utterance_clips: true
   max_reply_sentences: 2
+  # 连续对话：唤醒或点按说完后继续聆听；静默超时可选 30/60/90/120 秒，0 表示持续（仅前台）
+  continuous_conversation_enabled: true
+  continuous_conversation_timeout_sec: 60
 
 audio:
   # 输出设备关键词匹配（Windows 上填 "JBL Pulse 3" 锁定 A2DP 立体声，留空则用系统默认）

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -14,6 +17,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+async def _send_command_result(ws: WebSocket, result: dict[str, Any]) -> None:
+    try:
+        await ws.send_json({"event": "command_result", "data": result})
+    except Exception:
+        pass
+
+
 @router.websocket("/ws/client")
 async def websocket_client(ws: WebSocket) -> None:
     await ws.accept()
@@ -21,6 +31,14 @@ async def websocket_client(ws: WebSocket) -> None:
     rt.ws_clients.add(ws)
     client_id = f"ws_{uuid.uuid4().hex[:8]}"
     mode = "idle"  # "idle" | "ptt" | "stream"
+    bg_tasks: set[asyncio.Task[None]] = set()
+    ptt_task: asyncio.Task[None] | None = None
+
+    def _spawn(coro: Any) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
+        return task
 
     try:
         await ws.send_json(
@@ -32,6 +50,7 @@ async def websocket_client(ws: WebSocket) -> None:
                     "playback": rt.player.snapshot.to_dict(),
                     "settings": rt.get_settings_dict(),
                     "animal_game": rt.state_machine.get_animal_game_state(),
+                    "conversation_active": rt.input_manager.conversation_active,
                 },
             }
         )
@@ -46,18 +65,18 @@ async def websocket_client(ws: WebSocket) -> None:
                 if mode == "ptt":
                     rt.input_manager.feed_ptt_chunk(client_id, raw)
                 elif mode == "stream":
-                    pcm = pcm16_bytes_to_float32(raw)
-                    await rt.input_manager.feed_continuous_chunk(client_id, pcm)
+                    # Never await ASR/LLM/TTS in the receive loop; drop audio while a turn is busy.
+                    rt.input_manager.submit_stream_bytes(client_id, raw)
                 elif rt.state_machine.state == "RECORDING_CLIP":
                     pcm = pcm16_bytes_to_float32(raw)
-                    should_stop = rt.state_machine.append_recording_pcm(pcm, rt.config.audio.sample_rate)
+                    should_stop = rt.state_machine.append_recording_pcm(
+                        pcm, rt.config.audio.sample_rate
+                    )
                     if should_stop:
-                        await rt.state_machine.stop_recording_mode(announce=True)
+                        _spawn(rt.state_machine.stop_recording_mode(announce=True))
                 continue
 
             if "text" in message and message["text"]:
-                import json
-
                 try:
                     payload = json.loads(message["text"])
                 except json.JSONDecodeError:
@@ -67,27 +86,56 @@ async def websocket_client(ws: WebSocket) -> None:
                 if msg_type == "ping":
                     await ws.send_json({"event": "pong", "data": {}})
                 elif msg_type == "ptt_start":
+                    if ptt_task is not None and not ptt_task.done():
+                        ptt_task.cancel()
+                    rt.input_manager.clear_ptt_processing(client_id)
                     mode = "ptt"
                     await rt.input_manager.start_ptt(client_id)
                 elif msg_type == "ptt_stop":
                     mode = "idle"
-                    result = await rt.input_manager.stop_ptt(client_id)
-                    await ws.send_json({"event": "command_result", "data": result})
+                    rt.input_manager.mark_ptt_processing(client_id)
+
+                    async def _finish_ptt() -> None:
+                        try:
+                            result = await rt.input_manager.stop_ptt(client_id)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("[WS] PTT stop failed for %s", client_id)
+                            result = {"status": "error"}
+                        finally:
+                            rt.input_manager.clear_ptt_processing(client_id)
+                        await _send_command_result(ws, result)
+
+                    ptt_task = _spawn(_finish_ptt())
                 elif msg_type == "stream_mode_start":
                     mode = "stream"
-                    logger.info("[WS] %s enabled hands-free wake stream", client_id)
+                    logger.info("[WS] %s enabled hands-free/continuous stream", client_id)
                     rt.input_manager.start_continuous_client(client_id)
                     await ws.send_json({"event": "stream_mode", "data": {"active": True}})
                 elif msg_type == "stream_mode_stop":
                     mode = "idle"
-                    logger.info("[WS] %s stopped hands-free wake stream", client_id)
+                    logger.info("[WS] %s stopped stream", client_id)
                     rt.input_manager.stop_continuous_client(client_id)
                     await ws.send_json({"event": "stream_mode", "data": {"active": False}})
                 elif msg_type == "text_command":
                     text = str(payload.get("text") or "").strip()
                     if text:
-                        result = await rt.state_machine.handle_text_command(text)
-                        await ws.send_json({"event": "command_result", "data": result})
+                        rt.input_manager.mark_ptt_processing(client_id)
+
+                        async def _run_text(text: str = text) -> None:
+                            try:
+                                result = await rt.state_machine.handle_text_command(text)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception("[WS] text command failed for %s", client_id)
+                                result = {"status": "error"}
+                            finally:
+                                rt.input_manager.clear_ptt_processing(client_id)
+                            await _send_command_result(ws, result)
+
+                        _spawn(_run_text())
                 elif msg_type == "interrupt":
                     await rt.player.interrupt()
                     await rt.state_machine._set_state("IDLE")
@@ -96,5 +144,11 @@ async def websocket_client(ws: WebSocket) -> None:
     except Exception as exc:
         logger.warning("WebSocket client %s closed with error: %s", client_id, exc, exc_info=True)
     finally:
+        if ptt_task is not None and not ptt_task.done():
+            ptt_task.cancel()
+        for task in list(bg_tasks):
+            if not task.done():
+                task.cancel()
+        rt.input_manager.clear_ptt_processing(client_id)
         rt.input_manager.stop_continuous_client(client_id)
         rt.ws_clients.discard(ws)
