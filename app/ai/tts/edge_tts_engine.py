@@ -59,22 +59,47 @@ class EdgeTTSEngine:
         if not self.is_ready:
             return await self._use_fallback(text, speed=speed, poetic=poetic)
 
-        # Compute Edge-TTS rate string: poetic recitations are explicitly 20% slower than normal!
         if poetic:
-            rate_str = "-22%"
-            # Add slightly wider natural spacing between clauses for soothing poetic rhythm
-            spoken = cleaned.replace("，", "， ").replace("。", "。 ")
-        elif speed is not None:
+            # Genuinely slow, soothing nursery recitation (-35% speed) with parallel line synthesis & 550ms breaths!
+            import re
+
+            sentences = [s.strip(" ，、") for s in re.split(r"[。！？；\n]+", cleaned) if s.strip(" ，、")]
+            if not sentences:
+                return np.zeros(0, dtype=np.float32), 24000
+            try:
+                mp3_list = await asyncio.wait_for(
+                    asyncio.gather(*(self._fetch_mp3(s + "。", "-35%") for s in sentences)),
+                    timeout=9.0,
+                )
+                pieces: list[np.ndarray] = []
+                sr = 24000
+                for idx, mp3_bytes in enumerate(mp3_list):
+                    if not mp3_bytes:
+                        continue
+                    seg_pcm, sr = await asyncio.to_thread(self._decode_mp3_to_float32, mp3_bytes)
+                    seg_pcm = apply_cosine_fades(seg_pcm, sr, fade_in_ms=25.0, fade_out_ms=140.0)
+                    pieces.append(seg_pcm)
+                    if idx < len(mp3_list) - 1:
+                        # Longer soothing breath after title/author (first 1-2 segments) and between couplets
+                        pause_sec = 0.65 if idx <= 1 else 0.52
+                        pieces.append(np.zeros(int(sr * pause_sec), dtype=np.float32))
+                if not pieces:
+                    raise RuntimeError("Empty poetic audio returned by Edge-TTS")
+                full = np.concatenate(pieces)
+                return apply_cosine_fades(full, sr, fade_in_ms=30.0, fade_out_ms=260.0), sr
+            except Exception as exc:
+                logger.warning("Edge-TTS poetic synthesis failed (%s); falling back to local offline TTS", exc)
+                return await self._use_fallback(text, speed=speed, poetic=poetic)
+
+        if speed is not None:
             pct = int(round((float(speed) - 1.0) * 100))
-            pct = max(-40, min(40, pct))
+            pct = max(-45, min(40, pct))
             rate_str = f"{pct:+d}%"
-            spoken = cleaned
         else:
-            rate_str = "-4%"
-            spoken = cleaned
+            rate_str = "-6%"
 
         try:
-            mp3_bytes = await asyncio.wait_for(self._fetch_mp3(spoken, rate_str), timeout=6.0)
+            mp3_bytes = await asyncio.wait_for(self._fetch_mp3(cleaned, rate_str), timeout=6.0)
             if not mp3_bytes:
                 raise RuntimeError("Empty audio returned by Edge-TTS")
             pcm, sr = await asyncio.to_thread(self._decode_mp3_to_float32, mp3_bytes)

@@ -495,11 +495,15 @@ class AudioPlayer:
             prefer_mode=self.snapshot.mode,
         )
 
-    async def play_cue(self, kind: str) -> None:
-        """Play a short warm synthesized chime exclusively through the speaker."""
+    async def play_cue(self, kind: str, *, lead_in_ms: float = 260.0) -> None:
+        """Play a short warm synthesized chime exclusively through the speaker (with BT wake lead-in)."""
         pcm, sr = generate_cue(kind)
         if pcm.size == 0:
             return
+        if lead_in_ms > 0:
+            lead = np.zeros(int(sr * lead_in_ms / 1000.0), dtype=np.float32)
+            tail = np.zeros(int(sr * 0.12), dtype=np.float32)
+            pcm = np.concatenate([lead, pcm, tail])
         cue_stop = threading.Event()
         chunk_size = max(1024, int(sr * 0.08))
 
@@ -541,14 +545,22 @@ class AudioPlayer:
         sample_rate: int,
         *,
         stop_existing_media: bool = False,
+        lead_in_ms: float = 380.0,
+        tail_ms: float = 220.0,
     ) -> float:
-        """Play synthesized TTS speech exclusively on the locked output device (never overlaps)."""
+        """Play synthesized TTS speech exclusively with Bluetooth A2DP wake lead-in to prevent start clipping."""
         if pcm_float32.size == 0:
             return 0.0
         if stop_existing_media:
             await self.interrupt()
 
-        # Create a fresh per-utterance stop handle linked to self._active_stop
+        # Prepend gentle silence so Bluetooth speakers (JBL Pulse 3) wake from standby before syllable 1!
+        padded = pcm_float32
+        if lead_in_ms > 0 or tail_ms > 0:
+            lead = np.zeros(int(sample_rate * max(0.0, lead_in_ms) / 1000.0), dtype=np.float32)
+            tail = np.zeros(int(sample_rate * max(0.0, tail_ms) / 1000.0), dtype=np.float32)
+            padded = np.concatenate([lead, pcm_float32, tail])
+
         self._active_stop.clear()
         stop_ev = self._active_stop
         self.snapshot.status = "speaking"
@@ -557,10 +569,10 @@ class AudioPlayer:
         chunk_size = max(1024, int(sample_rate * 0.08))
 
         def _iter_chunks() -> Any:
-            for offset in range(0, len(pcm_float32), chunk_size):
+            for offset in range(0, len(padded), chunk_size):
                 if stop_ev.is_set():
                     break
-                yield pcm_float32[offset : offset + chunk_size]
+                yield padded[offset : offset + chunk_size]
 
         try:
             return await asyncio.to_thread(

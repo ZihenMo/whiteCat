@@ -17,14 +17,19 @@ from app.ai.fast_router import FastAction, route_fast_path
 from app.ai.llm import LMStudioClient
 from app.ai.speaker_age import SpeakerProfile, classify_speaker
 from app.ai.tts.base import TTSEngine
-from app.audio.player import AudioPlayer
+from app.audio.chimes import apply_cosine_fades, generate_cue
+from app.audio.player import AudioPlayer, _resample_linear
 from app.config import AppConfig
 from app.db.models import Repository
 from app.media.fetcher import BilibiliFetcher
 from app.media.library import MediaLibrary
+from app.media.pinyin_utils import clean_text
 from app.media.sfx import SfxLibrary
 
 logger = logging.getLogger(__name__)
+
+# Single-character breath/echo filler sounds that should be silently ignored by hands-free ASR
+_FILLER_NOISE_SET = {"嗯", "啊", "呃", "哦", "唔", "唉", "额", "呵", "哼", "嘿", "喂"}
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -161,19 +166,21 @@ class InteractionStateMachine:
                 await self._set_state("IDLE")
 
     async def recite_track_via_tts(self, track: dict[str, Any]) -> float:
-        """Recite a poem 20% slower than normal with gentle chimes, breathing pauses, and closing cue."""
+        """Recite a poem in ONE seamless cached stream (chime + slow poem + end chime + short cue).
+
+        Holds IS_SPEAKING across the entire sequence so echo/breath never triggers mid-poem,
+        and caches synthesized WAV to disk so repeated listens start with ~0ms TTS latency!
+        """
+        import hashlib
+        import wave
+
         title = (track.get("title") or "").strip()
         author = (track.get("author") or "").strip()
         lyrics = (track.get("lyrics_text") or "").strip()
         imagery = (track.get("imagery_note") or "").strip()
 
         base_speed = float(self.config.voice_models.sherpa_tts_speed)
-        poem_speed = round(max(0.60, base_speed * self.config.voice_models.poem_speed_ratio), 3)
-
-        # Gentle prelude chime
-        await self.player.play_cue("poem_start")
-        if self.player._media_stop.is_set():
-            return 0.0
+        poem_speed = round(max(0.55, base_speed * self.config.voice_models.poem_speed_ratio), 3)
 
         parts = [f"{title}。"]
         if author:
@@ -182,21 +189,73 @@ class InteractionStateMachine:
             parts.append(lyrics)
         if imagery:
             parts.append(imagery)
-        full_text = "".join(parts)
+        poem_text = "".join(parts)
+        closing_text = f"{title}念完啦，想再听一遍可以说再听一遍。"
 
-        played_sec = await self.speak(full_text, speed=poem_speed, poetic=True)
-        if self.player._media_stop.is_set():
-            return played_sec
+        # Cache key depends on active TTS engine/detail + poem text + speed so switching voices refreshes cleanly
+        cache_dir = self.config.cache_dir / "tts_poems"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        sig_src = f"{self.tts.name}|{self.tts.detail}|{poem_speed}|{poem_text}|{closing_text}"
+        cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
+        cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
-        # Soft resolving chime + short gentle completion prompt (no auto-loop!)
-        await self.player.play_cue("poem_end")
-        if not self.player._media_stop.is_set():
-            await self.speak(
-                f"{title}念完啦，想再听一遍可以对我说再听一遍。",
-                speed=base_speed,
-                poetic=False,
-            )
-        return played_sec
+        self.is_speaking = True
+        await self._set_state("SPEAKING", f"朗诵：{title}")
+        await self._emit("baimao_reply", {"text": poem_text})
+        try:
+            full_pcm: np.ndarray
+            sr: int
+
+            if cache_wav.exists() and cache_wav.stat().st_size > 1000:
+                with wave.open(str(cache_wav), "rb") as wf:
+                    sr = wf.getframerate()
+                    raw = wf.readframes(wf.getnframes())
+                    full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            else:
+                # Synthesize poem + short closing cue in PARALLEL so there is ZERO mid-stream pause!
+                (poem_pcm, sr), (close_pcm, close_sr) = await asyncio.gather(
+                    self.tts.synthesize(poem_text, speed=poem_speed, poetic=True),
+                    self.tts.synthesize(closing_text, speed=base_speed, poetic=False),
+                )
+                if poem_pcm.size == 0:
+                    return 0.0
+                if close_pcm.size > 0 and close_sr != sr:
+                    close_pcm = _resample_linear(close_pcm, close_sr, sr)
+
+                start_cue, cue_sr = generate_cue("poem_start", sample_rate=sr)
+                end_cue, _ = generate_cue("poem_end", sample_rate=sr)
+                if cue_sr != sr:
+                    start_cue = _resample_linear(start_cue, cue_sr, sr)
+                    end_cue = _resample_linear(end_cue, cue_sr, sr)
+
+                gap_after_start = np.zeros(int(sr * 0.25), dtype=np.float32)
+                gap_before_end = np.zeros(int(sr * 0.65), dtype=np.float32)
+                gap_before_close = np.zeros(int(sr * 0.30), dtype=np.float32)
+
+                segments = [start_cue, gap_after_start, poem_pcm, gap_before_end, end_cue]
+                if close_pcm.size > 0:
+                    segments.extend([gap_before_close, close_pcm])
+                full_pcm = apply_cosine_fades(
+                    np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
+                )
+
+                # Persist stitched WAV to local cache for instant 0ms replay next time (only for real audio)
+                if full_pcm.size > sr and float(np.max(np.abs(full_pcm))) > 0.005:
+                    pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+                    with wave.open(str(cache_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(pcm_i16.tobytes())
+
+            if self.player._media_stop.is_set():
+                return 0.0
+            return await self.player.play_tts_pcm(full_pcm, sr, stop_existing_media=False)
+        finally:
+            self.is_speaking = False
+            self._echo_unlock_at = time.monotonic() + max(0.50, self.config.audio.echo_cooldown_ms / 1000.0)
+            if self.state == "SPEAKING":
+                await self._set_state("IDLE")
 
     # ------------------------------------------------------------------
     # Manual Toddler Recording Mode
@@ -436,10 +495,12 @@ class InteractionStateMachine:
             await self._set_state("THINKING", "正在识别...")
             transcript = await self.asr.transcribe(pcm_float32, sample_rate)
             logger.info("[ASR][%s] transcript=%r (%.0fms)", source, transcript, (time.monotonic() - t0) * 1000)
-            await self._emit("asr_transcript", {"text": transcript, "source": source})
-            if not transcript:
+            cleaned_tr = clean_text(transcript)
+            if not cleaned_tr or cleaned_tr in _FILLER_NOISE_SET:
+                logger.info("[ASR][%s] ignored empty/filler transcript=%r", source, transcript)
                 await self._set_state("IDLE")
-                return {"status": "empty_transcript"}
+                return {"status": "ignored_filler"}
+            await self._emit("asr_transcript", {"text": transcript, "source": source})
             return await self._dispatch_transcript(
                 transcript, raw_pcm=pcm_float32, sample_rate=sample_rate, source=source, started_at=t0
             )

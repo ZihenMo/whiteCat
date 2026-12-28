@@ -257,3 +257,53 @@ async def test_player_defaults_to_no_loop_and_enforces_single_channel_interrupt(
     t2 = asyncio.create_task(player.play_tts_pcm(np.zeros(4000, dtype=np.float32), 16000))
     await t2
     assert sink.max_concurrent_streams == 1
+
+
+@pytest.mark.asyncio
+async def test_filler_noise_ignored_and_poem_recitation_caches_seamlessly(tmp_path: Path):
+    """Prevents single-char echo fillers ('嗯') from triggering LLM and verifies poem cache hits."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=True)
+
+    repo = Repository(cfg.db_path)
+    lib = MediaLibrary(cfg, repo)
+    fetcher = BilibiliFetcher(cfg, repo)
+    player = AudioPlayer(cfg, sink=NullAudioSink())
+    spy_llm = _SpyLLM()
+
+    class _LoudStubTTS(_StubTTS):
+        async def synthesize(self, text: str, *, speed: float | None = None, poetic: bool = False):
+            self.spoken.append(text)
+            self.calls.append((text, speed, poetic))
+            # Non-zero signal so disk cache saves the stitched WAV
+            return np.full(16000, 0.1, dtype=np.float32), 16000
+
+    stub_tts = _LoudStubTTS()
+    stub_asr = _StubASR(fixed_text="嗯。")
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=lib,
+        fetcher=fetcher,
+        player=player,
+        asr=stub_asr,  # type: ignore[arg-type]
+        tts=stub_tts,  # type: ignore[arg-type]
+        llm=spy_llm,  # type: ignore[arg-type]
+    )
+
+    res = await sm.handle_audio_utterance(np.full(8000, 0.05, dtype=np.float32), sample_rate=16000)
+    assert res["status"] == "ignored_filler"
+    assert spy_llm.calls == []
+
+    # First recitation synthesizes poem + closing cue once and caches WAV; second hits cache (0 new TTS calls!)
+    poems = await repo.list_tracks(category="poem")
+    deng = next(p for p in poems if p["title"] == "登鹳雀楼")
+    await sm.recite_track_via_tts(deng)
+    first_call_count = len(stub_tts.calls)
+    assert first_call_count == 2  # poem + closing cue stitched into 1 seamless stream
+    assert stub_tts.calls[0][2] is True  # poetic=True
+
+    await sm.recite_track_via_tts(deng)
+    assert len(stub_tts.calls) == first_call_count  # 0ms cache hit!

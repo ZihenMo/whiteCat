@@ -89,7 +89,7 @@ def split_speech_segments(text: str, *, poetic: bool = False) -> list[tuple[str,
                 if not clause:
                     continue
                 is_last_in_sentence = sub_idx >= len(subparts)
-                pause = 0.52 if is_last_in_sentence else (0.34 if c_sep else 0.24)
+                pause = 0.65 if is_last_in_sentence else (0.42 if c_sep else 0.30)
                 segments.append((clause, pause))
         else:
             pause = 0.36 if sep else 0.22
@@ -225,8 +225,8 @@ class SherpaTTSEngine:
         if speed is not None:
             spd = float(speed)
         elif poetic:
-            # Reciting poems is explicitly 20% slower than normal conversational speed
-            spd = round(max(0.60, base_speed * 0.80), 3)
+            # Genuinely slow, unhurried nursery poem recitation (~28% slower than normal)
+            spd = round(max(0.55, base_speed * self.config.voice_models.poem_speed_ratio), 3)
         else:
             spd = base_speed
 
