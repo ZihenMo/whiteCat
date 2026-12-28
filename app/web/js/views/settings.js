@@ -133,15 +133,25 @@ export async function renderSettingsView(container, ctx) {
         <div class="field">
           <label>TTS 语音引擎（均 0 显存占用）</label>
           <select name="tts_engine">
-            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 自然神经语音（推荐 · 真人感最强 · 断网自动回退本地）</option>
-            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>纯本地离线 CPU（Kokoro v1.1 / Matcha · 极速 0 联网）</option>
+            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>Kokoro v1.1-zh 本地神经语音（推荐 · 纯离线极速 · 0 联网超时）</option>
+            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 在线神经语音（需稳定网络/代理 · 超时自动回退本地）</option>
             <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
             <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
           </select>
         </div>
 
         <div class="field">
-          <label>Edge-TTS 音色选择</label>
+          <label>本地 Kokoro 女声音色</label>
+          <select name="sherpa_tts_sid">
+            <option value="52" ${Number(s.sherpa_tts_sid ?? 52) === 52 ? "selected" : ""}>暖心女声 zf_088（默认 · 清晰流畅）</option>
+            <option value="48" ${Number(s.sherpa_tts_sid ?? 52) === 48 ? "selected" : ""}>温柔女声 zf_084（舒缓亲切）</option>
+            <option value="3" ${Number(s.sherpa_tts_sid ?? 52) === 3 ? "selected" : ""}>清亮女声 zf_001（标准童趣）</option>
+            <option value="18" ${Number(s.sherpa_tts_sid ?? 52) === 18 ? "selected" : ""}>柔和女声 zf_026（温和耐听）</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>Edge-TTS 在线音色（仅选 Edge-TTS 时生效）</label>
           <select name="edge_tts_voice">
             <option value="zh-CN-XiaoxiaoNeural" ${s.edge_tts_voice === "zh-CN-XiaoxiaoNeural" ? "selected" : ""}>晓晓（温暖亲切女声 · 推荐）</option>
             <option value="zh-CN-XiaoyiNeural" ${s.edge_tts_voice === "zh-CN-XiaoyiNeural" ? "selected" : ""}>晓伊（甜美活泼女声）</option>
@@ -227,7 +237,8 @@ export async function renderSettingsView(container, ctx) {
       child_age_months: Number(fd.get("child_age_months") || 24),
       llm_base_url: fd.get("llm_base_url"),
       llm_model: fd.get("llm_model") || "auto",
-      tts_engine: fd.get("tts_engine") || "edge",
+      tts_engine: fd.get("tts_engine") || "sherpa",
+      sherpa_tts_sid: Number(fd.get("sherpa_tts_sid") || 52),
       edge_tts_voice: fd.get("edge_tts_voice") || "zh-CN-XiaoxiaoNeural",
       input_device_name: fd.get("input_device_name") || "",
       auto_save_utterance_clips: e.currentTarget.querySelector('[name="auto_save_utterance_clips"]').checked,

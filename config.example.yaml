@@ -36,31 +36,31 @@ llm:
   model: "auto"
   # 关闭思考链（避免 35B-A3B 生成大段 <think> 拉高延迟）
   disable_thinking: true
-  # 15s 超时兜底：兼顾 Strata 冷启动加载与完整回答
-  timeout_sec: 15.0
+  # 28s 超时兜底：兼顾 Strata 闲置后冷启动加载与完整回答
+  timeout_sec: 28.0
   max_tokens: 320
   temperature: 0.6
 
 voice_models:
   # 纯 CPU 运行，0 显存占用，与 4080 Super 上的 Qwen4-35B-A3b 零争抢
   models_dir: "models"
-  num_threads: 4
+  num_threads: 8
   kws_model_dir: "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
   vad_model_path: "models/silero_vad.onnx"
   asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
   # TTS 引擎选择:
-  #   "edge"     -> 微软晓晓/晓伊自然神经语音（最自然顺耳、0显存，断网自动回退本地 Kokoro/Matcha）
-  #   "sherpa"   -> 纯本地离线 CPU 神经语音（优先 Kokoro v1.1-zh，次选 Matcha，0显存）
+  #   "sherpa"   -> 纯本地离线 CPU 神经语音（推荐 · Kokoro v1.1-zh，0 显存，0 联网超时）
+  #   "edge"     -> 微软晓晓/晓伊在线神经语音（需稳定网络/代理，超时自动回退本地）
   #   "cosyvoice"-> 可选本地克隆家长声线
-  tts_engine: "edge"
+  tts_engine: "sherpa"
   edge_tts_voice: "zh-CN-XiaoxiaoNeural"
   edge_tts_proxy: ""
   sherpa_tts_model_dir: "models/kokoro-multi-lang-v1_1"
   sherpa_tts_fallback_dir: "models/matcha-icefall-zh-baker"
   sherpa_tts_vocoder: "models/vocos-22khz-univ.onnx"
-  sherpa_tts_sid: 48
-  sherpa_tts_speed: 0.95
-  # 朗诵古诗比正常语速慢 20%
+  sherpa_tts_sid: 52
+  sherpa_tts_speed: 0.96
+  # 朗诵古诗比正常语速放慢约 20%~23%（落在 Kokoro 最自然清澈的慢速区间）
   poem_speed_ratio: 0.80
   # 可选：CosyVoice2 本地流式服务地址（需克隆家长声线时启用）
   cosyvoice_base_url: "http://127.0.0.1:50000"

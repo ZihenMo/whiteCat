@@ -79,8 +79,10 @@ def split_speech_segments(text: str, *, poetic: bool = False) -> list[tuple[str,
             continue
 
         if poetic:
-            # Split poems further on commas so every verse breathes naturally
+            # Split poems on commas so verses breathe naturally, while merging ultra-short
+            # snippets (<4 chars like "画" / "王维" / "鹅") so Kokoro never hallucinates syllables.
             subparts = _CLAUSE_SPLIT_RE.split(chunk)
+            raw_clauses: list[tuple[str, bool]] = []
             sub_idx = 0
             while sub_idx < len(subparts):
                 clause = subparts[sub_idx].strip(" ，、")
@@ -88,8 +90,30 @@ def split_speech_segments(text: str, *, poetic: bool = False) -> list[tuple[str,
                 sub_idx += 2
                 if not clause:
                     continue
-                is_last_in_sentence = sub_idx >= len(subparts)
-                pause = 0.65 if is_last_in_sentence else (0.42 if c_sep else 0.30)
+                raw_clauses.append((clause, bool(c_sep)))
+
+            # Keep short intro headers like "古诗，画，作者王维" intact in one breath so Kokoro never glitches
+            if len(chunk) <= 14 and ("作者" in chunk or chunk.startswith("古诗")):
+                segments.append((chunk, 0.70))
+                continue
+
+            merged: list[tuple[str, bool]] = []
+            buf = ""
+            for clause, has_comma in raw_clauses:
+                buf = f"{buf}，{clause}" if buf else clause
+                if len(buf) >= 4:
+                    merged.append((buf, has_comma))
+                    buf = ""
+            if buf:
+                if merged:
+                    prev_text, _ = merged[-1]
+                    merged[-1] = (f"{prev_text}，{buf}", False)
+                else:
+                    merged.append((buf, False))
+
+            for m_idx, (clause, has_comma) in enumerate(merged):
+                is_last_in_sentence = m_idx == len(merged) - 1
+                pause = 0.68 if is_last_in_sentence else (0.45 if has_comma else 0.32)
                 segments.append((clause, pause))
         else:
             pause = 0.36 if sep else 0.22
@@ -239,7 +263,9 @@ class SherpaTTSEngine:
             sr = 22050
             sid = getattr(self, "_sid", 0)
             for idx, (seg_text, pause_sec) in enumerate(segments):
-                audio = self._tts.generate(seg_text, sid=sid, speed=spd)
+                # Append terminal Chinese period for Kokoro prosody closure (prevents open-vowel trailing artifacts)
+                spoken_seg = seg_text if seg_text.endswith(("。", "！", "？")) else f"{seg_text}。"
+                audio = self._tts.generate(spoken_seg, sid=sid, speed=spd)
                 samples = np.asarray(audio.samples, dtype=np.float32)
                 sr = int(audio.sample_rate)
                 if samples.size == 0:

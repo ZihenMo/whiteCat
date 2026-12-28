@@ -135,6 +135,7 @@ class AppRuntime:
             "llm_disable_thinking",
             "llm_timeout_sec",
             "tts_engine",
+            "sherpa_tts_sid",
             "edge_tts_voice",
             "edge_tts_proxy",
             "enable_bilibili_search",
@@ -178,11 +179,14 @@ class AppRuntime:
         if "llm_disable_thinking" in cleaned:
             self.config.llm.disable_thinking = bool(cleaned["llm_disable_thinking"])
         if "llm_timeout_sec" in cleaned:
-            self.config.llm.timeout_sec = max(1.0, min(30.0, float(cleaned["llm_timeout_sec"])))
+            self.config.llm.timeout_sec = max(1.0, min(60.0, float(cleaned["llm_timeout_sec"])))
             self.llm.refresh_config()
         tts_dirty = False
         if "tts_engine" in cleaned:
             self.config.voice_models.tts_engine = str(cleaned["tts_engine"]).strip().lower()
+            tts_dirty = True
+        if "sherpa_tts_sid" in cleaned:
+            self.config.voice_models.sherpa_tts_sid = max(0, min(102, int(cleaned["sherpa_tts_sid"])))
             tts_dirty = True
         if "edge_tts_voice" in cleaned:
             self.config.voice_models.edge_tts_voice = str(cleaned["edge_tts_voice"]).strip() or "zh-CN-XiaoxiaoNeural"
@@ -219,6 +223,7 @@ class AppRuntime:
             "llm_disable_thinking": self.config.llm.disable_thinking,
             "llm_timeout_sec": self.config.llm.timeout_sec,
             "tts_engine": self.config.voice_models.tts_engine,
+            "sherpa_tts_sid": self.config.voice_models.sherpa_tts_sid,
             "edge_tts_voice": self.config.voice_models.edge_tts_voice,
             "edge_tts_proxy": self.config.voice_models.edge_tts_proxy,
             "active_tts_engine": self.tts.name,

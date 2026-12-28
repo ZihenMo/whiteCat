@@ -230,11 +230,15 @@ def test_clean_spoken_reply_preserves_full_adult_answer_without_markdown():
 
 
 def test_tts_text_sanitization_and_poetic_clause_pacing():
-    """Prevents Matcha OOV symbols (《》“”~) and ensures poem recitation pauses between lines."""
+    """Prevents Matcha OOV symbols and ultra-short (<4 char) Kokoro hallucination segments."""
     assert "《" not in sanitize_tts_text("《咏鹅》~“白毛浮绿水”")
     segments = split_speech_segments("鹅，鹅，鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", poetic=True)
     assert len(segments) >= 4
+    assert all(len(text) >= 4 for text, _ in segments)
     assert all(pause >= 0.24 for _, pause in segments)
+
+    intro_segs = split_speech_segments("古诗，画，作者王维。远看山有色，近听水无声。", poetic=True)
+    assert all(len(text) >= 4 for text, _ in intro_segs)
 
 
 @pytest.mark.asyncio

@@ -182,26 +182,22 @@ class InteractionStateMachine:
         base_speed = float(self.config.voice_models.sherpa_tts_speed)
         poem_speed = round(max(0.55, base_speed * self.config.voice_models.poem_speed_ratio), 3)
 
-        parts = [f"{title}。"]
-        if author:
-            parts.append(f"{author}。")
-        if lyrics:
-            parts.append(lyrics)
-        if imagery:
-            parts.append(imagery)
-        poem_text = "".join(parts)
+        intro = f"古诗，{title}，作者{author}。" if author else f"古诗，{title}。"
+        verse_text = f"{intro}{lyrics}" if lyrics else intro
         closing_text = f"{title}念完啦，想再听一遍可以说再听一遍。"
+        outro_text = f"{imagery}{closing_text}" if imagery else closing_text
+        display_text = f"{verse_text}{imagery}" if imagery else verse_text
 
-        # Cache key depends on active TTS engine/detail + poem text + speed so switching voices refreshes cleanly
+        # Cache key depends on active TTS engine/detail + text + speed so switching voices refreshes cleanly
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        sig_src = f"{self.tts.name}|{self.tts.detail}|{poem_speed}|{poem_text}|{closing_text}"
+        sig_src = f"v2|{self.tts.name}|{self.tts.detail}|{poem_speed}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
         self.is_speaking = True
         await self._set_state("SPEAKING", f"朗诵：{title}")
-        await self._emit("baimao_reply", {"text": poem_text})
+        await self._emit("baimao_reply", {"text": display_text})
         try:
             full_pcm: np.ndarray
             sr: int
@@ -212,15 +208,13 @@ class InteractionStateMachine:
                     raw = wf.readframes(wf.getnframes())
                     full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             else:
-                # Synthesize poem + short closing cue in PARALLEL so there is ZERO mid-stream pause!
-                (poem_pcm, sr), (close_pcm, close_sr) = await asyncio.gather(
-                    self.tts.synthesize(poem_text, speed=poem_speed, poetic=True),
-                    self.tts.synthesize(closing_text, speed=base_speed, poetic=False),
-                )
-                if poem_pcm.size == 0:
+                # Slow poetic verses + gentle conversational imagery/closing stitched into ONE seamless WAV!
+                verse_pcm, sr = await self.tts.synthesize(verse_text, speed=poem_speed, poetic=True)
+                if verse_pcm.size == 0:
                     return 0.0
-                if close_pcm.size > 0 and close_sr != sr:
-                    close_pcm = _resample_linear(close_pcm, close_sr, sr)
+                outro_pcm, outro_sr = await self.tts.synthesize(outro_text, speed=base_speed, poetic=False)
+                if outro_pcm.size > 0 and outro_sr != sr:
+                    outro_pcm = _resample_linear(outro_pcm, outro_sr, sr)
 
                 start_cue, cue_sr = generate_cue("poem_start", sample_rate=sr)
                 end_cue, _ = generate_cue("poem_end", sample_rate=sr)
@@ -229,12 +223,12 @@ class InteractionStateMachine:
                     end_cue = _resample_linear(end_cue, cue_sr, sr)
 
                 gap_after_start = np.zeros(int(sr * 0.25), dtype=np.float32)
-                gap_before_end = np.zeros(int(sr * 0.65), dtype=np.float32)
-                gap_before_close = np.zeros(int(sr * 0.30), dtype=np.float32)
+                gap_before_end = np.zeros(int(sr * 0.60), dtype=np.float32)
+                gap_before_outro = np.zeros(int(sr * 0.28), dtype=np.float32)
 
-                segments = [start_cue, gap_after_start, poem_pcm, gap_before_end, end_cue]
-                if close_pcm.size > 0:
-                    segments.extend([gap_before_close, close_pcm])
+                segments = [start_cue, gap_after_start, verse_pcm, gap_before_end, end_cue]
+                if outro_pcm.size > 0:
+                    segments.extend([gap_before_outro, outro_pcm])
                 full_pcm = apply_cosine_fades(
                     np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
                 )

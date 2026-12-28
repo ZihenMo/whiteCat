@@ -42,26 +42,26 @@ class LLMConfig(BaseModel):
     api_key: str = "lm-studio"
     model: str = "auto"
     disable_thinking: bool = True
-    timeout_sec: float = Field(default=15.0, ge=1.0, le=60.0)
+    timeout_sec: float = Field(default=28.0, ge=1.0, le=60.0)
     max_tokens: int = Field(default=320, ge=64, le=1024)
     temperature: float = Field(default=0.6, ge=0.0, le=1.5)
 
 
 class VoiceModelsConfig(BaseModel):
     models_dir: str = "models"
-    num_threads: int = 4
+    num_threads: int = 8
     kws_model_dir: str = "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
     vad_model_path: str = "models/silero_vad.onnx"
     asr_model_dir: str = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    tts_engine: str = "edge"  # "edge" (natural neural + local failover) | "sherpa" (kokoro/matcha offline) | "cosyvoice" | "system"
+    tts_engine: str = "sherpa"  # "sherpa" (kokoro v1.1-zh offline, fast & zero network flake) | "edge" | "cosyvoice" | "system"
     edge_tts_voice: str = "zh-CN-XiaoxiaoNeural"
     edge_tts_proxy: str = ""
     sherpa_tts_model_dir: str = "models/kokoro-multi-lang-v1_1"
     sherpa_tts_fallback_dir: str = "models/matcha-icefall-zh-baker"
     sherpa_tts_vocoder: str = "models/vocos-22khz-univ.onnx"
-    sherpa_tts_sid: int = 48
-    sherpa_tts_speed: float = 0.95
-    poem_speed_ratio: float = Field(default=0.72, ge=0.50, le=1.0)
+    sherpa_tts_sid: int = 52
+    sherpa_tts_speed: float = 0.96
+    poem_speed_ratio: float = Field(default=0.80, ge=0.50, le=1.0)
     cosyvoice_base_url: str = "http://127.0.0.1:50000"
     cosyvoice_ref_audio: str = "data/assets/voice_ref/parent_ref.wav"
     cosyvoice_ref_text: str = ""
