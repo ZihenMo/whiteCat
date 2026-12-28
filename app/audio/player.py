@@ -516,6 +516,25 @@ class AudioPlayer:
             pause_event=threading.Event(),
         )
 
+    async def play_sfx_file(self, file_path: Path, *, stop_existing: bool = True) -> float:
+        """Play a short local sound effect once exclusively (never loops, never alters playlist)."""
+        if not file_path.exists():
+            return 0.0
+        if stop_existing:
+            await self.interrupt()
+        self._media_stop.clear()
+        self._media_pause.clear()
+        self._active_stop.clear()
+        self.snapshot.status = "playing"
+        await self._emit_state()
+        try:
+            return await self._play_audio_file(file_path)
+        finally:
+            if self.snapshot.status == "playing":
+                self.snapshot.status = "idle"
+                self.snapshot.position_sec = 0.0
+                await self._emit_state()
+
     async def play_tts_pcm(
         self,
         pcm_float32: np.ndarray,

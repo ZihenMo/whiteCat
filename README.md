@@ -24,6 +24,10 @@
   - 点播优先本地拼音模糊匹配（容错平翘舌/鼻边音及儿童口齿）；
   - 未命中自动调用 B站检索并过滤鬼畜/电音/串烧/超长合集，按曲目相关性强加权，经 `yt-dlp` 下载与 `ffmpeg loudnorm (-16 LUFS)` 统一响度后永久落盘，二次点播纯离线秒播；
   - 播放器内置**护耳硬音量上限**（默认 70%）。
+- **本地真实动物原声与“猜猜我是谁”游戏**：
+  - 内置 12 种 3～5 秒真实开源动物原声（小狗、小猫、奶牛、小羊、小鸭子、大公鸡、大象、大狮子、小青蛙、小马、小猪、小鸟），经 `ffmpeg loudnorm (-16 LUFS)` 标准化保存在 `data/assets/sfx/animals/`；
+  - 语音说“学大象叫 / 小狗怎么叫”或在「🐾 动物园」页点卡片零延迟直出真实原声；
+  - 语音说“玩猜动物游戏 / 猜猜我是谁”或点击「开始猜动物声音」进入互动问答（支持宝宝说动物名或拟声词如“汪汪 / 喵喵 / 嘎嘎”，答错给童趣提示，答对播放欢呼提示音并计分）。
 - **移动端优先 PWA（免 iOS 签名过期）**：
   - 首页居中**超大圆形语音按钮** + 实时声波律动动效，长按录入、松开立即执行；
   - 一键开启首页**免提唤醒“白猫白猫”**（唤醒时响起轻柔叮咚提示音 + 界面光环闪烁）或**旧手机纯黑防烧屏收音底座模式**；
@@ -50,7 +54,8 @@ AiBot/
 ├── scripts/
 │   ├── setup_lan_https.py          # 一键生成支持 hostname.local + 局域网 IP 的自签 Root CA 与 TLS 证书
 │   ├── download_models.py          # 下载 4 套零显存 CPU 语音模型（VAD / KWS / SenseVoice / Matcha）
-│   ├── deploy_windows.sh           # 从 macOS 通过 SSH 同步代码至 Windows PC
+│   ├── download_animal_sfx.py      # 下载并标准化 12 种 3～5 秒真实动物原声到 data/assets/sfx/animals/
+│   ├── deploy_windows.sh           # 从 macOS 通过 SSH 同步代码与音效包至 Windows PC
 │   ├── start_baimao_http.bat       # Windows 手动启动脚本（双栈 / HTTP）
 │   └── start_baimao_https.bat      # Windows 仅 HTTPS 启动脚本
 └── tests/                          # pytest 单元测试与 FastAPI/WS 集成测试

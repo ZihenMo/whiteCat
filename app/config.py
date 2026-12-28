@@ -117,6 +117,10 @@ class AppConfig(BaseModel):
         return self.assets_dir / "voice_ref"
 
     @property
+    def sfx_animals_dir(self) -> Path:
+        return self.assets_dir / "sfx" / "animals"
+
+    @property
     def recordings_dir(self) -> Path:
         return self.data_path / "recordings"
 
@@ -128,6 +132,7 @@ class AppConfig(BaseModel):
             self.music_dir,
             self.cache_dir,
             self.voice_ref_dir,
+            self.sfx_animals_dir,
             self.recordings_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)

@@ -16,6 +16,7 @@ from app.api.routes_library import router as library_router
 from app.api.routes_moments import router as moments_router
 from app.api.routes_playback import router as playback_router
 from app.api.routes_settings import router as settings_router
+from app.api.routes_sfx import router as sfx_router
 from app.api.ws_audio import router as ws_router
 from app.audio.player import AudioSink
 from app.config import AppConfig, load_config
@@ -63,6 +64,7 @@ def create_app(
     app.include_router(library_router)
     app.include_router(moments_router)
     app.include_router(settings_router)
+    app.include_router(sfx_router)
     app.include_router(ws_router)
 
     web_dir = Path(__file__).resolve().parent / "web"

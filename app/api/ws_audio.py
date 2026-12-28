@@ -31,6 +31,7 @@ async def websocket_client(ws: WebSocket) -> None:
                     "interaction_state": rt.state_machine.state,
                     "playback": rt.player.snapshot.to_dict(),
                     "settings": rt.get_settings_dict(),
+                    "animal_game": rt.state_machine.get_animal_game_state(),
                 },
             }
         )

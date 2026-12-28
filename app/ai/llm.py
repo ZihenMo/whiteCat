@@ -147,6 +147,28 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_animal_sfx",
+            "description": "直接播放真实的动物原声叫声（如小狗、小猫、奶牛、小羊、小鸭子、大公鸡、大象、大狮子、小青蛙、小马、小猪、小鸟）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "animal": {"type": "string", "description": "动物中文名，如：大象、小狗、奶牛"}
+                },
+                "required": ["animal"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_animal_game",
+            "description": "开始互动式“猜猜我是谁 / 猜动物声音”小游戏，先放一段动物原声让宝宝或大人猜",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 

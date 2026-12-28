@@ -21,6 +21,7 @@ from app.db.database import init_database
 from app.db.models import Repository
 from app.media.fetcher import BilibiliFetcher
 from app.media.library import MediaLibrary
+from app.media.sfx import SfxLibrary
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class AppRuntime:
         self.repo = Repository(self.config.db_path)
         self.library = MediaLibrary(self.config, self.repo)
         self.fetcher = fetcher or BilibiliFetcher(self.config, self.repo)
+        self.sfx = SfxLibrary(self.config)
 
         self.ws_clients: set[WebSocket] = set()
 
@@ -74,6 +76,7 @@ class AppRuntime:
             asr=self.asr,
             tts=self.tts,
             llm=self.llm,
+            sfx=self.sfx,
             on_event=self.broadcast_event,
         )
         self.input_manager = AudioInputManager(

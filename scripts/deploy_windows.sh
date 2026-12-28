@@ -19,4 +19,9 @@ COPYFILE_DISABLE=1 tar \
   --exclude='config.yaml' \
   -czf - . | ssh "${SSH_HOST}" "tar -xzf - -C '${REMOTE_DIR}'"
 
+if [ -d "data/assets/sfx" ]; then
+  echo "Syncing local animal SFX assets ..."
+  COPYFILE_DISABLE=1 tar -czf - data/assets/sfx | ssh "${SSH_HOST}" "tar -xzf - -C '${REMOTE_DIR}'"
+fi
+
 echo "Sync complete!"

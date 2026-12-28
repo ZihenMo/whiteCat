@@ -36,6 +36,18 @@ _START_REC_RE = re.compile(
 )
 _STOP_REC_RE = re.compile(r"^(?:录完了|停止录音|结束录音|不用录了|保存录音)$")
 
+# Animal SFX & Guess-the-Animal game triggers
+_START_ANIMAL_GAME_RE = re.compile(
+    r"(?:猜动物|猜声音|猜猜我是谁|听声辨物|听声音猜动物|玩动物游戏|猜小动物|动物猜谜)"
+)
+_GAME_NEXT_RE = re.compile(r"^(?:再来一个|下一题|下一个|换一个|继续猜|再来一题|再来一次)$")
+_GAME_REPLAY_RE = re.compile(r"^(?:再听一遍|再放一遍|再听一次|重放|没听清|再来一遍)$")
+_GAME_REVEAL_RE = re.compile(r"(?:不知道|猜不出来|猜不到|告诉我答案|揭晓答案|是谁呀|是什么动物)")
+_GAME_STOP_RE = re.compile(r"(?:不玩了|退出游戏|结束游戏|停止游戏|不想玩了)")
+_ANIMAL_SFX_RE = re.compile(
+    r"(?:学(.+?)叫|(.+?)怎么叫|(.+?)的声音|听一?[下个]?(.+?)(?:叫|声音)|放一?[个段]?(.+?)(?:叫声?|的声音)|模仿(.+?)叫)"
+)
+
 # Explicit play or recite commands
 _RECITE_RE = re.compile(r"(?:(?:念|背|读)(?:一[首遍下])?|朗诵)(.+)")
 _PLAY_RE = re.compile(r"(?:播放|放一[首段个]|放个|放|听一[首段个]|我想听|我要听|给宝宝放|给宝宝听|来一[首段个])(.+)")
@@ -77,6 +89,9 @@ def route_fast_path(
     *,
     role_name: str = "白猫",
     is_recording: bool = False,
+    animal_game_active: bool = False,
+    animal_game_awaiting: bool = False,
+    match_animal_fn: Any = None,
 ) -> FastAction | None:
     """Attempt to resolve a spoken utterance locally without touching the LLM."""
     text = _strip_role_prefix(transcript, role_name=role_name)
@@ -91,6 +106,34 @@ def route_fast_path(
     if is_recording:
         # While actively recording toddler speech, do not hijack speech into playback commands
         return None
+
+    # 1.5 Guess-the-Animal game flow
+    if _START_ANIMAL_GAME_RE.search(cleaned):
+        return FastAction(kind="start_animal_game")
+
+    if animal_game_active:
+        if _GAME_STOP_RE.search(cleaned):
+            return FastAction(kind="animal_game_stop")
+        if _GAME_NEXT_RE.match(cleaned):
+            return FastAction(kind="animal_game_next")
+        if animal_game_awaiting:
+            if _GAME_REPLAY_RE.match(cleaned):
+                return FastAction(kind="animal_game_replay")
+            if _GAME_REVEAL_RE.search(cleaned):
+                return FastAction(kind="animal_game_reveal")
+            if match_animal_fn is not None:
+                guessed = match_animal_fn(text)
+                if guessed is not None:
+                    return FastAction(kind="animal_game_guess", params={"animal": guessed})
+
+    # 1.8 Direct real animal SFX requests (e.g. "学大象叫", "小狗怎么叫", "放小猫的声音")
+    if match_animal_fn is not None:
+        m_sfx = _ANIMAL_SFX_RE.search(text)
+        if m_sfx:
+            raw_animal = next((g for g in m_sfx.groups() if g), "")
+            matched_animal = match_animal_fn(raw_animal) or match_animal_fn(text)
+            if matched_animal is not None:
+                return FastAction(kind="play_animal_sfx", params={"animal": matched_animal})
 
     m_rec = _START_REC_RE.search(text)
     if m_rec:

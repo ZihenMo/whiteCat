@@ -70,6 +70,18 @@ def generate_cue(kind: str, sample_rate: int = 22050) -> tuple[np.ndarray, int]:
         n1 = _bell_note(698.46, 0.12, sample_rate, amp=0.18)
         n2 = _bell_note(523.25, 0.22, sample_rate, amp=0.18)
         out = np.concatenate([n1, n2])
+    elif kind == "game_win":
+        # Cheerful bright marimba victory arpeggio (C5 -> E5 -> G5 -> C6)
+        n1 = _bell_note(523.25, 0.11, sample_rate, amp=0.22)
+        n2 = _bell_note(659.25, 0.11, sample_rate, amp=0.22)
+        n3 = _bell_note(783.99, 0.12, sample_rate, amp=0.24)
+        n4 = _bell_note(1046.50, 0.30, sample_rate, amp=0.25)
+        out = np.concatenate([n1, n2, n3, n4])
+    elif kind == "game_try":
+        # Gentle encouraging hint chime (E5 -> D5, never a harsh buzzer)
+        n1 = _bell_note(659.25, 0.14, sample_rate, amp=0.16)
+        n2 = _bell_note(587.33, 0.22, sample_rate, amp=0.16)
+        out = np.concatenate([n1, n2])
     else:
         out = _bell_note(587.33, 0.16, sample_rate, amp=0.18)
 

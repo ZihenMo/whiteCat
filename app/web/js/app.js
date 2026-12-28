@@ -4,6 +4,7 @@ import { apiFetch, BaiMaoSocket } from "/static/js/api.js";
 import { MicStreamer } from "/static/js/audio_capture.js";
 import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js";
 import { renderLibraryView } from "/static/js/views/library.js";
+import { renderAnimalsView } from "/static/js/views/animals.js";
 import { renderMomentsView } from "/static/js/views/moments.js";
 import { renderSettingsView } from "/static/js/views/settings.js";
 
@@ -28,6 +29,8 @@ export const store = {
   health: null,
   tracks: [],
   weekly: [],
+  animals: [],
+  animalGame: { active: false, awaiting_answer: false, score: 0, round_num: 0, choices: [] },
   moments: [],
   stats: null,
   lastTranscript: "",
@@ -106,8 +109,12 @@ export const socket = new BaiMaoSocket(
       store.interactionState = data.interaction_state || "IDLE";
       if (data.playback) store.playback = { ...store.playback, ...data.playback };
       if (data.settings) store.settings = { ...store.settings, ...data.settings };
+      if (data.animal_game) store.animalGame = data.animal_game;
       updateHeader();
       syncHomeSafely();
+    } else if (event === "animal_game_state") {
+      store.animalGame = data;
+      if (store.tab === "animals") renderActiveTab();
     } else if (event === "playback_state") {
       store.playback = { ...store.playback, ...data };
       updateHeader();
@@ -168,6 +175,17 @@ export async function refreshLibrary() {
     else syncHomeSafely();
   } catch (err) {
     console.warn("refreshLibrary failed:", err);
+  }
+}
+
+export async function refreshAnimals() {
+  try {
+    const res = await apiFetch("/api/sfx/animals");
+    store.animals = res.animals || [];
+    if (res.game) store.animalGame = res.game;
+    if (store.tab === "animals") renderActiveTab();
+  } catch (err) {
+    console.warn("refreshAnimals failed:", err);
   }
 }
 
@@ -263,6 +281,7 @@ export function renderActiveTab() {
     micStreamer,
     showToast,
     refreshLibrary,
+    refreshAnimals,
     refreshMoments,
     refreshSettings,
     renderActiveTab,
@@ -271,6 +290,7 @@ export function renderActiveTab() {
   };
   if (store.tab === "home") mountHomeView(container, ctx);
   else if (store.tab === "library") renderLibraryView(container, ctx);
+  else if (store.tab === "animals") renderAnimalsView(container, ctx);
   else if (store.tab === "moments") renderMomentsView(container, ctx);
   else if (store.tab === "settings") renderSettingsView(container, ctx);
 }
@@ -284,6 +304,7 @@ function bindNavigation() {
       document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
       renderActiveTab();
       if (tab === "library") refreshLibrary();
+      else if (tab === "animals") refreshAnimals();
       else if (tab === "moments") refreshMoments();
       else if (tab === "settings") refreshSettings();
     });
@@ -304,7 +325,7 @@ async function boot() {
   bindNavigation();
   socket.connect();
   renderActiveTab();
-  await Promise.all([refreshSettings(), refreshLibrary(), refreshMoments()]);
+  await Promise.all([refreshSettings(), refreshLibrary(), refreshAnimals(), refreshMoments()]);
 }
 
 boot();
