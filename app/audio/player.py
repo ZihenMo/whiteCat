@@ -298,12 +298,14 @@ class AudioPlayer:
         on_listen_finished: ListenCompleteCallback | None = None,
         on_event: EventBroadcastCallback | None = None,
         on_recite_track: ReciteTrackCallback | None = None,
+        on_interrupt: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.sink = sink or SoundDeviceSink()
         self.on_listen_finished = on_listen_finished
         self.on_event = on_event
         self.on_recite_track = on_recite_track
+        self.on_interrupt = on_interrupt
 
         self._max_volume_cap = config.audio.max_volume_cap
         self._volume = min(config.audio.default_volume, self._max_volume_cap)
@@ -402,6 +404,11 @@ class AudioPlayer:
         self._media_stop.set()
         self._active_stop.set()
         self._media_pause.clear()
+        if self.on_interrupt is not None:
+            try:
+                self.on_interrupt()
+            except Exception:
+                pass
         task = self._media_task
         self._media_task = None
         if task and not task.done():

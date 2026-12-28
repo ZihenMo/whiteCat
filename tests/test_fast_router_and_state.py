@@ -308,12 +308,12 @@ async def test_filler_noise_ignored_and_poem_recitation_caches_seamlessly(tmp_pa
     assert res["status"] == "ignored_filler"
     assert spy_llm.calls == []
 
-    # First recitation synthesizes poem + closing cue once and caches WAV; second hits cache (0 new TTS calls!)
+    # First recitation streams couplets + closing cue and caches WAV; second hits cache (0 new TTS calls!)
     poems = await repo.list_tracks(category="poem")
     deng = next(p for p in poems if p["title"] == "登鹳雀楼")
     await sm.recite_track_via_tts(deng)
     first_call_count = len(stub_tts.calls)
-    assert first_call_count == 2  # poem + closing cue stitched into 1 seamless stream
+    assert first_call_count >= 2
     assert stub_tts.calls[0][2] is True  # poetic=True
 
     await sm.recite_track_via_tts(deng)

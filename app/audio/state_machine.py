@@ -108,6 +108,11 @@ class InteractionStateMachine:
         # Wire player callbacks back into this orchestrator
         self.player.on_listen_finished = self._on_listen_finished
         self.player.on_recite_track = self.recite_track_via_tts
+        self.player.on_interrupt = self._on_player_interrupt
+
+    def _on_player_interrupt(self) -> None:
+        if hasattr(self.tts, "cancel_pending"):
+            self.tts.cancel_pending()
 
     @property
     def is_listening_suppressed(self) -> bool:
@@ -224,11 +229,25 @@ class InteractionStateMachine:
             if self.state == "SPEAKING":
                 await self._set_state("IDLE")
 
+    @staticmethod
+    def _split_poem_couplets(intro: str, lyrics: str) -> list[str]:
+        """Split uncached poem into couplet-level sentences so first line plays in ~4s without chopping commas."""
+        if not lyrics:
+            return [intro]
+        parts = [p.strip() for p in re.split(r"(?<=[。！？!?])", lyrics) if p.strip()]
+        if len(parts) <= 1:
+            return [f"{intro}{lyrics}"]
+        # Attach title+author intro to the first couplet so Stage 1 speaks intro + couplet 1 immediately
+        out = [f"{intro}{parts[0]}"]
+        out.extend(parts[1:])
+        return out
+
     async def recite_track_via_tts(self, track: dict[str, Any]) -> float:
-        """Recite a poem in ONE seamless cached stream (chime + slow poem + end chime + short cue).
+        """Recite a poem seamlessly: 0ms from disk cache, or pipelined couplet-by-couplet on new voice!
 
         Holds IS_SPEAKING across the entire sequence so echo/breath never triggers mid-poem,
-        and caches synthesized WAV to disk so repeated listens start with ~0ms TTS latency!
+        plays the warm start chime immediately on cache miss so switching voices never feels stuck,
+        and caches the stitched WAV to disk once complete so repeated listens start in 0ms.
         """
         import hashlib
         import wave
@@ -246,7 +265,6 @@ class InteractionStateMachine:
         outro_text = f"{imagery}{closing_text}" if imagery else closing_text
         display_text = f"{verse_text}{imagery}" if imagery else verse_text
 
-        # Cache key depends on active TTS engine + speaker voice + text + speed so switching voices refreshes cleanly
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
         voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
@@ -254,45 +272,130 @@ class InteractionStateMachine:
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
+        if self.player._media_task is None or self.player._media_task.done():
+            self.player._media_stop.clear()
         self.is_speaking = True
         await self._set_state("SPEAKING", f"朗诵：{title}")
-        await self._emit("baimao_reply", {"text": display_text})
         try:
-            full_pcm: np.ndarray
-            sr: int
-
+            # 1. Fast path: instant 0ms playback on disk cache hit!
             if cache_wav.exists() and cache_wav.stat().st_size > 1000:
+                await self._emit("baimao_reply", {"text": display_text})
                 with wave.open(str(cache_wav), "rb") as wf:
                     sr = wf.getframerate()
                     raw = wf.readframes(wf.getnframes())
                     full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            else:
-                # Single continuous natural pass for verses (Qwen3-TTS slow poetic prosody) + gentle outro
-                verse_pcm, sr = await self.tts.synthesize(verse_text, speed=poem_speed, poetic=True)
-                if verse_pcm.size == 0:
+                if self.player._media_stop.is_set():
                     return 0.0
-                outro_pcm, outro_sr = await self.tts.synthesize(outro_text, speed=1.0, poetic=False)
-                if outro_pcm.size > 0 and outro_sr != sr:
-                    outro_pcm = _resample_linear(outro_pcm, outro_sr, sr)
+                return await self.player.play_tts_pcm(full_pcm, sr, stop_existing_media=False)
 
-                start_cue, cue_sr = generate_cue("poem_start", sample_rate=sr)
-                end_cue, _ = generate_cue("poem_end", sample_rate=sr)
-                if cue_sr != sr:
-                    start_cue = _resample_linear(start_cue, cue_sr, sr)
-                    end_cue = _resample_linear(end_cue, cue_sr, sr)
+            # 2. Cache miss (e.g. newly switched voice): play start chime immediately & pipeline couplets!
+            await self._emit("baimao_reply", {"text": f"正在用当前音色准备《{title}》… {display_text}"})
+            couplets = self._split_poem_couplets(intro, lyrics)
+            stages: list[tuple[str, float, bool]] = [(c, poem_speed, True) for c in couplets]
+            stages.append((outro_text, 1.0, False))
 
-                gap_after_start = np.zeros(int(sr * 0.20), dtype=np.float32)
-                gap_before_end = np.zeros(int(sr * 0.45), dtype=np.float32)
-                gap_before_outro = np.zeros(int(sr * 0.25), dtype=np.float32)
+            # Kick off Stage 0 synthesis right away while playing the warm poem_start chime
+            next_task: asyncio.Task[tuple[np.ndarray, int]] | None = asyncio.create_task(
+                self.tts.synthesize(stages[0][0], speed=stages[0][1], poetic=stages[0][2])
+            )
+            start_cue_24k, cue_sr = generate_cue("poem_start", sample_rate=24000)
+            total_dur = 0.0
+            sr = 24000
+            verse_pcms: list[np.ndarray] = []
+            outro_pcm = np.zeros(0, dtype=np.float32)
+            completed_all = True
 
-                segments = [start_cue, gap_after_start, verse_pcm, gap_before_end, end_cue]
+            try:
+                if not self.player._media_stop.is_set():
+                    cue_with_gap = np.concatenate(
+                        [start_cue_24k, np.zeros(int(cue_sr * 0.18), dtype=np.float32)]
+                    )
+                    total_dur += await self.player.play_tts_pcm(
+                        cue_with_gap,
+                        cue_sr,
+                        stop_existing_media=False,
+                        lead_in_ms=380.0,
+                        tail_ms=0.0,
+                    )
+
+                for idx, (_, _, is_poetic) in enumerate(stages):
+                    assert next_task is not None
+                    pcm, seg_sr = await next_task
+                    next_task = None
+                    if self.player._media_stop.is_set() or pcm.size == 0:
+                        completed_all = False
+                        break
+                    if idx == 0:
+                        sr = seg_sr
+                        await self._emit("baimao_reply", {"text": display_text})
+                    elif seg_sr != sr:
+                        pcm = _resample_linear(pcm, seg_sr, sr)
+
+                    is_last_stage = idx == len(stages) - 1
+                    if not is_last_stage:
+                        n_text, n_spd, n_poetic = stages[idx + 1]
+                        next_task = asyncio.create_task(
+                            self.tts.synthesize(n_text, speed=n_spd, poetic=n_poetic)
+                        )
+
+                    if is_poetic:
+                        verse_pcms.append(pcm)
+                        # Natural breath between couplets; play end_cue right after the final verse couplet
+                        is_last_verse = idx == len(stages) - 2
+                        if is_last_verse:
+                            end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
+                            if ec_sr != sr:
+                                end_cue = _resample_linear(end_cue, ec_sr, sr)
+                            play_seg = np.concatenate(
+                                [
+                                    pcm,
+                                    np.zeros(int(sr * 0.45), dtype=np.float32),
+                                    end_cue,
+                                    np.zeros(int(sr * 0.25), dtype=np.float32),
+                                ]
+                            )
+                        else:
+                            play_seg = np.concatenate([pcm, np.zeros(int(sr * 0.22), dtype=np.float32)])
+                        total_dur += await self.player.play_tts_pcm(
+                            play_seg, sr, stop_existing_media=False, lead_in_ms=0.0, tail_ms=0.0
+                        )
+                    else:
+                        outro_pcm = pcm
+                        total_dur += await self.player.play_tts_pcm(
+                            pcm, sr, stop_existing_media=False, lead_in_ms=0.0, tail_ms=220.0
+                        )
+
+                    if self.player._media_stop.is_set():
+                        completed_all = False
+                        break
+            finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+
+            # Persist full stitched WAV to disk cache only when un-interrupted so next play is 0ms!
+            if completed_all and verse_pcms and not self.player._media_stop.is_set():
+                start_cue, sc_sr = generate_cue("poem_start", sample_rate=sr)
+                end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
+                if sc_sr != sr:
+                    start_cue = _resample_linear(start_cue, sc_sr, sr)
+                    end_cue = _resample_linear(end_cue, ec_sr, sr)
+                interleaved_verses: list[np.ndarray] = []
+                for v_i, v_pcm in enumerate(verse_pcms):
+                    interleaved_verses.append(v_pcm)
+                    if v_i < len(verse_pcms) - 1:
+                        interleaved_verses.append(np.zeros(int(sr * 0.22), dtype=np.float32))
+                segments = [
+                    start_cue,
+                    np.zeros(int(sr * 0.20), dtype=np.float32),
+                    *interleaved_verses,
+                    np.zeros(int(sr * 0.45), dtype=np.float32),
+                    end_cue,
+                ]
                 if outro_pcm.size > 0:
-                    segments.extend([gap_before_outro, outro_pcm])
+                    segments.extend([np.zeros(int(sr * 0.25), dtype=np.float32), outro_pcm])
                 full_pcm = apply_cosine_fades(
                     np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
                 )
-
-                # Persist stitched WAV to local cache for instant 0ms replay next time (only for real audio)
                 if full_pcm.size > sr and float(np.max(np.abs(full_pcm))) > 0.005:
                     pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
                     with wave.open(str(cache_wav), "wb") as wf:
@@ -301,9 +404,7 @@ class InteractionStateMachine:
                         wf.setframerate(sr)
                         wf.writeframes(pcm_i16.tobytes())
 
-            if self.player._media_stop.is_set():
-                return 0.0
-            return await self.player.play_tts_pcm(full_pcm, sr, stop_existing_media=False)
+            return total_dur
         finally:
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + max(0.50, self.config.audio.echo_cooldown_ms / 1000.0)

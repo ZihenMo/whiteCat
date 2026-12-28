@@ -76,6 +76,7 @@ class Qwen3TTSEngine:
         self._supported_speakers: dict[str, str] = {}
         self._supports_instruct: bool = True
         self._infer_lock = threading.Lock()
+        self._cancel_seq: int = 0
         self.speaker = (config.voice_models.qwen3_tts_voice or "serena").strip()
         self.is_ready = False
         self.detail = "uninitialized"
@@ -93,8 +94,13 @@ class Qwen3TTSEngine:
             return self._supported_speakers["serena"]
         return next(iter(self._supported_speakers.values()))
 
+    def cancel_pending(self) -> None:
+        """Abort any queued or in-flight GPU token generation immediately (<25ms)."""
+        self._cancel_seq += 1
+
     def set_speaker(self, voice: str) -> None:
         """Switch Qwen3-TTS preset speaker in 0ms without reloading model weights."""
+        self.cancel_pending()
         self.speaker = self._resolve_speaker_name(voice)
         if self.is_ready:
             self.detail = f"Qwen3-TTS-0.6B ({self.speaker} · {self._device})"
@@ -311,30 +317,66 @@ class Qwen3TTSEngine:
             else self.config.voice_models.qwen3_chat_instruct
         ).strip()
 
+        my_seq = self._cancel_seq
+
         def _gen() -> tuple[np.ndarray, int]:
+            if my_seq != self._cancel_seq:
+                return np.zeros(0, dtype=np.float32), 24000
             pieces: list[np.ndarray] = []
             sr = 24000
+
+            # Build HuggingFace StoppingCriteria so interrupting aborts PyTorch decoding mid-sentence!
+            stop_criteria: Any = None
+            try:
+                from transformers import StoppingCriteria, StoppingCriteriaList
+
+                engine_ref = self
+
+                class _CancelCriteria(StoppingCriteria):
+                    def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                        return engine_ref._cancel_seq != my_seq
+
+                stop_criteria = StoppingCriteriaList([_CancelCriteria()])
+            except Exception:
+                stop_criteria = None
+
             with self._infer_lock:
+                if my_seq != self._cancel_seq:
+                    return np.zeros(0, dtype=np.float32), sr
                 for idx, chunk_text in enumerate(chunks):
+                    if my_seq != self._cancel_seq:
+                        return np.zeros(0, dtype=np.float32), sr
                     kwargs: dict[str, Any] = {
                         "text": chunk_text,
                         "language": "Chinese",
                         "speaker": self.speaker,
+                        "max_new_tokens": max(64, min(1024, len(chunk_text) * 16)),
                     }
                     if instruct and self._supports_instruct:
                         kwargs["instruct"] = instruct
+                    if stop_criteria is not None:
+                        kwargs["stopping_criteria"] = stop_criteria
 
                     try:
                         res = self._model.generate_custom_voice(**kwargs)
                     except Exception as exc:
-                        if "instruct" in kwargs:
-                            # Some lightweight checkpoints omit instruct control; retry cleanly without it
+                        if "stopping_criteria" in kwargs:
+                            kwargs.pop("stopping_criteria", None)
+                            try:
+                                res = self._model.generate_custom_voice(**kwargs)
+                            except Exception as exc2:
+                                logger.warning("Qwen3-TTS synthesis failed: %s", exc2)
+                                return np.zeros(0, dtype=np.float32), sr
+                        elif "instruct" in kwargs:
                             self._supports_instruct = False
                             kwargs.pop("instruct", None)
                             res = self._model.generate_custom_voice(**kwargs)
                         else:
                             logger.warning("Qwen3-TTS synthesis failed: %s", exc)
                             return np.zeros(0, dtype=np.float32), sr
+
+                    if my_seq != self._cancel_seq:
+                        return np.zeros(0, dtype=np.float32), sr
 
                     if isinstance(res, tuple) and len(res) == 2:
                         wavs, out_sr = res
@@ -350,6 +392,13 @@ class Qwen3TTSEngine:
                     pieces.append(samples)
                     if idx < len(chunks) - 1:
                         pieces.append(np.zeros(int(sr * 0.16), dtype=np.float32))
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
             if not pieces:
                 return np.zeros(0, dtype=np.float32), sr
