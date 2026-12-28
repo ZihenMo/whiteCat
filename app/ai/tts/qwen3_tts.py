@@ -7,6 +7,7 @@ import inspect
 import logging
 import re
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -295,6 +296,78 @@ class Qwen3TTSEngine:
             return pcm
         valid = len(proc.stdout) - (len(proc.stdout) % 4)
         return np.frombuffer(proc.stdout[:valid], dtype=np.float32).copy()
+
+    def can_stream(self, *, poetic: bool = False, speed: float | None = None) -> bool:
+        """True when one continuous FasterQwen3TTS streaming generation can synthesize the text."""
+        return (
+            self.is_ready
+            and self._model is not None
+            and hasattr(self._model, "generate_custom_voice_streaming")
+            and not poetic
+            and (speed is None or abs(float(speed) - 1.0) < 0.05)
+        )
+
+    def stream_synthesize(
+        self,
+        text: str,
+        *,
+        speed: float | None = None,
+        poetic: bool = False,
+    ) -> Iterator[tuple[np.ndarray, int]]:
+        """Yield PCM chunks from a single Qwen3-TTS generation so prosody and loudness stay consistent."""
+        cleaned = sanitize_tts_text(text)
+        if not cleaned or self._model is None or not self.can_stream(poetic=poetic, speed=speed):
+            return
+
+        my_seq = self._cancel_seq
+        max_new_tokens = max(64, min(2048, len(cleaned) * 16))
+
+        with self._infer_lock:
+            if my_seq != self._cancel_seq:
+                return
+            stream = self._model.generate_custom_voice_streaming(
+                text=cleaned,
+                language="Chinese",
+                speaker=self.speaker,
+                max_new_tokens=max_new_tokens,
+            )
+            first = True
+            try:
+                for audio, sr, timing in stream:
+                    if my_seq != self._cancel_seq:
+                        break
+                    if hasattr(audio, "detach"):
+                        audio = audio.detach().float().cpu().numpy()
+                    samples = np.asarray(audio, dtype=np.float32).squeeze()
+                    if samples.ndim == 0 or samples.size == 0:
+                        continue
+                    is_final = bool(timing.get("is_final")) if isinstance(timing, dict) else False
+                    yield (
+                        apply_cosine_fades(
+                            samples,
+                            int(sr),
+                            fade_in_ms=25.0 if first else 0.0,
+                            fade_out_ms=240.0 if is_final else 0.0,
+                        ),
+                        int(sr),
+                    )
+                    first = False
+            except Exception as exc:
+                logger.warning("Qwen3-TTS streaming synthesis failed: %s", exc)
+            finally:
+                try:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        close()
+                except Exception:
+                    pass
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
     async def synthesize(
         self,

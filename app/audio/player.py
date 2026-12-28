@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
@@ -591,6 +593,126 @@ class AudioPlayer:
                 pause_event=threading.Event(),
             )
         finally:
+            if self.snapshot.status == "speaking":
+                self.snapshot.status = "idle"
+                await self._emit_state()
+
+    async def play_tts_stream(
+        self,
+        chunks: Iterator[tuple[np.ndarray, int]],
+        *,
+        stop_existing_media: bool = False,
+        lead_in_ms: float = 380.0,
+        tail_ms: float = 220.0,
+    ) -> float:
+        """Play one continuous TTS generation while chunks arrive, keeping a single output stream."""
+        if stop_existing_media:
+            await self.interrupt()
+
+        started_at = time.monotonic()
+        self._active_stop.clear()
+        stop_ev = self._active_stop
+        q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=8)
+        producer_done = threading.Event()
+
+        def _put(kind: str, payload: Any) -> None:
+            while not stop_ev.is_set():
+                try:
+                    q.put((kind, payload), timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
+
+        def _producer() -> None:
+            try:
+                for pcm, sr in chunks:
+                    if stop_ev.is_set():
+                        break
+                    arr = np.asarray(pcm, dtype=np.float32)
+                    if arr.size == 0:
+                        continue
+                    _put("chunk", (arr, int(sr)))
+            except Exception as exc:
+                logger.warning("TTS stream generation failed: %s", exc)
+                _put("error", exc)
+            finally:
+                try:
+                    close = getattr(chunks, "close", None)
+                    if callable(close):
+                        close()
+                except Exception:
+                    pass
+                try:
+                    q.put_nowait(("done", None))
+                except queue.Full:
+                    pass
+                producer_done.set()
+
+        loop = asyncio.get_running_loop()
+        producer_future = loop.run_in_executor(None, _producer)
+
+        kind, payload = await asyncio.to_thread(q.get)
+        if kind != "chunk":
+            await producer_future
+            return 0.0
+
+        first_pcm, sample_rate = payload
+        first_pcm = np.asarray(first_pcm, dtype=np.float32)
+
+        self.snapshot.status = "speaking"
+        await self._emit_state()
+        logger.info(
+            "[TTS-STREAM] first_chunk_ms=%d sr=%d",
+            int((time.monotonic() - started_at) * 1000),
+            sample_rate,
+        )
+
+        def _stream_chunks() -> Any:
+            if lead_in_ms > 0:
+                yield np.zeros(int(sample_rate * lead_in_ms / 1000.0), dtype=np.float32)
+            yield first_pcm
+            while not stop_ev.is_set():
+                try:
+                    item_kind, item_payload = q.get(timeout=0.1)
+                except queue.Empty:
+                    if producer_done.is_set():
+                        try:
+                            item_kind, item_payload = q.get_nowait()
+                        except queue.Empty:
+                            break
+                    else:
+                        continue
+                if item_kind == "chunk":
+                    arr, chunk_sr = item_payload
+                    if chunk_sr != sample_rate:
+                        arr = _resample_linear(arr, chunk_sr, sample_rate)
+                    yield arr
+                elif item_kind == "error":
+                    break
+                else:
+                    break
+            if not stop_ev.is_set() and tail_ms > 0:
+                yield np.zeros(int(sample_rate * tail_ms / 1000.0), dtype=np.float32)
+
+        try:
+            played = await asyncio.to_thread(
+                self._run_sink_exclusively,
+                _stream_chunks(),
+                sample_rate=sample_rate,
+                channels=1,
+                stop_event=stop_ev,
+                pause_event=threading.Event(),
+            )
+            logger.info(
+                "[TTS-STREAM] played_sec=%.2f elapsed_ms=%d",
+                played,
+                int((time.monotonic() - started_at) * 1000),
+            )
+            return played
+        finally:
+            if not producer_done.is_set():
+                stop_ev.set()
+            await producer_future
             if self.snapshot.status == "speaking":
                 self.snapshot.status = "idle"
                 await self._emit_state()

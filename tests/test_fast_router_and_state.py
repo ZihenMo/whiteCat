@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -323,9 +324,42 @@ async def test_filler_noise_ignored_and_poem_recitation_caches_seamlessly(tmp_pa
     assert len(stub_tts.calls) == first_call_count  # 0ms cache hit!
 
 
+def test_qwen3_stream_synthesize_uses_single_generation_for_full_reply():
+    """Ensures multi-sentence replies keep one prosody/loudness context instead of per-sentence synthesis."""
+    cfg = AppConfig()
+    engine = Qwen3TTSEngine.__new__(Qwen3TTSEngine)
+    engine.config = cfg
+    engine.is_ready = True
+    engine._cancel_seq = 0
+    engine._infer_lock = threading.Lock()
+    engine.speaker = "Serena"
+    engine._supports_instruct = True
+    calls: list[dict] = []
+
+    class _FakeStreamModel:
+        def generate_custom_voice_streaming(self, **kwargs):
+            calls.append(kwargs)
+            yield np.ones(120, dtype=np.float32), 24000, {"is_final": False}
+            yield np.ones(120, dtype=np.float32), 24000, {"is_final": True}
+
+    engine._model = _FakeStreamModel()
+    long_text = "第一句话在这里。第二句话继续说明！第三句话做个总结？" * 3
+    assert engine.can_stream() is True
+    assert engine.can_stream(poetic=True) is False
+    assert engine.can_stream(speed=0.9) is False
+
+    chunks = list(engine.stream_synthesize(long_text))
+    assert len(calls) == 1
+    assert calls[0]["text"] == sanitize_tts_text(long_text)
+    assert len(chunks) == 2
+    assert chunks[0][1] == 24000
+    assert chunks[0][0][0] == 0.0  # fade-in on first chunk only
+    assert chunks[1][0][-1] == 0.0  # fade-out on final chunk only
+
+
 @pytest.mark.asyncio
-async def test_speak_pipelines_long_multi_sentence_reply(tmp_path: Path):
-    """Ensures long LLM replies stream sentence-by-sentence instead of blocking until full synthesis."""
+async def test_speak_uses_single_synthesis_for_consistent_prosody(tmp_path: Path):
+    """Ensures fallback TTS engines synthesize the whole reply once instead of pre-splitting sentences."""
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     cfg.ensure_directories()
@@ -349,5 +383,51 @@ async def test_speak_pipelines_long_multi_sentence_reply(tmp_path: Path):
         "等情绪平复后再简短说明规则，宝宝很快就会配合啦。"
     )
     await sm.speak(long_reply)
-    assert len(stub_tts.calls) >= 2
-    assert "".join(c[0] for c in stub_tts.calls) == long_reply
+    assert len(stub_tts.calls) == 1
+    assert stub_tts.calls[0][0] == long_reply
+
+
+@pytest.mark.asyncio
+async def test_speak_streams_one_generation_to_single_output_stream(tmp_path: Path):
+    """Ensures streaming TTS keeps full text in one generation and first-audio streaming path is used."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+
+    repo = Repository(cfg.db_path)
+    sink = NullAudioSink()
+    streamed: list[str] = []
+
+    class _StreamingTTS:
+        name = "stream"
+        is_ready = True
+        detail = "stream"
+
+        def can_stream(self, *, poetic: bool = False, speed: float | None = None) -> bool:
+            return not poetic
+
+        def stream_synthesize(self, text: str, *, speed=None, poetic=False):
+            streamed.append(text)
+            yield np.ones(2400, dtype=np.float32) * 0.1, 24000
+            yield np.ones(2400, dtype=np.float32) * 0.1, 24000
+
+        async def synthesize(self, text: str, *, speed=None, poetic=False):
+            raise AssertionError("streaming path should be used")
+
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=sink),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=_StreamingTTS(),  # type: ignore[arg-type]
+        llm=_SpyLLM(),  # type: ignore[arg-type]
+    )
+    long_reply = "第一句话。第二句话！第三句话？"
+    duration = await sm.speak(long_reply)
+    assert duration > 0.0
+    assert streamed == [long_reply]
+    assert sink.max_concurrent_streams == 1
+    assert sink.total_chunks_written >= 2
