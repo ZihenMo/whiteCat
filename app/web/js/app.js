@@ -30,7 +30,7 @@ export const store = {
   tracks: [],
   weekly: [],
   animals: [],
-  animalGame: { active: false, awaiting_answer: false, score: 0, round_num: 0, choices: [] },
+  animalGame: { active: false, phase: "idle", total: 0, current_index: -1, status_text: "", animals: [] },
   moments: [],
   stats: null,
   lastTranscript: "",
@@ -148,6 +148,10 @@ export const socket = new BaiMaoSocket(
   },
   (online) => {
     store.wsOnline = online;
+    // Critical Safari fix: if WebSocket reconnects while Hands-Free Wake is active, re-enable stream mode!
+    if (online && store.handsFreeWake && micStreamer.isActive && micStreamer.mode === "stream") {
+      socket.sendJson({ type: "stream_mode_start" });
+    }
     updateHeader();
   }
 );

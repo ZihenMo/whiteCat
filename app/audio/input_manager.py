@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import numpy as np
@@ -41,6 +42,8 @@ class AudioInputManager:
 
         self._ptt_buffers: dict[str, list[np.ndarray]] = {}
         self._stream_woken: dict[str, bool] = {}
+        self._stream_woken_at: dict[str, float] = {}
+        self._stream_chunk_count: dict[str, int] = {}
         self._local_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.local_mic_active: bool = False
@@ -83,11 +86,16 @@ class AudioInputManager:
 
     def start_continuous_client(self, client_id: str) -> None:
         self._stream_woken[client_id] = False
+        self._stream_woken_at.pop(client_id, None)
+        self._stream_chunk_count[client_id] = 0
         self.kws.reset()
         self.vad.reset()
+        logger.info("[STREAM] Continuous wake listening started for %s (kws_ready=%s)", client_id, self.kws.is_ready)
 
     def stop_continuous_client(self, client_id: str) -> None:
         self._stream_woken.pop(client_id, None)
+        self._stream_woken_at.pop(client_id, None)
+        self._stream_chunk_count.pop(client_id, None)
 
     async def feed_continuous_chunk(self, client_id: str, pcm_float32: np.ndarray) -> None:
         if pcm_float32.size == 0:
@@ -100,30 +108,58 @@ class AudioInputManager:
                 await self.sm.stop_recording_mode(announce=True)
             return
 
-        # 2. Echo suppression lock: ignore audio while BaiMao TTS is speaking + 300ms cooldown
+        # 2. Echo suppression lock: ignore audio while BaiMao TTS/chime is speaking + cooldown
         if self.sm.is_listening_suppressed:
             return
 
+        cnt = self._stream_chunk_count.get(client_id, 0) + 1
+        self._stream_chunk_count[client_id] = cnt
+        if cnt == 1 or cnt % 120 == 0:
+            rms = float(np.sqrt(np.mean(np.square(pcm_float32))))
+            logger.info("[STREAM][%s] chunks=%d rms=%.4f woken=%s", client_id, cnt, rms, self._stream_woken.get(client_id, False))
+
         woken = self._stream_woken.get(client_id, False)
         if not woken:
-            # If KWS is loaded, require wake word ("白猫白猫")
             if self.kws.is_ready:
                 hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)
                 if hit:
+                    logger.info("[KWS][%s] WAKE DETECTED: %s", client_id, hit)
                     self._stream_woken[client_id] = True
+                    self._stream_woken_at[client_id] = time.monotonic()
                     self.vad.reset()
                     await self.sm.player.interrupt()
-                    await self.sm.player.play_cue("wake")
+                    # Hold echo suppression during wake chime + 350ms tail so chime never triggers VAD!
+                    self.sm.is_speaking = True
+                    try:
+                        await self.sm.player.play_cue("wake")
+                    finally:
+                        self.sm.is_speaking = False
+                        self.sm._echo_unlock_at = time.monotonic() + 0.35
+                    self.vad.reset()
                     await self.sm._emit("wake_detected", {"keyword": hit, "source": client_id})
                     await self.sm._set_state("LISTENING", f"已唤醒：{hit}")
                 return
-            # If KWS model not downloaded yet, do not blindly trigger on background noise
             return
 
-        # 3. Once woken, segment user speech with Silero VAD
+        # 3. Once woken, enforce a 10s listening timeout so it never stalls in LISTENING
+        woken_at = self._stream_woken_at.get(client_id, 0.0)
+        if woken_at > 0 and (time.monotonic() - woken_at) > 10.0:
+            flushed = self.vad.flush()
+            self._stream_woken[client_id] = False
+            self._stream_woken_at.pop(client_id, None)
+            if flushed:
+                await self.sm.handle_audio_utterance(
+                    flushed[0], sample_rate=self.config.audio.sample_rate, source=client_id
+                )
+            else:
+                await self.sm._set_state("IDLE")
+            return
+
+        # 4. Segment user speech with Silero VAD
         segments = self.vad.feed(pcm_float32)
         if segments:
             self._stream_woken[client_id] = False
+            self._stream_woken_at.pop(client_id, None)
             await self.sm.handle_audio_utterance(
                 segments[0], sample_rate=self.config.audio.sample_rate, source=client_id
             )

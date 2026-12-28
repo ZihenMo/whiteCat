@@ -115,24 +115,12 @@ def route_fast_path(
     if is_recording:
         return None
 
-    # 1.5 Guess-the-Animal game flow
+    # 1.5 Simple Guess-the-Animal sequence (plays 2-3 random animals with 5s pause, no answer waiting)
     if _START_ANIMAL_GAME_RE.search(cleaned):
         return FastAction(kind="start_animal_game")
 
-    if animal_game_active:
-        if _GAME_STOP_RE.search(cleaned):
-            return FastAction(kind="animal_game_stop")
-        if _GAME_NEXT_RE.match(cleaned):
-            return FastAction(kind="animal_game_next")
-        if animal_game_awaiting:
-            if _GAME_REPLAY_RE.match(cleaned):
-                return FastAction(kind="animal_game_replay")
-            if _GAME_REVEAL_RE.search(cleaned):
-                return FastAction(kind="animal_game_reveal")
-            if match_animal_fn is not None:
-                guessed = match_animal_fn(text)
-                if guessed is not None:
-                    return FastAction(kind="animal_game_guess", params={"animal": guessed})
+    if animal_game_active and _GAME_STOP_RE.search(cleaned):
+        return FastAction(kind="animal_game_stop")
 
     # 1.8 Direct real animal SFX requests (e.g. "学大象叫", "小狗怎么叫", "放小猫的声音")
     if match_animal_fn is not None:

@@ -1,7 +1,8 @@
-"""Verify animal SFX matching, fast-path routing, Guess-the-Animal game flow, and REST endpoints."""
+"""Verify animal SFX matching, fast-path routing, and simplified 2-3 random animal sequence game."""
 
 from __future__ import annotations
 
+import time
 import wave
 from pathlib import Path
 
@@ -19,7 +20,6 @@ def _seed_dummy_animal_files(cfg: AppConfig, animal_ids: tuple[str, ...] = ("dog
     cfg.ensure_directories()
     samples = (np.sin(np.linspace(0, 30, 8000)) * 4000).astype(np.int16)
     for aid in animal_ids:
-        # Write valid WAV bytes named *.mp3 (NullAudioSink + ffmpeg/path check verifies presence cleanly)
         p = cfg.sfx_animals_dir / f"{aid}.mp3"
         with wave.open(str(p), "wb") as wf:
             wf.setnchannels(1)
@@ -29,7 +29,7 @@ def _seed_dummy_animal_files(cfg: AppConfig, animal_ids: tuple[str, ...] = ("dog
 
 
 def test_animal_matcher_handles_names_and_toddler_onomatopoeia(tmp_path: Path):
-    """Prevents toddler cries like '汪汪'/'嘎嘎'/'长鼻子' from failing to match animals in the game."""
+    """Prevents direct animal SFX requests like '学大象叫'/'小狗怎么叫' from failing to match."""
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     _seed_dummy_animal_files(cfg)
@@ -42,8 +42,8 @@ def test_animal_matcher_handles_names_and_toddler_onomatopoeia(tmp_path: Path):
     assert sfx.match_animal("奶牛")["id"] == "cow"
 
 
-def test_fast_router_handles_animal_sfx_and_game_commands_locally(tmp_path: Path):
-    """Prevents animal sound playback and game interactions from unnecessarily hitting the LLM."""
+def test_fast_router_handles_animal_sfx_and_simple_game_commands(tmp_path: Path):
+    """Verifies start/stop game and direct animal SFX work locally without LLM."""
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     sfx = SfxLibrary(cfg)
@@ -59,37 +59,7 @@ def test_fast_router_handles_animal_sfx_and_game_commands_locally(tmp_path: Path
     assert how_act.kind == "play_animal_sfx"
     assert how_act.params["animal"]["id"] == "dog"
 
-    # During an active round waiting for an answer
-    guess_act = route_fast_path(
-        "汪汪",
-        [],
-        animal_game_active=True,
-        animal_game_awaiting=True,
-        match_animal_fn=sfx.match_animal,
-    )
-    assert guess_act.kind == "animal_game_guess"
-    assert guess_act.params["animal"]["id"] == "dog"
-
-    assert (
-        route_fast_path(
-            "再听一遍", [], animal_game_active=True, animal_game_awaiting=True, match_animal_fn=sfx.match_animal
-        ).kind
-        == "animal_game_replay"
-    )
-    assert (
-        route_fast_path(
-            "不知道", [], animal_game_active=True, animal_game_awaiting=True, match_animal_fn=sfx.match_animal
-        ).kind
-        == "animal_game_reveal"
-    )
-    assert (
-        route_fast_path("再来一个", [], animal_game_active=True, animal_game_awaiting=False).kind
-        == "animal_game_next"
-    )
-    assert (
-        route_fast_path("不玩了", [], animal_game_active=True, animal_game_awaiting=True).kind
-        == "animal_game_stop"
-    )
+    assert route_fast_path("不玩了", [], animal_game_active=True).kind == "animal_game_stop"
 
 
 class _SilentTTS:
@@ -101,8 +71,8 @@ class _SilentTTS:
         return np.zeros(400, dtype=np.float32), 16000
 
 
-def test_guess_animal_game_api_lifecycle_hides_answer_and_scores_correctly(tmp_path: Path):
-    """End-to-end game check: answer stays hidden while awaiting, wrong gives hint, right increments score."""
+def test_simple_animal_game_plays_2_to_3_sounds_and_stops_cleanly(tmp_path: Path):
+    """End-to-end check: starts 2-3 random distinct animals, plays through, reveals, and stops cleanly."""
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     _seed_dummy_animal_files(cfg)
@@ -113,31 +83,29 @@ def test_guess_animal_game_api_lifecycle_hides_answer_and_scores_correctly(tmp_p
         assert list_resp.status_code == 200
         assert list_resp.json()["available_count"] == 4
 
-        # Start a deterministic round with "dog"
-        start_resp = client.post("/api/game/animals/start", json={"animal_id": "dog"})
+        start_resp = client.post("/api/game/animals/start", json={"gap_sec": 0.05})
         assert start_resp.status_code == 200
         game = start_resp.json()["game"]
         assert game["active"] is True
-        assert game["awaiting_answer"] is True
-        assert game["last_revealed"] is None
-        assert any(c["id"] == "dog" for c in game["choices"])
+        assert game["total"] in (2, 3)
+        ids = [a["id"] for a in game["animals"]]
+        assert len(ids) == len(set(ids))
 
-        # 1st wrong guess -> returns hint and stays awaiting answer
-        wrong_resp = client.post("/api/game/animals/guess", json={"animal_id": "cat"})
-        assert wrong_resp.status_code == 200
-        assert wrong_resp.json()["correct"] is False
-        assert wrong_resp.json()["game"]["awaiting_answer"] is True
-        assert len(wrong_resp.json()["game"]["hint"]) > 0
+        # Wait briefly for NullAudioSink sequence to finish cleanly and auto-stop
+        done_game = None
+        for _ in range(30):
+            state_resp = client.get("/api/game/animals/state").json()["game"]
+            if not state_resp["active"] and state_resp["phase"] == "done":
+                done_game = state_resp
+                break
+            time.sleep(0.05)
 
-        # Correct guess using toddler onomatopoeia "汪汪" -> scores +1 and reveals cleanly without looping
-        right_resp = client.post("/api/game/animals/guess", json={"text": "汪汪"})
-        assert right_resp.status_code == 200
-        assert right_resp.json()["correct"] is True
-        assert right_resp.json()["game"]["score"] == 1
-        assert right_resp.json()["game"]["awaiting_answer"] is False
-        assert right_resp.json()["game"]["last_revealed"]["id"] == "dog"
+        assert done_game is not None
+        assert done_game["active"] is False
+        assert done_game["phase"] == "done"
 
-        # Stop game cleanly
+        # Starting again and immediately stopping must cancel cleanly
+        client.post("/api/game/animals/start", json={"count": 3, "gap_sec": 5.0})
         stop_resp = client.post("/api/game/animals/stop")
         assert stop_resp.status_code == 200
         assert stop_resp.json()["game"]["active"] is False

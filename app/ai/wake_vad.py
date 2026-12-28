@@ -40,6 +40,19 @@ def build_kws_keywords_line(wake_word: str, valid_tokens: set[str] | None = None
     return f"{token_str} @{cleaned}"
 
 
+def build_kws_keywords_lines(wake_word: str, valid_tokens: set[str] | None = None) -> list[str]:
+    """Build primary + lenient keyword lines for better far-field phone mic wake reliability."""
+    primary = build_kws_keywords_line(wake_word, valid_tokens)
+    lines = [primary]
+    cleaned = "".join(ch for ch in wake_word.strip() if "\u4e00" <= ch <= "\u9fff")
+    # If wake word is a doubled 2-char phrase like '白猫白猫', also allow '小白猫' as a friendly variant
+    if len(cleaned) == 4 and cleaned[:2] == cleaned[2:]:
+        alt = build_kws_keywords_line(f"小{cleaned[:2]}", valid_tokens)
+        if alt not in lines:
+            lines.append(alt)
+    return lines
+
+
 def _load_valid_tokens(tokens_path: Path) -> set[str]:
     valid: set[str] = set()
     if not tokens_path.exists():
@@ -90,9 +103,9 @@ class WakeWordEngine:
             return
 
         valid_tokens = _load_valid_tokens(tokens_file)
-        kw_line = build_kws_keywords_line(self.wake_word, valid_tokens or None)
+        kw_lines = build_kws_keywords_lines(self.wake_word, valid_tokens or None)
         kw_path = Path(tempfile.gettempdir()) / "baimao_keywords.txt"
-        kw_path.write_text(kw_line + "\n", encoding="utf-8")
+        kw_path.write_text("\n".join(kw_lines) + "\n", encoding="utf-8")
         self._kw_temp_file = kw_path
 
         try:
@@ -103,13 +116,14 @@ class WakeWordEngine:
                 joiner=str(joiner),
                 num_threads=min(2, self.config.voice_models.num_threads),
                 keywords_file=str(kw_path),
-                keywords_score=1.5,
-                keywords_threshold=0.25,
+                keywords_score=2.2,
+                keywords_threshold=0.14,
                 provider="cpu",
             )
             self._stream = self._spotter.create_stream()
             self.is_ready = True
             self.detail = f"CPU KWS ready ({self.wake_word})"
+            logger.info("KWS initialized with lines=%s (score=2.2, threshold=0.14)", kw_lines)
         except Exception as exc:
             self.detail = f"KWS init failed: {exc}"
             logger.warning("Failed to init sherpa-onnx KWS: %s", exc)

@@ -75,10 +75,12 @@ async def websocket_client(ws: WebSocket) -> None:
                     await ws.send_json({"event": "command_result", "data": result})
                 elif msg_type == "stream_mode_start":
                     mode = "stream"
+                    logger.info("[WS] %s enabled hands-free wake stream", client_id)
                     rt.input_manager.start_continuous_client(client_id)
                     await ws.send_json({"event": "stream_mode", "data": {"active": True}})
                 elif msg_type == "stream_mode_stop":
                     mode = "idle"
+                    logger.info("[WS] %s stopped hands-free wake stream", client_id)
                     rt.input_manager.stop_continuous_client(client_id)
                     await ws.send_json({"event": "stream_mode", "data": {"active": False}})
                 elif msg_type == "text_command":

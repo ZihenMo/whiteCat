@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,37 +32,28 @@ EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 @dataclass
 class AnimalGameSession:
     active: bool = False
-    current_animal: dict[str, Any] | None = None
-    choices: list[dict[str, Any]] = field(default_factory=list)
-    attempts: int = 0
-    score: int = 0
-    round_num: int = 0
+    phase: str = "idle"  # "idle" | "intro" | "playing" | "waiting" | "done"
+    selected_animals: list[dict[str, Any]] = field(default_factory=list)
+    current_index: int = -1
     recent_ids: list[str] = field(default_factory=list)
-    last_feedback: str = ""
-    last_revealed: dict[str, Any] | None = None
+    status_text: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
-        awaiting = self.active and self.current_animal is not None
         return {
             "active": self.active,
-            "awaiting_answer": awaiting,
-            "round_num": self.round_num,
-            "score": self.score,
-            "attempts": self.attempts,
-            "choices": self.choices if awaiting else [],
-            "hint": self.current_animal["hint"] if (awaiting and self.attempts > 0 and self.current_animal) else "",
-            "last_feedback": self.last_feedback,
-            "last_revealed": (
+            "phase": self.phase,
+            "total": len(self.selected_animals),
+            "current_index": self.current_index,
+            "status_text": self.status_text,
+            "animals": [
                 {
-                    "id": self.last_revealed["id"],
-                    "name": self.last_revealed["name"],
-                    "emoji": self.last_revealed["emoji"],
-                    "sound_word": self.last_revealed["sound_word"],
-                    "fun_fact": self.last_revealed.get("fun_fact", ""),
+                    "id": a["id"],
+                    "name": a["name"],
+                    "emoji": a["emoji"],
+                    "sound_word": a.get("sound_word", ""),
                 }
-                if self.last_revealed
-                else None
-            ),
+                for a in self.selected_animals
+            ],
         }
 
 
@@ -98,6 +90,7 @@ class InteractionStateMachine:
         self._echo_unlock_at: float = 0.0
         self._busy_lock = asyncio.Lock()
         self.animal_game = AnimalGameSession()
+        self._animal_game_task: asyncio.Task[None] | None = None
 
         # Manual toddler recording state
         self._recording_chunks: list[np.ndarray] = []
@@ -293,7 +286,7 @@ class InteractionStateMachine:
         return moment
 
     # ------------------------------------------------------------------
-    # Animal Sound Effects & Guess-the-Animal Interactive Game
+    # Animal Sound Effects & Simple Guess-the-Animal Sequence (2-3 sounds, 5s gap)
     # ------------------------------------------------------------------
 
     def get_animal_game_state(self) -> dict[str, Any]:
@@ -302,133 +295,121 @@ class InteractionStateMachine:
     async def _emit_animal_game(self) -> None:
         await self._emit("animal_game_state", self.animal_game.to_public_dict())
 
+    async def _cancel_animal_game_task(self) -> None:
+        task = self._animal_game_task
+        self._animal_game_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if self.animal_game.active:
+            self.animal_game.active = False
+            self.animal_game.phase = "idle"
+            self.animal_game.status_text = ""
+            await self._emit_animal_game()
+
     async def play_animal_sfx(self, animal: dict[str, Any], *, announce: bool = True) -> dict[str, Any]:
-        """Play an authentic 3-5s local animal sound clip on the locked speaker (never loops)."""
+        """Play a smooth 6-8s local animal sound clip once (never loops, never abrupt)."""
+        await self._cancel_animal_game_task()
         await self.player.interrupt()
         if not animal.get("available") or not animal.get("audio_path"):
             await self.speak(f"本地还没有下载{animal['name']}的原声文件哦。")
             return {"ok": False, "animal": animal["id"], "reason": "file_missing"}
 
+        await self.player.play_cue("poem_start")
         if announce:
-            await self.speak(f"听听{animal['name']}的声音！")
+            await self.speak(f"听听{animal['name']}的声音。")
         await self._set_state("PLAYING_MEDIA", f"{animal['emoji']} {animal['name']}")
         played_sec = await self.player.play_sfx_file(Path(animal["audio_path"]), stop_existing=False)
         await self._set_state("IDLE")
         return {"ok": True, "animal": animal["id"], "name": animal["name"], "played_sec": round(played_sec, 2)}
 
-    async def start_animal_game(self, *, animal_id: str | None = None) -> dict[str, Any]:
-        """Start or advance to the next round of the Guess-the-Animal game."""
+    async def start_animal_game(
+        self,
+        *,
+        count: int | None = None,
+        gap_sec: float = 5.0,
+    ) -> dict[str, Any]:
+        """Randomly play 2-3 animal sounds with a 5-second pause between them, then stop cleanly."""
+        await self._cancel_animal_game_task()
         await self.player.interrupt()
-        if animal_id:
-            chosen = self.sfx.get_animal(animal_id)
-            if chosen and not chosen["available"]:
-                chosen = None
-        else:
-            chosen = self.sfx.pick_random_animal(exclude_ids=self.animal_game.recent_ids[-4:])
 
-        if chosen is None or not chosen.get("audio_path"):
+        available = self.sfx.list_animals(only_available=True)
+        if not available:
             await self.speak("本地还没有准备好动物原声文件，请先下载动物音效包哦。")
             return {"ok": False, "reason": "no_animal_sfx"}
 
-        was_active = self.animal_game.active
+        n_pick = max(1, min(len(available), count if count in (2, 3) else random.choice([2, 3])))
+        recent = set(self.animal_game.recent_ids[-4:])
+        fresh_pool = [a for a in available if a["id"] not in recent]
+        if len(fresh_pool) >= n_pick:
+            picked = random.sample(fresh_pool, n_pick)
+        else:
+            picked = random.sample(available, n_pick)
+
         self.animal_game.active = True
-        self.animal_game.round_num += 1
-        self.animal_game.current_animal = chosen
-        self.animal_game.attempts = 0
-        self.animal_game.last_revealed = None
-        self.animal_game.choices = self.sfx.build_quiz_choices(chosen["id"], count=4)
-        self.animal_game.recent_ids.append(chosen["id"])
-        self.animal_game.recent_ids = self.animal_game.recent_ids[-6:]
-        self.animal_game.last_feedback = "请仔细听，这是谁在叫呀？"
+        self.animal_game.phase = "intro"
+        self.animal_game.selected_animals = picked
+        self.animal_game.current_index = 0
+        self.animal_game.recent_ids = (self.animal_game.recent_ids + [a["id"] for a in picked])[-6:]
+        self.animal_game.status_text = f"准备播放 {n_pick} 种动物声音，中间间隔 {int(round(gap_sec))} 秒..."
         await self._emit_animal_game()
 
-        prompt = (
-            "来玩猜动物声音游戏啦！请仔细听，这是谁在叫呀？"
-            if not was_active
-            else "下一题来啦！请仔细听，这是谁在叫呀？"
-        )
-        await self.speak(prompt)
-        await self.player.play_sfx_file(Path(chosen["audio_path"]), stop_existing=False)
-        await self._set_state("IDLE")
+        self._animal_game_task = asyncio.create_task(self._run_animal_sequence(picked, gap_sec=gap_sec))
         return {"ok": True, "game": self.animal_game.to_public_dict()}
 
-    async def replay_animal_game_sound(self) -> dict[str, Any]:
-        animal = self.animal_game.current_animal
-        if not (self.animal_game.active and animal and animal.get("audio_path")):
-            return {"ok": False, "reason": "no_active_question"}
-        await self.player.interrupt()
-        await self.player.play_sfx_file(Path(animal["audio_path"]), stop_existing=False)
-        return {"ok": True, "game": self.animal_game.to_public_dict()}
+    async def _run_animal_sequence(self, picked: list[dict[str, Any]], *, gap_sec: float = 5.0) -> None:
+        ordinals = ["第一个", "第二个", "第三个"]
+        total = len(picked)
+        try:
+            await self.player.play_cue("poem_start")
+            await self.speak(f"来听声音猜动物吧，一共播放{total}种动物的声音，仔细听第一个。")
 
-    async def answer_animal_game(
-        self,
-        *,
-        animal_id: str | None = None,
-        guess_text: str = "",
-    ) -> dict[str, Any]:
-        target = self.animal_game.current_animal
-        if not (self.animal_game.active and target):
-            return {"ok": False, "reason": "no_active_question"}
+            for idx, animal in enumerate(picked):
+                self.animal_game.current_index = idx
+                self.animal_game.phase = "playing"
+                self.animal_game.status_text = f"正在播放第 {idx + 1} / {total} 种动物声音..."
+                await self._emit_animal_game()
+                await self._set_state("PLAYING_MEDIA", f"猜动物 {idx + 1}/{total}")
 
-        await self.player.interrupt()
-        guessed: dict[str, Any] | None = None
-        if animal_id:
-            guessed = self.sfx.get_animal(animal_id)
-        elif guess_text:
-            guessed = self.sfx.match_animal(guess_text)
+                await self.player.play_sfx_file(Path(animal["audio_path"]), stop_existing=False)
 
-        if guessed and guessed["id"] == target["id"]:
-            self.animal_game.score += 1
-            self.animal_game.last_revealed = target
-            self.animal_game.current_animal = None
-            child = self.config.companion.child_name
-            reply = (
-                f"答对啦！是{target['sound_word']}的{target['name']}！{target['fun_fact']}"
-                f"{child}真棒，想继续猜下一个可以说再来一个。"
-            )
-            self.animal_game.last_feedback = f"答对啦！是 {target['emoji']} {target['name']}！"
+                if idx < total - 1:
+                    self.animal_game.phase = "waiting"
+                    self.animal_game.status_text = f"第 {idx + 1} 种播完啦，留出 {int(round(gap_sec))} 秒猜一猜..."
+                    await self._emit_animal_game()
+                    await self._set_state("IDLE")
+                    await asyncio.sleep(gap_sec)
+                    await self.player.play_cue("poem_start")
+                    label = ordinals[idx + 1] if idx + 1 < len(ordinals) else f"第{idx + 2}个"
+                    await self.speak(f"接下来听{label}动物的声音。")
+
+            # Brief calm pause after the last animal, then gently announce the answers and stop!
+            await asyncio.sleep(min(3.0, gap_sec))
+            await self.player.play_cue("poem_end")
+            names_str = "、".join(a["name"] for a in picked)
+            self.animal_game.active = False
+            self.animal_game.phase = "done"
+            self.animal_game.status_text = f"播放完成！刚才依次是：{names_str}"
             await self._emit_animal_game()
-            await self.player.play_cue("game_win")
-            await self.speak(reply)
-            return {"ok": True, "correct": True, "reply": reply, "game": self.animal_game.to_public_dict()}
-
-        self.animal_game.attempts += 1
-        if self.animal_game.attempts >= 2:
-            return await self.reveal_animal_game_answer()
-
-        wrong_label = f"不是{guessed['name']}哦，" if guessed else "再仔细听听哦，"
-        reply = f"{wrong_label}给你一个小提示：{target['hint']}，再听一遍猜猜是谁呀？"
-        self.animal_game.last_feedback = f"提示：{target['hint']}"
-        await self._emit_animal_game()
-        await self.player.play_cue("game_try")
-        await self.speak(reply)
-        if target.get("audio_path"):
-            await self.player.play_sfx_file(Path(target["audio_path"]), stop_existing=False)
-        return {"ok": True, "correct": False, "reply": reply, "game": self.animal_game.to_public_dict()}
-
-    async def reveal_animal_game_answer(self) -> dict[str, Any]:
-        target = self.animal_game.current_animal
-        if not (self.animal_game.active and target):
-            return {"ok": False, "reason": "no_active_question"}
-        await self.player.interrupt()
-        self.animal_game.last_revealed = target
-        self.animal_game.current_animal = None
-        reply = f"谜底揭晓啦，是{target['sound_word']}的{target['name']}！{target['fun_fact']}想继续玩可以说再来一个。"
-        self.animal_game.last_feedback = f"谜底是 {target['emoji']} {target['name']}（{target['sound_word']}）"
-        await self._emit_animal_game()
-        await self.speak(reply)
-        return {"ok": True, "revealed": target["id"], "reply": reply, "game": self.animal_game.to_public_dict()}
+            await self.speak(f"猜动物声音结束啦，刚才依次是{names_str}，都猜出来了吗？")
+            await self._set_state("IDLE")
+        except asyncio.CancelledError:
+            await self.player.interrupt()
+            raise
+        finally:
+            if self.animal_game.active:
+                self.animal_game.active = False
+                if self.animal_game.phase != "done":
+                    self.animal_game.phase = "idle"
+                await self._emit_animal_game()
 
     async def stop_animal_game(self) -> dict[str, Any]:
-        score = self.animal_game.score
-        was_active = self.animal_game.active
-        self.animal_game = AnimalGameSession()
-        await self._emit_animal_game()
-        if was_active:
-            await self.player.interrupt()
-            reply = f"好的，猜动物游戏先玩到这里，今天一共猜对了{score}个哦！"
-            await self.speak(reply)
-            return {"ok": True, "reply": reply, "game": self.animal_game.to_public_dict()}
+        await self._cancel_animal_game_task()
+        await self.player.interrupt()
+        await self._set_state("IDLE")
         return {"ok": True, "game": self.animal_game.to_public_dict()}
 
     # ------------------------------------------------------------------
@@ -446,7 +427,8 @@ class InteractionStateMachine:
         if pcm_float32.size < int(sample_rate * 0.15):
             return {"status": "ignored_too_short"}
 
-        # Stop any active speech/media immediately BEFORE waiting for _busy_lock
+        # Stop any active game sequence or speech/media immediately BEFORE waiting for _busy_lock
+        await self._cancel_animal_game_task()
         await self.player.interrupt()
 
         async with self._busy_lock:
@@ -467,6 +449,7 @@ class InteractionStateMachine:
         clean = text.strip()
         if not clean:
             return {"status": "empty"}
+        await self._cancel_animal_game_task()
         await self.player.interrupt()
         async with self._busy_lock:
             t0 = time.monotonic()
@@ -502,7 +485,6 @@ class InteractionStateMachine:
             role_name=self.config.companion.role_name,
             is_recording=(self.state == "RECORDING_CLIP"),
             animal_game_active=self.animal_game.active,
-            animal_game_awaiting=(self.animal_game.active and self.animal_game.current_animal is not None),
             match_animal_fn=self.sfx.match_animal,
             speaker_kind=speaker.kind,
         )
@@ -585,25 +567,12 @@ class InteractionStateMachine:
         kind = action.kind
         params = action.params
 
-        if kind == "start_animal_game" or kind == "animal_game_next":
+        if kind == "start_animal_game":
             res = await self.start_animal_game()
-            return {"route": "fast", "action": kind, **res}
-
-        if kind == "animal_game_replay":
-            res = await self.replay_animal_game_sound()
-            return {"route": "fast", "action": kind, **res}
-
-        if kind == "animal_game_reveal":
-            res = await self.reveal_animal_game_answer()
             return {"route": "fast", "action": kind, **res}
 
         if kind == "animal_game_stop":
             res = await self.stop_animal_game()
-            return {"route": "fast", "action": kind, **res}
-
-        if kind == "animal_game_guess":
-            animal = params["animal"]
-            res = await self.answer_animal_game(animal_id=animal["id"], guess_text=transcript)
             return {"route": "fast", "action": kind, **res}
 
         if kind == "play_animal_sfx":

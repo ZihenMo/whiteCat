@@ -1,4 +1,4 @@
-"""REST endpoints for authentic animal SFX playback and the Guess-the-Animal interactive game."""
+"""REST endpoints for authentic 6-8s animal SFX playback and the simple random 2-3 animal sequence."""
 
 from __future__ import annotations
 
@@ -12,13 +12,9 @@ from pydantic import BaseModel
 router = APIRouter(prefix="/api", tags=["sfx-game"])
 
 
-class GuessAnimalRequest(BaseModel):
-    animal_id: str | None = None
-    text: str | None = None
-
-
 class StartGameRequest(BaseModel):
-    animal_id: str | None = None
+    count: int | None = None  # None -> random 2 or 3
+    gap_sec: float = 5.0
 
 
 @router.get("/sfx/animals")
@@ -33,7 +29,7 @@ async def list_animal_sfx(request: Request) -> dict[str, Any]:
 
 
 @router.post("/sfx/animals/{animal_id}/play")
-async def play_animal_sfx(animal_id: str, request: Request, announce: bool = True) -> dict[str, Any]:
+async def play_animal_sfx(animal_id: str, request: Request, announce: bool = False) -> dict[str, Any]:
     rt = request.app.state.runtime
     animal = rt.sfx.get_animal(animal_id)
     if not animal:
@@ -67,29 +63,9 @@ async def start_animal_game(
     body: StartGameRequest | None = None,
 ) -> dict[str, Any]:
     rt = request.app.state.runtime
-    aid = body.animal_id if body else None
-    return await rt.state_machine.start_animal_game(animal_id=aid)
-
-
-@router.post("/game/animals/replay")
-async def replay_animal_game(request: Request) -> dict[str, Any]:
-    rt = request.app.state.runtime
-    return await rt.state_machine.replay_animal_game_sound()
-
-
-@router.post("/game/animals/guess")
-async def guess_animal_game(body: GuessAnimalRequest, request: Request) -> dict[str, Any]:
-    rt = request.app.state.runtime
-    return await rt.state_machine.answer_animal_game(
-        animal_id=body.animal_id,
-        guess_text=body.text or "",
-    )
-
-
-@router.post("/game/animals/reveal")
-async def reveal_animal_game(request: Request) -> dict[str, Any]:
-    rt = request.app.state.runtime
-    return await rt.state_machine.reveal_animal_game_answer()
+    count = body.count if body else None
+    gap = body.gap_sec if body else 5.0
+    return await rt.state_machine.start_animal_game(count=count, gap_sec=max(0.05, min(15.0, gap)))
 
 
 @router.post("/game/animals/stop")
