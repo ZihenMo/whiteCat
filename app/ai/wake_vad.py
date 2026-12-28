@@ -45,12 +45,33 @@ def build_kws_keywords_lines(wake_word: str, valid_tokens: set[str] | None = Non
     primary = build_kws_keywords_line(wake_word, valid_tokens)
     lines = [primary]
     cleaned = "".join(ch for ch in wake_word.strip() if "\u4e00" <= ch <= "\u9fff")
-    # If wake word is a doubled 2-char phrase like '白猫白猫', also allow '小白猫' as a friendly variant
+    # For a doubled 2-char wake word like '白猫白猫', also accept single '白猫' and '小白猫'.
     if len(cleaned) == 4 and cleaned[:2] == cleaned[2:]:
-        alt = build_kws_keywords_line(f"小{cleaned[:2]}", valid_tokens)
-        if alt not in lines:
-            lines.append(alt)
+        base = cleaned[:2]
+        for variant in (base, f"小{base}"):
+            line = build_kws_keywords_line(variant, valid_tokens)
+            if line not in lines:
+                lines.append(line)
     return lines
+
+
+def transcript_matches_wake_word(transcript: str, wake_word: str) -> bool:
+    """True when an ASR transcript contains the wake word or its doubled-phrase shorthand."""
+    import re
+
+    def _norm(value: str) -> str:
+        return re.sub(r"[\s，。！？、,.!?~～·]", "", value or "")
+
+    spoken = _norm(transcript)
+    target = _norm(wake_word)
+    if not spoken or not target:
+        return False
+    if target in spoken:
+        return True
+    if len(target) == 4 and target[:2] == target[2:]:
+        base = target[:2]
+        return base in spoken or f"小{base}" in spoken
+    return False
 
 
 def _load_valid_tokens(tokens_path: Path) -> set[str]:

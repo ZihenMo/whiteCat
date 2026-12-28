@@ -311,8 +311,8 @@ export function updateHomeViewInPlace(store) {
     if (orbLabel) orbLabel.textContent = "正在听你说...";
     if (orbSub) orbSub.textContent = "松开手指立即执行";
   } else if (isListening) {
-    if (orbIcon) orbIcon.textContent = "✨";
-    if (orbLabel) orbLabel.textContent = "已唤醒，请说";
+    if (orbIcon) orbIcon.textContent = "🗣️";
+    if (orbLabel) orbLabel.textContent = "正在听你说...";
     if (orbSub) orbSub.textContent = "说完停顿一下自动识别";
   } else if (isThinking) {
     if (orbIcon) orbIcon.textContent = "⏳";

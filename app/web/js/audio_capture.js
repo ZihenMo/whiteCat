@@ -66,13 +66,12 @@ export class MicStreamer {
 
     const mySession = ++this._sessionId;
 
-    const isStream = mode === "stream";
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        // Hands-free wake works much better at 1-2m distance without Safari's aggressive noise suppression
-        echoCancellation: !isStream,
-        noiseSuppression: !isStream,
+        // iOS Safari disables AGC when echoCancellation is off, leaving mic input too quiet for wake detection.
+        echoCancellation: true,
+        noiseSuppression: true,
         autoGainControl: true,
       },
       video: false,

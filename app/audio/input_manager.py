@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from app.ai.wake_vad import VadEngine, WakeWordEngine
+from app.ai.wake_vad import VadEngine, WakeWordEngine, transcript_matches_wake_word
 from app.audio.player import list_audio_devices
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -44,6 +44,9 @@ class AudioInputManager:
         self._stream_woken: dict[str, bool] = {}
         self._stream_woken_at: dict[str, float] = {}
         self._stream_chunk_count: dict[str, int] = {}
+        self._stream_peak_rms: dict[str, float] = {}
+        self._stream_asr_busy: set[str] = set()
+        self._active_stream_client: str | None = None
         self._local_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.local_mic_active: bool = False
@@ -85,20 +88,30 @@ class AudioInputManager:
     # ------------------------------------------------------------------
 
     def start_continuous_client(self, client_id: str) -> None:
+        self._active_stream_client = client_id
         self._stream_woken[client_id] = False
         self._stream_woken_at.pop(client_id, None)
         self._stream_chunk_count[client_id] = 0
+        self._stream_peak_rms[client_id] = 0.0
         self.kws.reset()
         self.vad.reset()
         logger.info("[STREAM] Continuous wake listening started for %s (kws_ready=%s)", client_id, self.kws.is_ready)
 
     def stop_continuous_client(self, client_id: str) -> None:
+        if self._active_stream_client == client_id:
+            self._active_stream_client = None
         self._stream_woken.pop(client_id, None)
         self._stream_woken_at.pop(client_id, None)
         self._stream_chunk_count.pop(client_id, None)
+        self._stream_peak_rms.pop(client_id, None)
+        self._stream_asr_busy.discard(client_id)
 
     async def feed_continuous_chunk(self, client_id: str, pcm_float32: np.ndarray) -> None:
         if pcm_float32.size == 0:
+            return
+        if self._active_stream_client is None:
+            self.start_continuous_client(client_id)
+        elif client_id != self._active_stream_client:
             return
 
         # 1. Recording mode captures raw audio directly regardless of KWS
@@ -114,31 +127,28 @@ class AudioInputManager:
 
         cnt = self._stream_chunk_count.get(client_id, 0) + 1
         self._stream_chunk_count[client_id] = cnt
+        rms = float(np.sqrt(np.mean(np.square(pcm_float32))))
+        peak = max(self._stream_peak_rms.get(client_id, 0.0), rms)
+        self._stream_peak_rms[client_id] = peak
         if cnt == 1 or cnt % 120 == 0:
-            rms = float(np.sqrt(np.mean(np.square(pcm_float32))))
-            logger.info("[STREAM][%s] chunks=%d rms=%.4f woken=%s", client_id, cnt, rms, self._stream_woken.get(client_id, False))
+            logger.info(
+                "[STREAM][%s] chunks=%d rms=%.4f peak=%.4f woken=%s",
+                client_id,
+                cnt,
+                rms,
+                peak,
+                self._stream_woken.get(client_id, False),
+            )
+            self._stream_peak_rms[client_id] = 0.0
 
         woken = self._stream_woken.get(client_id, False)
         if not woken:
             if self.kws.is_ready:
                 hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)
                 if hit:
-                    logger.info("[KWS][%s] WAKE DETECTED: %s", client_id, hit)
-                    self._stream_woken[client_id] = True
-                    self._stream_woken_at[client_id] = time.monotonic()
-                    self.vad.reset()
-                    await self.sm.player.interrupt()
-                    # Hold echo suppression during wake chime + 350ms tail so chime never triggers VAD!
-                    self.sm.is_speaking = True
-                    try:
-                        await self.sm.player.play_cue("wake")
-                    finally:
-                        self.sm.is_speaking = False
-                        self.sm._echo_unlock_at = time.monotonic() + 0.35
-                    self.vad.reset()
-                    await self.sm._emit("wake_detected", {"keyword": hit, "source": client_id})
-                    await self.sm._set_state("LISTENING", f"已唤醒：{hit}")
-                return
+                    await self._handle_wake_detected(client_id, hit)
+                    return
+            await self._try_asr_wake_fallback(client_id, pcm_float32)
             return
 
         # 3. Once woken, enforce a 10s listening timeout so it never stalls in LISTENING
@@ -163,6 +173,51 @@ class AudioInputManager:
             await self.sm.handle_audio_utterance(
                 segments[0], sample_rate=self.config.audio.sample_rate, source=client_id
             )
+
+    async def _handle_wake_detected(self, client_id: str, keyword: str, *, via: str = "kws") -> None:
+        logger.info("[WAKE][%s] DETECTED: %s (via=%s)", client_id, keyword, via)
+        self._stream_woken[client_id] = True
+        self.vad.reset()
+        await self.sm.player.interrupt()
+        await self.sm._emit("wake_detected", {"keyword": keyword, "source": client_id})
+        await self.sm._set_state("LISTENING", f"已唤醒：{keyword}")
+        # Suppress the wake chime's echo while still acknowledging wake immediately.
+        self.sm.is_speaking = True
+        try:
+            await self.sm.player.play_cue("wake")
+        except Exception as exc:
+            logger.warning("Wake cue playback failed: %s", exc)
+        finally:
+            self.sm.is_speaking = False
+            self.sm._echo_unlock_at = time.monotonic() + 0.35
+        self.vad.reset()
+        self._stream_woken_at[client_id] = time.monotonic()
+
+    async def _try_asr_wake_fallback(self, client_id: str, pcm_float32: np.ndarray) -> None:
+        """Fallback wake detection for far-field voices the lightweight KWS model misses."""
+        if self.sm.state not in ("IDLE", "LISTENING"):
+            return
+        if client_id in self._stream_asr_busy:
+            return
+        segments = self.vad.feed(pcm_float32)
+        if not segments:
+            return
+        self._stream_asr_busy.add(client_id)
+        try:
+            transcript = await self.sm.asr.transcribe(segments[0], self.config.audio.sample_rate)
+            matched = transcript_matches_wake_word(transcript, self.config.companion.wake_word)
+            logger.info(
+                "[WAKE-ASR][%s] transcript=%r matched=%s",
+                client_id,
+                transcript,
+                matched,
+            )
+            if matched:
+                await self._handle_wake_detected(client_id, self.config.companion.wake_word, via="asr")
+        except Exception as exc:
+            logger.debug("ASR wake fallback failed: %s", exc)
+        finally:
+            self._stream_asr_busy.discard(client_id)
 
     # ------------------------------------------------------------------
     # Optional PC Local 2.4G USB Microphone (Strictly skips Bluetooth HFP!)
