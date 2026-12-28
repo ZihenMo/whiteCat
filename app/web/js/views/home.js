@@ -1,7 +1,7 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229e";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229e";
+import { apiFetch } from "/static/js/api.js?v=20261230a";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
 
 let _ctxRef = null;
 let _windowReleaseBound = false;
@@ -86,6 +86,8 @@ export function mountHomeView(container, ctx) {
           </button>
         </div>
       </div>
+
+      <div id="memory-strip" class="memory-strip" hidden></div>
 
       ${
         !micOk
@@ -359,6 +361,29 @@ export function updateHomeViewInPlace(store) {
     if (orbIcon) orbIcon.textContent = "🎙️";
     if (orbLabel) orbLabel.textContent = "按住说话";
     if (orbSub) orbSub.textContent = "按住说话，松开发送";
+  }
+
+  const strip = document.getElementById("memory-strip");
+  if (strip) {
+    const wm = store.workingMemory || {};
+    const bits = [];
+    const suspended = wm.suspended_media;
+    if (suspended && suspended.current_track && suspended.current_track.title) {
+      bits.push(`已暂停《${suspended.current_track.title}》· 说“继续播放刚才的音乐”`);
+    }
+    const pending = wm.pending_action;
+    if (pending && pending.title) {
+      bits.push(`找到《${pending.title}》· 说“放吧”播放`);
+    }
+    const queuedCount = Array.isArray(wm.queued_turns) ? wm.queued_turns.length : 0;
+    if (queuedCount > 0) bits.push(`排队 ${queuedCount} 句`);
+    const tasks = wm.background_tasks || {};
+    const running = Object.values(tasks).filter((task) => task && task.status === "running").length;
+    if (running > 0) bits.push(`后台找歌中 ${running}`);
+    const notes = Array.isArray(wm.notifications) ? wm.notifications : [];
+    if (notes.length && notes[notes.length - 1].text) bits.push(notes[notes.length - 1].text);
+    strip.hidden = bits.length === 0;
+    strip.textContent = bits.join(" · ");
   }
 
   if (_volumeGesture?.active) return;

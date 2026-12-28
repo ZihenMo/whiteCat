@@ -1125,6 +1125,23 @@ textarea {
   box-shadow: none;
 }
 
+.memory-strip {
+  max-width: min(560px, 92vw);
+  margin: 0 auto 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 141, 90, 0.22);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-soft, #6b6257);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.memory-strip[hidden] {
+  display: none;
+}
+
 .orb-layout {
   position: relative;
   display: flex;

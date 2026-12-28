@@ -7,6 +7,8 @@ import logging
 import random
 import re
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -15,13 +17,22 @@ import numpy as np
 
 from app.ai.agent_tools import fetch_weather, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
-from app.ai.fast_router import FastAction, route_fast_path
+from app.ai.fast_router import FastAction, action_priority, route_fast_path
 from app.ai.llm import LMStudioClient
 from app.ai.speaker_age import SpeakerProfile, classify_speaker, estimate_median_f0_hz
 from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
 from app.audio.chimes import apply_cosine_fades, generate_cue
+from app.audio.echo_gate import looks_like_self_echo
 from app.audio.player import AudioPlayer, _resample_linear
+from app.audio.work_queue import (
+    PRIORITY_CONTROL,
+    PRIORITY_DIALOGUE,
+    PRIORITY_NOTIFICATION,
+    BackgroundTaskRecord,
+    PriorityTurnGate,
+    WorkingMemory,
+)
 from app.config import AppConfig
 from app.db.models import Repository
 from app.media.fetcher import BilibiliFetcher
@@ -96,7 +107,18 @@ class InteractionStateMachine:
         self.state: str = "IDLE"  # IDLE | LISTENING | THINKING | SPEAKING | PLAYING_MEDIA | RECORDING_CLIP
         self.is_speaking: bool = False
         self._echo_unlock_at: float = 0.0
-        self._busy_lock = asyncio.Lock()
+        self._gate = PriorityTurnGate()
+        self._active_turn_task: asyncio.Task[Any] | None = None
+        self._pending_entries: list[dict[str, Any]] = []
+        self._pending_seq: int = 0
+        ttl = float(getattr(config.audio, "working_memory_ttl_sec", 900))
+        self.memory = WorkingMemory(
+            media_ttl_sec=ttl,
+            pending_ttl_sec=min(600.0, ttl),
+        )
+        self._background_tasks: dict[str, asyncio.Task[None]] = {}
+        self._notification_tasks: set[asyncio.Task[None]] = set()
+        self._recent_tts: deque[dict[str, Any]] = deque(maxlen=6)
         self.animal_game = AnimalGameSession()
         self._animal_game_task: asyncio.Task[None] | None = None
 
@@ -134,6 +156,96 @@ class InteractionStateMachine:
             except Exception as exc:
                 logger.debug("StateMachine emit failed: %s", exc)
 
+    def get_working_memory_state(self) -> dict[str, Any]:
+        return self.memory.to_public_dict()
+
+    def _register_tts_text(self, text: str) -> dict[str, Any] | None:
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        now = time.monotonic()
+        cutoff = now - 30.0
+        while self._recent_tts and self._recent_tts[0]["started"] < cutoff and self._recent_tts[0]["ended"]:
+            self._recent_tts.popleft()
+        entry = {"text": clean, "started": now, "ended": 0.0}
+        self._recent_tts.append(entry)
+        return entry
+
+    def _finish_tts_text(self, entry: dict[str, Any] | None) -> None:
+        if entry is not None:
+            entry["ended"] = time.monotonic()
+
+    def _is_self_echo_transcript(self, transcript: str) -> bool:
+        if not transcript.strip():
+            return False
+        now = time.monotonic()
+        for entry in reversed(self._recent_tts):
+            ended = float(entry.get("ended") or 0.0)
+            if ended and now - ended > 2.5:
+                continue
+            if looks_like_self_echo(transcript, str(entry.get("text") or "")):
+                return True
+        return False
+
+    async def shutdown(self) -> None:
+        tasks: list[asyncio.Task[Any]] = [
+            *self._background_tasks.values(),
+            *self._notification_tasks,
+        ]
+        if self._animal_game_task is not None:
+            tasks.append(self._animal_game_task)
+        for task in tasks:
+            if task is not None and not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _set_duck_level(self, level: float, reason: str = "") -> None:
+        setter = getattr(self.player, "set_duck", None)
+        if not callable(setter):
+            return
+        try:
+            applied = float(setter(level))
+        except Exception:
+            return
+        snap = getattr(self.player, "snapshot", None)
+        await self._emit(
+            "media_ducked",
+            {
+                "duck": round(applied, 2),
+                "reason": reason,
+                "status": str(getattr(snap, "status", "") or ""),
+            },
+        )
+
+    async def _ensure_music_suspended(self) -> None:
+        snap = getattr(self.player, "snapshot", None)
+        if snap is None:
+            return
+        if getattr(snap, "status", "") not in ("playing", "paused"):
+            return
+        if not getattr(snap, "current_track", None):
+            return
+        suspender = getattr(self.player, "suspend_media", None)
+        if not callable(suspender):
+            return
+        try:
+            media = await suspender()
+        except Exception:
+            return
+        if media:
+            self.memory.set_suspended_media(media)
+            await self._emit("media_suspended", dict(media))
+
+    def _player_suspended_media(self) -> dict[str, Any] | None:
+        getter = getattr(self.player, "get_suspended_media", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
     async def _on_listen_finished(self, track: dict[str, Any], mode: str, listened_sec: float) -> None:
         res = await self.repo.record_play_log(
             track_id=int(track["id"]),
@@ -160,11 +272,15 @@ class InteractionStateMachine:
             return 0.0
         if stop_existing_media:
             await self.player.interrupt()
+        else:
+            await self._ensure_music_suspended()
+        await self._set_duck_level(1.0, "speech")
 
         self.is_speaking = True
         self.player._active_stop.clear()
         await self._set_state("SPEAKING", clean)
         await self._emit("baimao_reply", {"text": clean})
+        tts_entry = self._register_tts_text(clean)
         try:
             stream_fn = getattr(self.tts, "stream_synthesize", None)
             checker = getattr(self.tts, "can_stream", None)
@@ -184,6 +300,7 @@ class InteractionStateMachine:
             pcm, sr = await self.tts.synthesize(clean, speed=speed, poetic=poetic)
             return await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
         finally:
+            self._finish_tts_text(tts_entry)
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + (self.config.audio.echo_cooldown_ms / 1000.0)
             if self.state == "SPEAKING":
@@ -236,8 +353,10 @@ class InteractionStateMachine:
             self.player._media_stop.clear()
         self.is_speaking = True
         await self._set_state("SPEAKING", f"朗诵：{title}")
+        resume_sec = max(0.0, float(track.get("_resume_position_sec") or 0.0))
+        tts_entry = self._register_tts_text(display_text)
         try:
-            # 1. Fast path: instant 0ms playback on disk cache hit!
+            # 1. Fast path: instant 0ms playback on disk cache hit (with breakpoint seek)!
             if cache_wav.exists() and cache_wav.stat().st_size > 1000:
                 await self._emit("baimao_reply", {"text": display_text})
                 with wave.open(str(cache_wav), "rb") as wf:
@@ -246,13 +365,89 @@ class InteractionStateMachine:
                     full_pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                 if self.player._media_stop.is_set():
                     return 0.0
-                return await self.player.play_tts_pcm(full_pcm, sr, stop_existing_media=False)
+                total_sec = full_pcm.size / float(sr)
+                self.player.snapshot.duration_sec = total_sec
+                start_sample = min(full_pcm.size, max(0, int(round(resume_sec * sr))))
+                if start_sample >= full_pcm.size:
+                    return 0.0
+                play_pcm = full_pcm[start_sample:]
+                if resume_sec > 0.05:
+                    await self.player._emit_state()
+                return await self.player.play_tts_pcm(
+                    play_pcm,
+                    sr,
+                    stop_existing_media=False,
+                    track_position=True,
+                    position_base_sec=start_sample / float(sr),
+                )
 
             # 2. Cache miss (e.g. newly switched voice): play start chime immediately & pipeline couplets!
-            await self._emit("baimao_reply", {"text": f"正在用当前音色准备《{title}》… {display_text}"})
             couplets = self._split_poem_couplets(intro, lyrics)
             stages: list[tuple[str, float, bool]] = [(c, poem_speed, True) for c in couplets]
             stages.append((outro_text, 1.0, False))
+
+            if resume_sec > 0.05:
+                # Rare uncached-resume path: build the full stitched poem once, then seek.
+                await self._emit("baimao_reply", {"text": f"继续朗诵《{title}》… {display_text}"})
+                stage_pcms: list[np.ndarray] = []
+                sr = 24000
+                for idx, (stage_text, stage_speed, stage_poetic) in enumerate(stages):
+                    seg_pcm, seg_sr = await self.tts.synthesize(
+                        stage_text, speed=stage_speed, poetic=stage_poetic
+                    )
+                    if idx == 0:
+                        sr = seg_sr
+                    elif seg_sr != sr:
+                        seg_pcm = _resample_linear(seg_pcm, seg_sr, sr)
+                    stage_pcms.append(seg_pcm)
+                verse_pcms = stage_pcms[:-1]
+                outro_pcm = stage_pcms[-1] if stage_pcms else np.zeros(0, dtype=np.float32)
+                start_cue, sc_sr = generate_cue("poem_start", sample_rate=sr)
+                end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
+                if sc_sr != sr:
+                    start_cue = _resample_linear(start_cue, sc_sr, sr)
+                    end_cue = _resample_linear(end_cue, ec_sr, sr)
+                interleaved: list[np.ndarray] = []
+                for v_i, v_pcm in enumerate(verse_pcms):
+                    interleaved.append(v_pcm)
+                    if v_i < len(verse_pcms) - 1:
+                        interleaved.append(np.zeros(int(sr * 0.22), dtype=np.float32))
+                segments = [
+                    start_cue,
+                    np.zeros(int(sr * 0.20), dtype=np.float32),
+                    *interleaved,
+                    np.zeros(int(sr * 0.45), dtype=np.float32),
+                    end_cue,
+                ]
+                if outro_pcm.size > 0:
+                    segments.extend(
+                        [np.zeros(int(sr * 0.25), dtype=np.float32), outro_pcm]
+                    )
+                full_pcm = apply_cosine_fades(
+                    np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
+                )
+                if full_pcm.size > sr:
+                    pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+                    with wave.open(str(cache_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(pcm_i16.tobytes())
+                total_sec = full_pcm.size / float(sr)
+                self.player.snapshot.duration_sec = total_sec
+                start_sample = min(full_pcm.size, max(0, int(round(resume_sec * sr))))
+                if start_sample >= full_pcm.size:
+                    return 0.0
+                await self._emit("baimao_reply", {"text": display_text})
+                return await self.player.play_tts_pcm(
+                    full_pcm[start_sample:],
+                    sr,
+                    stop_existing_media=False,
+                    track_position=True,
+                    position_base_sec=start_sample / float(sr),
+                )
+
+            await self._emit("baimao_reply", {"text": f"正在用当前音色准备《{title}》… {display_text}"})
 
             # Kick off Stage 0 synthesis right away while playing the warm poem_start chime
             next_task: asyncio.Task[tuple[np.ndarray, int]] | None = asyncio.create_task(
@@ -261,6 +456,7 @@ class InteractionStateMachine:
             start_cue_24k, cue_sr = generate_cue("poem_start", sample_rate=24000)
             total_dur = 0.0
             sr = 24000
+            track_pos = 0.0
             verse_pcms: list[np.ndarray] = []
             outro_pcm = np.zeros(0, dtype=np.float32)
             completed_all = True
@@ -276,6 +472,12 @@ class InteractionStateMachine:
                         stop_existing_media=False,
                         lead_in_ms=380.0,
                         tail_ms=0.0,
+                        track_position=True,
+                        position_base_sec=track_pos,
+                    )
+                    track_pos += cue_with_gap.size / float(cue_sr)
+                    self.player.snapshot.duration_sec = max(
+                        self.player.snapshot.duration_sec, track_pos
                     )
 
                 for idx, (_, _, is_poetic) in enumerate(stages):
@@ -317,12 +519,32 @@ class InteractionStateMachine:
                         else:
                             play_seg = np.concatenate([pcm, np.zeros(int(sr * 0.22), dtype=np.float32)])
                         total_dur += await self.player.play_tts_pcm(
-                            play_seg, sr, stop_existing_media=False, lead_in_ms=0.0, tail_ms=0.0
+                            play_seg,
+                            sr,
+                            stop_existing_media=False,
+                            lead_in_ms=0.0,
+                            tail_ms=0.0,
+                            track_position=True,
+                            position_base_sec=track_pos,
+                        )
+                        track_pos += play_seg.size / float(sr)
+                        self.player.snapshot.duration_sec = max(
+                            self.player.snapshot.duration_sec, track_pos
                         )
                     else:
                         outro_pcm = pcm
                         total_dur += await self.player.play_tts_pcm(
-                            pcm, sr, stop_existing_media=False, lead_in_ms=0.0, tail_ms=220.0
+                            pcm,
+                            sr,
+                            stop_existing_media=False,
+                            lead_in_ms=0.0,
+                            tail_ms=220.0,
+                            track_position=True,
+                            position_base_sec=track_pos,
+                        )
+                        track_pos += pcm.size / float(sr)
+                        self.player.snapshot.duration_sec = max(
+                            self.player.snapshot.duration_sec, track_pos
                         )
 
                     if self.player._media_stop.is_set():
@@ -366,6 +588,7 @@ class InteractionStateMachine:
 
             return total_dur
         finally:
+            self._finish_tts_text(tts_entry)
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + max(0.50, self.config.audio.echo_cooldown_ms / 1000.0)
             if self.state == "SPEAKING":
@@ -591,6 +814,17 @@ class InteractionStateMachine:
     # Unified Utterance / Command Handling
     # ------------------------------------------------------------------
 
+    async def _set_idle_if_free(self) -> None:
+        if self.is_speaking:
+            return
+        snap = getattr(self.player, "snapshot", None)
+        if getattr(snap, "status", "") in ("playing", "speaking"):
+            return
+        active = self._active_turn_task
+        if active is not None and not active.done() and active is not asyncio.current_task():
+            return
+        await self._set_state("IDLE")
+
     async def handle_audio_utterance(
         self,
         pcm_float32: np.ndarray,
@@ -598,9 +832,9 @@ class InteractionStateMachine:
         sample_rate: int = 16000,
         source: str = "ptt",
     ) -> dict[str, Any]:
-        """Interrupt previous audio, transcribe utterance, and route via Fast-Path -> LLM."""
+        """Transcribe immediately (full-duplex), then queue/execute via priority gate."""
         if pcm_float32.size < int(sample_rate * 0.15):
-            await self._set_state("IDLE")
+            await self._set_idle_if_free()
             return {"status": "ignored_too_short"}
         rms = float(np.sqrt(np.mean(np.square(pcm_float32))))
         peak = float(np.max(np.abs(pcm_float32)))
@@ -608,56 +842,51 @@ class InteractionStateMachine:
             logger.info(
                 "[ASR][%s] ignored silent audio rms=%.4f peak=%.4f", source, rms, peak
             )
-            await self._set_state("IDLE")
+            await self._set_idle_if_free()
             return {"status": "ignored_silence"}
 
-        # Stop any active game sequence or speech/media immediately BEFORE waiting for _busy_lock
-        await self._set_state("THINKING", "已收到，正在听...")
-        await self._cancel_animal_game_task()
-        await self.player.interrupt()
-
-        async with self._busy_lock:
-            t0 = time.monotonic()
-            transcript = await self.asr.transcribe(pcm_float32, sample_rate)
-            logger.info("[ASR][%s] transcript=%r (%.0fms)", source, transcript, (time.monotonic() - t0) * 1000)
-            cleaned_tr = clean_text(transcript)
-            if not cleaned_tr or cleaned_tr in _FILLER_NOISE_SET:
-                logger.info("[ASR][%s] ignored empty/filler transcript=%r", source, transcript)
-                await self._set_state("IDLE")
+        t0 = time.monotonic()
+        transcript = await self.asr.transcribe(pcm_float32, sample_rate)
+        logger.info("[ASR][%s] transcript=%r (%.0fms)", source, transcript, (time.monotonic() - t0) * 1000)
+        cleaned_tr = clean_text(transcript)
+        if not cleaned_tr or cleaned_tr in _FILLER_NOISE_SET:
+            logger.info("[ASR][%s] ignored empty/filler transcript=%r", source, transcript)
+            await self._set_idle_if_free()
+            return {"status": "ignored_filler"}
+        if len(cleaned_tr) == 1:
+            _, voiced_frames = estimate_median_f0_hz(pcm_float32, sample_rate)
+            if voiced_frames < 3:
+                logger.info(
+                    "[ASR][%s] ignored unvoiced single-char transcript=%r voiced_frames=%d",
+                    source,
+                    transcript,
+                    voiced_frames,
+                )
+                await self._set_idle_if_free()
                 return {"status": "ignored_filler"}
-            if len(cleaned_tr) == 1:
-                _, voiced_frames = estimate_median_f0_hz(pcm_float32, sample_rate)
-                if voiced_frames < 3:
-                    logger.info(
-                        "[ASR][%s] ignored unvoiced single-char transcript=%r voiced_frames=%d",
-                        source,
-                        transcript,
-                        voiced_frames,
-                    )
-                    await self._set_state("IDLE")
-                    return {"status": "ignored_filler"}
-            await self._emit("asr_transcript", {"text": transcript, "source": source})
-            return await self._dispatch_transcript(
-                transcript, raw_pcm=pcm_float32, sample_rate=sample_rate, source=source, started_at=t0
-            )
+        if source != "text" and self._is_self_echo_transcript(transcript):
+            logger.info("[ASR][%s] ignored self-echo transcript=%r", source, transcript)
+            await self._emit("echo_filtered", {"text": transcript, "source": source})
+            await self._set_idle_if_free()
+            return {"status": "ignored_self_echo"}
+        await self._emit("asr_transcript", {"text": transcript, "source": source})
+        return await self._handle_transcript(
+            transcript, raw_pcm=pcm_float32, sample_rate=sample_rate, source=source, started_at=t0
+        )
 
     async def handle_text_command(self, text: str) -> dict[str, Any]:
-        """Interrupt previous audio and handle a text command directly."""
+        """Handle a text command through the same priority queue without truncating unrelated media."""
         clean = text.strip()
         if not clean:
             return {"status": "empty"}
-        await self._set_state("THINKING", "已收到，正在听...")
-        await self._cancel_animal_game_task()
-        await self.player.interrupt()
-        async with self._busy_lock:
-            t0 = time.monotonic()
-            logger.info("[TEXT] transcript=%r", clean)
-            await self._emit("asr_transcript", {"text": clean, "source": "text"})
-            return await self._dispatch_transcript(
-                clean, raw_pcm=None, sample_rate=self.config.audio.sample_rate, source="text", started_at=t0
-            )
+        t0 = time.monotonic()
+        logger.info("[TEXT] transcript=%r", clean)
+        await self._emit("asr_transcript", {"text": clean, "source": "text"})
+        return await self._handle_transcript(
+            clean, raw_pcm=None, sample_rate=self.config.audio.sample_rate, source="text", started_at=t0
+        )
 
-    async def _dispatch_transcript(
+    async def _handle_transcript(
         self,
         transcript: str,
         *,
@@ -675,7 +904,6 @@ class InteractionStateMachine:
             speaker.voiced_frames,
             speaker.reason,
         )
-
         fast = route_fast_path(
             transcript,
             tracks,
@@ -684,24 +912,148 @@ class InteractionStateMachine:
             animal_game_active=self.animal_game.active,
             match_animal_fn=self.sfx.match_animal,
             speaker_kind=speaker.kind,
+            has_pending_action=bool(self.memory.get_pending_action()),
+            has_suspended_media=bool(
+                self.memory.get_suspended_media() or self._player_suspended_media()
+            ),
         )
+        plan = {
+            "transcript": transcript,
+            "raw_pcm": raw_pcm,
+            "sample_rate": sample_rate,
+            "source": source,
+            "started_at": started_at,
+            "speaker": speaker,
+            "fast": fast,
+        }
+        priority = action_priority(fast) if fast is not None else PRIORITY_DIALOGUE
+        return await self._run_gated_turn(plan, priority)
+
+    def _publish_queue(self) -> None:
+        ordered = sorted(self._pending_entries, key=lambda item: (item["priority"], item["id"]))
+        self.memory.set_pending_turns(ordered)
+
+    async def _preempt_active_turn(self) -> None:
+        snap = getattr(self.player, "snapshot", None)
+        status = str(getattr(snap, "status", "") or "")
+        if self.is_speaking or status == "speaking":
+            try:
+                await self.player.interrupt()
+            except Exception:
+                pass
+        try:
+            await self._cancel_animal_game_task()
+        except Exception:
+            pass
+        task = self._active_turn_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.sleep(0)
+
+    async def _run_gated_turn(self, plan: dict[str, Any], priority: int) -> dict[str, Any]:
+        if priority == PRIORITY_CONTROL:
+            await self._preempt_active_turn()
+        entry: dict[str, Any] | None = None
+        needs_wait = self._gate.locked or self._gate.pending_count > 0
+        if needs_wait:
+            self._pending_seq += 1
+            entry = {
+                "id": self._pending_seq,
+                "priority": int(priority),
+                "transcript": plan["transcript"],
+                "source": plan["source"],
+                "created_at": time.monotonic(),
+            }
+            self._pending_entries.append(entry)
+            self._publish_queue()
+            await self._emit(
+                "task_queued",
+                {
+                    "id": entry["id"],
+                    "priority": entry["priority"],
+                    "transcript": entry["transcript"],
+                    "pending": len(self._pending_entries),
+                },
+            )
+        try:
+            await self._gate.acquire(priority)
+        except asyncio.CancelledError:
+            if entry is not None:
+                self._pending_entries = [e for e in self._pending_entries if e["id"] != entry["id"]]
+                self._publish_queue()
+            raise
+        if entry is not None:
+            self._pending_entries = [e for e in self._pending_entries if e["id"] != entry["id"]]
+            self._publish_queue()
+            await self._emit(
+                "task_started",
+                {
+                    "id": entry["id"],
+                    "priority": entry["priority"],
+                    "transcript": entry["transcript"],
+                    "pending": len(self._pending_entries),
+                },
+            )
+        task = asyncio.current_task()
+        self._active_turn_task = task
+        try:
+            if priority > PRIORITY_CONTROL:
+                await self._duck_for_barge_in()
+            return await self._dispatch_plan(plan)
+        finally:
+            if self._active_turn_task is task:
+                self._active_turn_task = None
+            await self._gate.release()
+            await self._set_duck_level(1.0, "turn_done")
+
+    async def _duck_for_barge_in(self) -> None:
+        snap = getattr(self.player, "snapshot", None)
+        status = str(getattr(snap, "status", "") or "")
+        if status == "playing":
+            ratio = float(getattr(self.config.audio, "activation_duck_ratio", 0.28))
+        elif status == "speaking":
+            ratio = float(getattr(self.config.audio, "barge_in_duck_ratio", 0.35))
+        else:
+            return
+        await self._set_duck_level(ratio, "barge_in")
+
+    async def _dispatch_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
+        transcript: str = plan["transcript"]
+        raw_pcm: np.ndarray | None = plan["raw_pcm"]
+        sample_rate: int = plan["sample_rate"]
+        source: str = plan["source"]
+        started_at: float = plan["started_at"]
+        speaker: SpeakerProfile = plan["speaker"]
+        fast: FastAction | None = plan["fast"]
+
         if fast is not None:
-            res = await self._execute_fast_action(fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate)
+            res = await self._execute_fast_action(
+                fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
+            )
             res.setdefault("conversation_continue", self._should_continue_conversation(res))
             latency_ms = int((time.monotonic() - started_at) * 1000)
-            logger.info("[ROUTE=fast] action=%s speaker=%s latency=%dms", fast.kind, speaker.kind, latency_ms)
+            logger.info(
+                "[ROUTE=fast] action=%s speaker=%s latency=%dms",
+                fast.kind,
+                speaker.kind,
+                latency_ms,
+            )
+            reply_text = str(
+                res.get("reply") or res.get("title") or res.get("action") or ""
+            )
             await self.repo.log_dialogue(
                 source=f"{source}:{speaker.kind}",
                 speaker_kind=speaker.kind,
                 transcript=transcript,
                 route=f"fast:{fast.kind}",
-                reply_text=str(res.get("reply") or res.get("title") or res.get("action") or ""),
+                reply_text=reply_text,
                 latency_ms=latency_ms,
                 meta={"action": fast.kind},
             )
+            self.memory.remember_turn(transcript, reply_text, source=source)
             return res
 
-        # Pass acoustic speaker identity to Qwen4-35B-A3b for accurate adult/toddler tone & ASR typo correction
+        await self._set_state("THINKING", "已收到，正在听...")
         if speaker.is_adult:
             f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
             speaker_hint = f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"
@@ -780,6 +1132,7 @@ class InteractionStateMachine:
                 "source": source,
             },
         )
+        self.memory.remember_turn(transcript, llm_resp.reply_text, source=source)
         tool_results = [
             {"tool": c.name, "arguments": c.arguments, "result": c.result}
             for c in llm_resp.tool_calls
@@ -815,7 +1168,7 @@ class InteractionStateMachine:
             return False
         if self.state in ("PLAYING_MEDIA", "RECORDING_CLIP"):
             return False
-        if self.player.snapshot.status == "playing":
+        if self.player.snapshot.status in ("playing", "paused"):
             return False
         tools = result.get("tools") or []
         for tool in tools:
@@ -900,10 +1253,33 @@ class InteractionStateMachine:
                 await self.speak(reply)
             return {"route": "fast", "action": kind, "reply": reply}
 
+        if kind == "confirm_pending_action":
+            return await self._confirm_pending_action()
+
+        if kind == "cancel_pending_action":
+            self.memory.clear_pending_action()
+            await self._emit("working_memory", self.memory.to_public_dict())
+            reply = "好的，先不放了。"
+            await self.speak(reply)
+            return {
+                "route": "fast",
+                "action": kind,
+                "reply": reply,
+                "cancelled": True,
+            }
+
+        if kind == "resume_suspended_media":
+            return await self._resume_suspended_media_action()
+
         if kind == "playback_control":
             act = params["action"]
+            await self._set_duck_level(1.0, "playback_control")
             await self._apply_playback_control(act)
-            await self._set_state("PLAYING_MEDIA" if self.player.snapshot.status == "playing" else "IDLE")
+            await self._set_state(
+                "PLAYING_MEDIA"
+                if self.player.snapshot.status in ("playing", "paused")
+                else "IDLE"
+            )
             return {"route": "fast", "action": f"playback:{act}"}
 
         if kind == "play_weekly":
@@ -912,6 +1288,9 @@ class InteractionStateMachine:
                 await self.speak("本周主听清单还是空的，请先在磨耳朵页面添加几首古诗或儿歌吧。")
                 return {"route": "fast", "action": kind, "count": 0}
             await self.speak(f"好的，开始播放本周磨耳朵清单，第一首是{weekly[0]['title']}。")
+            self.memory.clear_pending_action()
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
             await self.player.play_queue(weekly, start_index=0)
             await self._set_state("PLAYING_MEDIA")
             return {"route": "fast", "action": kind, "count": len(weekly)}
@@ -919,8 +1298,12 @@ class InteractionStateMachine:
         if kind == "play_track":
             track = params["track"]
             prefer = params.get("prefer_mode", "auto")
+            self.memory.clear_pending_action()
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
             await self.player.play_single(track, prefer_mode=prefer)
             await self._set_state("PLAYING_MEDIA")
+            await self._emit("working_memory", self.memory.to_public_dict())
             return {"route": "fast", "action": kind, "track_id": track["id"], "title": track["title"]}
 
         if kind == "search_online":
@@ -934,6 +1317,9 @@ class InteractionStateMachine:
             child = self.config.companion.child_name
             praise = f"哇，{child}会念{track['title']}啦，真棒！"
             await self.speak(praise)
+            self.memory.clear_pending_action()
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
             await self.player.play_single(track, prefer_mode="auto")
             await self._set_state("PLAYING_MEDIA")
             return {
@@ -975,37 +1361,242 @@ class InteractionStateMachine:
         await self._emit("moment_captured", moment)
         return moment
 
-    async def _search_and_play_online(self, query: str, *, category: str = "song") -> dict[str, Any]:
+    async def _clear_suspended_memory(self) -> None:
+        self.memory.clear_suspended_media()
+        restore = getattr(self.player, "restore_suspended_media", None)
+        if callable(restore):
+            try:
+                restore(None)
+            except Exception:
+                pass
+
+    async def _confirm_pending_action(self) -> dict[str, Any]:
+        pending = self.memory.get_pending_action()
+        self.memory.clear_pending_action()
+        await self._emit("working_memory", self.memory.to_public_dict())
+        if not pending:
+            await self._set_state("IDLE")
+            return {"route": "fast", "action": "confirm_pending_action", "ok": False}
+        if pending.get("kind") == "play_track":
+            track = pending.get("track") or {}
+            if not track:
+                await self._set_state("IDLE")
+                return {"route": "fast", "action": "confirm_pending_action", "ok": False}
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
+            prefer = str(pending.get("prefer_mode") or "auto")
+            await self.player.play_single(track, prefer_mode=prefer)
+            await self._set_state("PLAYING_MEDIA")
+            return {
+                "route": "fast",
+                "action": "confirm_pending_action",
+                "ok": True,
+                "track_id": track.get("id"),
+                "title": track.get("title", ""),
+                "track": track,
+            }
+        await self._set_state("IDLE")
+        return {"route": "fast", "action": "confirm_pending_action", "ok": False}
+
+    async def _resume_suspended_media_action(self) -> dict[str, Any]:
+        media = self.memory.get_suspended_media()
+        player_media = self._player_suspended_media()
+        restore = getattr(self.player, "restore_suspended_media", None)
+        if not player_media and media and callable(restore):
+            try:
+                restore(media)
+            except Exception:
+                pass
+        resume = getattr(self.player, "resume_suspended", None)
+        res = None
+        if callable(resume):
+            try:
+                res = await resume()
+            except Exception:
+                res = None
+        if not res:
+            await self.speak("刚才没有暂停的音乐哦。")
+            return {
+                "route": "fast",
+                "action": "resume_suspended_media",
+                "ok": False,
+                "reply": "刚才没有暂停的音乐哦。",
+            }
+        self.memory.clear_suspended_media()
+        await self._set_duck_level(1.0, "resume_media")
+        await self._emit("working_memory", self.memory.to_public_dict())
+        await self._set_state("PLAYING_MEDIA")
+        track = res.get("track") or {}
+        return {
+            "route": "fast",
+            "action": "resume_suspended_media",
+            "ok": True,
+            "resumed": True,
+            "track_id": track.get("id"),
+            "title": track.get("title", ""),
+            "position_sec": res.get("position_sec", 0.0),
+            "track": track,
+        }
+
+    async def _search_and_play_online(
+        self,
+        query: str,
+        *,
+        category: str = "song",
+        announce: bool = True,
+    ) -> dict[str, Any]:
         if not self.config.media.enable_bilibili_search:
             await self.speak(f"本地曲库还没有{query}，可以先上传进来哦。")
             return {"route": "fast", "action": "search_disabled", "query": query}
 
-        await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
+        task_id = self._start_background_search(query, category=category)
+        if announce:
+            await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
+        return {
+            "route": "fast",
+            "action": "search_queued",
+            "query": query,
+            "task_id": task_id,
+        }
+
+    def _start_background_search(self, query: str, *, category: str = "song") -> str:
+        task_id = f"search_{uuid.uuid4().hex[:8]}"
+        record = BackgroundTaskRecord(id=task_id, label=f"找{query}")
+        self.memory.background_tasks[task_id] = record
+        task = asyncio.create_task(
+            self._run_background_search(task_id, query, category),
+            name=f"baimao-bg-{task_id}",
+        )
+        self._background_tasks[task_id] = task
+        task.add_done_callback(lambda _t, tid=task_id: self._background_tasks.pop(tid, None))
+        asyncio.create_task(self._emit("background_task", record.to_dict()))
+        return task_id
+
+    async def _run_background_search(self, task_id: str, query: str, category: str) -> None:
+        record = self.memory.background_tasks.get(task_id)
+        if record is None:
+            return
         try:
             track = await self.fetcher.search_and_cache(query, category=category)
-            if track is None:
-                await self.speak(f"没有找到适合播放的{query}，我们换一首试试吧。")
-                return {"route": "fast", "action": "search_not_found", "query": query}
-            await self.player.play_single(track, prefer_mode="audio")
-            await self._set_state("PLAYING_MEDIA")
-            return {"route": "fast", "action": "search_cached_and_played", "track": track}
+        except asyncio.CancelledError:
+            record.status = "cancelled"
+            record.finished_at = time.monotonic()
+            raise
         except Exception as exc:
             logger.warning("Online fetch failed for '%s': %s", query, exc)
-            await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
-            return {"route": "fast", "action": "search_error", "error": str(exc)}
+            record.status = "failed"
+            record.finished_at = time.monotonic()
+            record.error = str(exc)
+            notification = {
+                "kind": "search_error",
+                "task_id": task_id,
+                "label": record.label,
+                "text": f"网络有点卡顿，待会儿再帮你找{query}吧。",
+            }
+            self.memory.add_notification(notification)
+            await self._emit("background_task", record.to_dict())
+            await self._emit("task_notification", notification)
+            await self._emit("working_memory", self.memory.to_public_dict())
+            self._schedule_notification_speech(notification["text"])
+            return
+
+        record.finished_at = time.monotonic()
+        if track is None:
+            record.status = "failed"
+            record.error = "not_found"
+            notification = {
+                "kind": "search_not_found",
+                "task_id": task_id,
+                "label": record.label,
+                "text": f"没有找到适合播放的{query}，我们换一首试试吧。",
+            }
+            self.memory.add_notification(notification)
+            await self._emit("background_task", record.to_dict())
+            await self._emit("task_notification", notification)
+            await self._emit("working_memory", self.memory.to_public_dict())
+            self._schedule_notification_speech(notification["text"])
+            return
+
+        record.status = "done"
+        record.result = {"track": track}
+        title = str(track.get("title") or query)
+        pending = {
+            "kind": "play_track",
+            "task_id": task_id,
+            "label": record.label,
+            "track": track,
+            "prefer_mode": "audio",
+            "title": title,
+        }
+        self.memory.set_pending_action(pending)
+        notification = {
+            "kind": "search_ready",
+            "task_id": task_id,
+            "label": record.label,
+            "title": title,
+            "text": f"找到{title}了，要现在播放吗？",
+            "action": "play_track",
+        }
+        self.memory.add_notification(notification)
+        await self._emit("background_task", record.to_dict())
+        await self._emit("task_notification", notification)
+        await self._emit("working_memory", self.memory.to_public_dict())
+        self._schedule_notification_speech(notification["text"], pending_task_id=task_id)
+
+    def _schedule_notification_speech(
+        self, text: str, *, pending_task_id: str | None = None
+    ) -> None:
+        if not text:
+            return
+
+        async def _deliver() -> None:
+            await self._gate.acquire(PRIORITY_NOTIFICATION)
+            task = asyncio.current_task()
+            self._active_turn_task = task
+            try:
+                if pending_task_id is not None:
+                    pending = self.memory.get_pending_action()
+                    if not pending or pending.get("task_id") != pending_task_id:
+                        return
+                await self.speak(text)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Notification speech failed: %s", exc)
+            finally:
+                if self._active_turn_task is task:
+                    self._active_turn_task = None
+                await self._gate.release()
+
+        task = asyncio.create_task(_deliver(), name="baimao-notify")
+        self._notification_tasks.add(task)
+        task.add_done_callback(self._notification_tasks.discard)
 
     async def _apply_playback_control(self, action: str) -> None:
+        if action in ("stop", "next", "prev", "replay"):
+            self.memory.clear_pending_action()
         if action == "pause":
             await self.player.pause()
         elif action == "resume":
-            await self.player.resume()
+            snap = getattr(self.player, "snapshot", None)
+            if getattr(snap, "status", "") == "suspended" or (
+                self.memory.get_suspended_media()
+                and getattr(snap, "status", "") != "paused"
+            ):
+                await self._resume_suspended_media_action()
+            else:
+                await self.player.resume()
         elif action == "stop":
+            self.memory.clear_suspended_media()
             await self.player.interrupt()
         elif action == "next":
+            await self._clear_suspended_memory()
             await self.player.next_track()
         elif action == "prev":
+            await self._clear_suspended_memory()
             await self.player.prev_track()
         elif action == "replay":
+            await self._clear_suspended_memory()
             await self.player.replay_current()
         elif action == "repeat_one":
             self.player.set_repeat_mode("repeat_one")
@@ -1033,12 +1624,16 @@ class InteractionStateMachine:
     ) -> dict[str, Any]:
         if name == "playback_control":
             act = str(args.get("action") or "pause")
+            await self._set_duck_level(1.0, "playback_control")
             await self._apply_playback_control(act)
             return {"ok": True, "action": act}
 
         if name == "play_weekly_playlist":
             weekly = await self.repo.get_weekly_playlist()
             if weekly:
+                self.memory.clear_pending_action()
+                await self._clear_suspended_memory()
+                await self._set_duck_level(1.0, "play_media")
                 await self.player.play_queue(weekly, start_index=0)
                 return {"ok": True, "count": len(weekly)}
             return {"ok": False, "reason": "empty_weekly"}
@@ -1051,9 +1646,14 @@ class InteractionStateMachine:
             if not force_online and query:
                 matched = await self.library.find_best_match(query, min_score=0.82)
                 if matched:
+                    self.memory.clear_pending_action()
+                    await self._clear_suspended_memory()
+                    await self._set_duck_level(1.0, "play_media")
                     await self.player.play_single(matched.track, prefer_mode=prefer)
                     return {"ok": True, "source": "local", "title": matched.track["title"]}
-            return await self._search_and_play_online(query, category=category)
+            return await self._search_and_play_online(
+                query, category=category, announce=False
+            )
 
         if name == "record_toddler_utterance":
             if speaker and speaker.is_adult:
@@ -1073,6 +1673,7 @@ class InteractionStateMachine:
         if name == "start_recording_mode":
             title = str(args.get("target_title") or "").strip()
             matched = await self.library.find_best_match(title, min_score=0.60) if title else None
+            await self._clear_suspended_memory()
             return await self.start_recording_mode(
                 target_track=matched.track if matched else None,
                 note=title,

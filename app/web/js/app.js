@@ -1,13 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229e";
-import { renderMarkdown } from "/static/js/markdown.js?v=20261229e";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229e";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229e";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261229e";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229e";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261229e";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229e";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261230a";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261230a";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261230a";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261230a";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261230a";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261230a";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261230a";
 
 export const store = {
   tab: "home",
@@ -46,6 +46,14 @@ export const store = {
   conversationActive: false,
   pendingListening: 0,
   streamStarting: false,
+  workingMemory: {
+    suspended_media: null,
+    pending_action: null,
+    recent_turns: [],
+    queued_turns: [],
+    background_tasks: {},
+    notifications: [],
+  },
 };
 
 let toastTimer = null;
@@ -315,6 +323,7 @@ export const socket = new BaiMaoSocket(
       if (data.playback) store.playback = { ...store.playback, ...data.playback };
       if (data.settings) store.settings = { ...store.settings, ...data.settings };
       if (data.animal_game) store.animalGame = data.animal_game;
+      if (data.working_memory) store.workingMemory = data.working_memory;
       store.conversationActive = Boolean(data.conversation_active);
       if (store.conversationActive && !store.handsFreeWake && !store.pttHolding) {
         startConversationFollowupStream();
@@ -328,6 +337,26 @@ export const socket = new BaiMaoSocket(
       store.playback = { ...store.playback, ...data };
       updateHeader();
       syncHomeSafely();
+    } else if (event === "working_memory") {
+      store.workingMemory = data;
+      syncHomeSafely();
+    } else if (event === "task_queued") {
+      const pending = Number(data.pending || 1);
+      showToast(`听到了，前面说完再回答你（排队 ${pending}）`, 2200);
+    } else if (event === "media_suspended") {
+      const title = data.current_track && data.current_track.title ? `《${data.current_track.title}》` : "音乐";
+      store.workingMemory = { ...store.workingMemory, suspended_media: data };
+      syncHomeSafely();
+      showToast(`${title}已暂停，可说“继续播放刚才的音乐”`, 3200);
+    } else if (event === "task_notification") {
+      showToast(data.text || "后台任务完成", 4200);
+    } else if (event === "background_task") {
+      if (data && data.id) {
+        const tasks = { ...(store.workingMemory.background_tasks || {}) };
+        tasks[data.id] = data;
+        store.workingMemory = { ...store.workingMemory, background_tasks: tasks };
+        syncHomeSafely();
+      }
     } else if (event === "state_changed") {
       store.interactionState = data.state || "IDLE";
       if (store.interactionState === "SPEAKING") {

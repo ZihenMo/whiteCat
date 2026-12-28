@@ -51,6 +51,7 @@ async def websocket_client(ws: WebSocket) -> None:
                     "settings": rt.get_settings_dict(),
                     "animal_game": rt.state_machine.get_animal_game_state(),
                     "conversation_active": rt.input_manager.conversation_active,
+                    "working_memory": rt.state_machine.get_working_memory_state(),
                 },
             }
         )
@@ -137,6 +138,7 @@ async def websocket_client(ws: WebSocket) -> None:
 
                         _spawn(_run_text())
                 elif msg_type == "interrupt":
+                    rt.state_machine.memory.clear_suspended_media()
                     await rt.player.interrupt()
                     await rt.state_machine._set_state("IDLE")
     except WebSocketDisconnect:

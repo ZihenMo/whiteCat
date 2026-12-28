@@ -24,8 +24,20 @@ _DISMISS_RE = re.compile(
 
 # Playback control patterns
 _PAUSE_RE = re.compile(r"^(?:暂停|停一下|先停|别放了|关掉|停止播放|停吧)$")
-_STOP_RE = re.compile(r"^(?:停止|闭嘴|安静|别说了|结束播放)$")
-_RESUME_RE = re.compile(r"^(?:继续|继续放|继续播|接着放|播放)$")
+_STOP_RE = re.compile(r"^(?:停止|停|闭嘴|安静|别说了|结束播放)$")
+_RESUME_RE = re.compile(r"^(?:继续|继续放|继续播|继续播放|继续放吧|继续播吧|接着放|接着播|接着播放|播放)$")
+_RESUME_SUSPENDED_RE = re.compile(
+    r"(?:(?:继续|接着|再)(?:播放|放|听)?(?:刚才|刚刚|之前|前面|原来)(?:那首|那个|那段|的)?"
+    r"(?:音乐|儿歌|歌曲|古诗|故事|歌|曲子)?|"
+    r"把(?:刚才|刚刚|之前)的?(?:音乐|儿歌|歌曲|古诗|故事|歌|曲子)?(?:继续|接着)(?:播放|放|听))"
+)
+_CONFIRM_PLAY_RE = re.compile(
+    r"^(?:好|好的|好呀|好吧|嗯|嗯嗯|行|可以|要|放吧|播吧|播放吧|播放|放|开始播放|开始吧|"
+    r"放出来吧|播出来吧|就这个|就它了|这首|好的放吧|好的播放|嗯放吧)(?:呀|吧|啦)?$"
+)
+_CANCEL_PENDING_RE = re.compile(
+    r"^(?:算了|不用了|不要了|不放了|不播了|先不放了|先不播了|取消|取消吧|不用找了|不要找了)$"
+)
 _NEXT_RE = re.compile(r"^(?:下一首|换一首|下一个|切歌|换一个)$")
 _PREV_RE = re.compile(r"^(?:上一首|上一个|前一首)$")
 _REPLAY_RE = re.compile(r"^(?:再听一遍|再来一遍|重播|再放一遍|再听一次|重放)$")
@@ -115,6 +127,28 @@ def _clean_extracted_target(raw: str) -> str:
 _DESCRIPTIVE_PLAY_RE = re.compile(r"(?:台词|就是|那首|里面|唱的|什么|叫什么|不是|找一首|关于|那个)")
 
 
+IMMEDIATE_CONTROL_KINDS = frozenset(
+    {
+        "playback_control",
+        "conversation_dismiss",
+        "animal_game_stop",
+        "stop_recording",
+        "confirm_pending_action",
+        "cancel_pending_action",
+        "resume_suspended_media",
+    }
+)
+
+
+def action_priority(action: FastAction | None) -> int:
+    """Classify fast actions: P0 immediate control, P1 fast action, P2 LLM dialogue."""
+    if action is None:
+        return 2
+    if action.kind in IMMEDIATE_CONTROL_KINDS:
+        return 0
+    return 1
+
+
 def route_fast_path(
     transcript: str,
     tracks: list[dict[str, Any]],
@@ -126,6 +160,8 @@ def route_fast_path(
     match_animal_fn: Any = None,
     speaker_kind: str = "unknown",  # "adult" | "toddler" | "unknown"
     now: datetime | None = None,
+    has_pending_action: bool = False,
+    has_suspended_media: bool = False,
 ) -> FastAction | None:
     """Attempt to resolve unambiguous local commands without hitting the LLM.
 
@@ -147,6 +183,18 @@ def route_fast_path(
 
     if is_recording:
         return None
+
+    # 1.1 Pending background action confirmation / cancellation and explicit media resume
+    if _RESUME_SUSPENDED_RE.search(cleaned):
+        return FastAction(kind="resume_suspended_media")
+    if has_pending_action and _CANCEL_PENDING_RE.match(cleaned):
+        return FastAction(kind="cancel_pending_action")
+    if has_pending_action and _CONFIRM_PLAY_RE.match(cleaned):
+        return FastAction(kind="confirm_pending_action")
+    if has_suspended_media and has_pending_action is False and _CONFIRM_PLAY_RE.match(cleaned):
+        # Only explicit playback phrasings (not plain "好") should resume suspended media.
+        if cleaned in {"播放", "放吧", "播吧", "播放吧", "继续", "开始播放"}:
+            return FastAction(kind="resume_suspended_media")
 
     # 1.2 Local date / weekday / clock questions (instant, no LLM)
     clock_now = now or datetime.now()

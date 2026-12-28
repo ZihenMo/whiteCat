@@ -1,6 +1,6 @@
 /** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229e";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261230a";
 
 let cachedDevices = null;
 

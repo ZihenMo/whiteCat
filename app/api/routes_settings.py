@@ -42,6 +42,7 @@ async def health(request: Request) -> dict[str, Any]:
         "output_device": rt.player.snapshot.output_device,
         "volume": rt.player.volume,
         "max_volume_cap": rt.player.max_volume_cap,
+        "working_memory": rt.state_machine.get_working_memory_state(),
         "engines": {
             "kws": {"ready": rt.kws.is_ready, "detail": rt.kws.detail},
             "vad": {"ready": rt.vad.is_ready, "detail": rt.vad.detail},

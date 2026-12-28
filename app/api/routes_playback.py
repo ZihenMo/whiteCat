@@ -27,6 +27,7 @@ async def get_playback_state(request: Request) -> dict[str, Any]:
     return {
         "interaction_state": rt.state_machine.state,
         "playback": rt.player.snapshot.to_dict(),
+        "working_memory": rt.state_machine.get_working_memory_state(),
     }
 
 
@@ -43,16 +44,28 @@ async def control_playback(body: PlaybackControlRequest, request: Request) -> di
     elif act == "pause":
         await rt.player.pause()
     elif act == "resume":
-        await rt.player.resume()
+        if rt.player.snapshot.status == "suspended" or (
+            rt.state_machine.memory.get_suspended_media()
+            and rt.player.snapshot.status != "paused"
+        ):
+            await rt.state_machine._resume_suspended_media_action()
+        else:
+            await rt.player.resume()
+    elif act == "resume_suspended":
+        await rt.state_machine._resume_suspended_media_action()
     elif act in ("stop", "interrupt"):
+        rt.state_machine.memory.clear_suspended_media()
         await rt.player.interrupt()
         if rt.state_machine.state != "RECORDING_CLIP":
             await rt.state_machine._set_state("IDLE")
     elif act == "next":
+        rt.state_machine.memory.clear_suspended_media()
         await rt.player.next_track()
     elif act == "prev":
+        rt.state_machine.memory.clear_suspended_media()
         await rt.player.prev_track()
     elif act == "replay":
+        rt.state_machine.memory.clear_suspended_media()
         await rt.player.replay_current()
     elif act == "repeat_one":
         rt.player.set_repeat_mode("repeat_one")

@@ -339,7 +339,7 @@ async def test_media_turn_ends_conversation_without_auto_listening():
 
 
 @pytest.mark.asyncio
-async def test_conversation_uses_vad_without_wake_word_and_ignores_thinking():
+async def test_conversation_uses_vad_without_wake_word_even_while_thinking_or_speaking():
     segment = np.full(8000, 0.05, dtype=np.float32)
     sm = _FakeSM()
     sm.results.append({"route": "llm", "reply": "继续聊", "conversation_continue": True})
@@ -350,13 +350,18 @@ async def test_conversation_uses_vad_without_wake_word_and_ignores_thinking():
 
     sm.state = "THINKING"
     await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
-    assert vad.feed_calls == 0
-
-    sm.state = "LISTENING"
-    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
     await asyncio.sleep(0.02)
+    assert vad.feed_calls == 1
     assert len(sm.utterances) == 1
     assert sm.utterances[0]["source"] == "c1"
+
+    # Barge-in during SPEAKING also keeps feeding VAD for the queued follow-up.
+    sm.state = "SPEAKING"
+    vad.segment = np.full(8000, 0.05, dtype=np.float32)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.sleep(0.02)
+    assert vad.feed_calls == 2
+    assert len(sm.utterances) == 2
     assert im.conversation_active is True
 
     await im._end_conversation(reason="test_cleanup", set_idle=True)
@@ -364,7 +369,7 @@ async def test_conversation_uses_vad_without_wake_word_and_ignores_thinking():
 
 
 @pytest.mark.asyncio
-async def test_submit_stream_bytes_drops_audio_while_busy_or_thinking():
+async def test_submit_stream_bytes_captures_during_thinking_and_speaking_but_pauses_for_ptt():
     sm = _FakeSM()
     im = _make_manager(sm)
     calls = 0
@@ -377,27 +382,24 @@ async def test_submit_stream_bytes_drops_audio_while_busy_or_thinking():
     im.feed_continuous_chunk = _fake_feed  # type: ignore[method-assign]
     raw = _pcm16(0.02)
 
-    im._stream_turn_busy.add("c1")
+    im.mark_ptt_processing("c1")
     im.submit_stream_bytes("c1", raw)
     await asyncio.sleep(0.02)
     assert calls == 0
+    im.clear_ptt_processing("c1")
 
-    im._stream_turn_busy.discard("c1")
-    sm.state = "THINKING"
-    im.submit_stream_bytes("c1", raw)
-    await asyncio.sleep(0.02)
-    assert calls == 0
+    for state in ("THINKING", "SPEAKING"):
+        sm.state = state
+        im.submit_stream_bytes("c1", raw)
+        await asyncio.sleep(0.02)
+    assert calls == 2
 
-    sm.state = "SPEAKING"
-    im.submit_stream_bytes("c1", raw)
-    await asyncio.sleep(0.02)
-    assert calls == 0
-
+    # Ingest is still serialized per client: a burst while busy drops to avoid queue pileup.
     sm.state = "LISTENING"
     im.submit_stream_bytes("c1", raw)
     im.submit_stream_bytes("c1", raw)
     await asyncio.sleep(0.03)
-    assert calls == 1
+    assert calls == 3
 
 
 def test_should_continue_conversation_policy(tmp_path: Path):

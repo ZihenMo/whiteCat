@@ -1,7 +1,7 @@
 /** Tab 3: Weekly Ear-Training Stats, One-Tap Baby Recording, and Voice Moment Timeline. */
 
-import { apiFetch, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229e";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229e";
+import { apiFetch, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261230a";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
 
 export function renderMomentsView(container, ctx) {
   const { store, micStreamer, showToast, refreshMoments } = ctx;

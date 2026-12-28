@@ -37,6 +37,9 @@ class AudioConfig(BaseModel):
     default_volume: float = Field(default=0.50, ge=0.05, le=1.0)
     echo_cooldown_ms: int = Field(default=300, ge=50, le=2000)
     sample_rate: int = 16000
+    activation_duck_ratio: float = Field(default=0.28, ge=0.05, le=0.70)
+    barge_in_duck_ratio: float = Field(default=0.35, ge=0.05, le=0.80)
+    working_memory_ttl_sec: int = Field(default=900, ge=60, le=3600)
 
 
 class LLMConfig(BaseModel):

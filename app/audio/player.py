@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Protocol
 import numpy as np
 
 from app.audio.chimes import generate_cue
+from app.audio.echo_gate import PlaybackReference
 from app.config import AppConfig
 from app.media.library import get_ffmpeg_exe
 
@@ -267,6 +268,7 @@ class PlaybackSnapshot:
     volume: float = 0.50
     max_volume_cap: float = 0.70
     output_device: str = "System Default"
+    duck: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -281,6 +283,7 @@ class PlaybackSnapshot:
             "volume": round(self.volume, 2),
             "max_volume_cap": round(self.max_volume_cap, 2),
             "output_device": self.output_device,
+            "duck": round(self.duck, 2),
         }
 
 
@@ -311,6 +314,7 @@ class AudioPlayer:
 
         self._max_volume_cap = config.audio.max_volume_cap
         self._volume = min(config.audio.default_volume, self._max_volume_cap)
+        self._duck = 1.0
         self._output_device_index, self._output_device_name = resolve_output_device(
             config.audio.output_device_name
         )
@@ -319,7 +323,9 @@ class AudioPlayer:
             volume=self._volume,
             max_volume_cap=self._max_volume_cap,
             output_device=self._output_device_name,
+            duck=self._duck,
         )
+        self.playback_reference = PlaybackReference()
 
         # Strict single-channel hardware arbitration: only ONE stream may touch the speaker at a time
         self._sink_lock = threading.Lock()
@@ -328,6 +334,9 @@ class AudioPlayer:
         self._media_pause = threading.Event()
         self._media_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._suspending = False
+        self._suspended: dict[str, Any] | None = None
+        self._pending_resume_position = 0.0
 
     @property
     def volume(self) -> float:
@@ -336,6 +345,32 @@ class AudioPlayer:
     @property
     def max_volume_cap(self) -> float:
         return self._max_volume_cap
+
+    @property
+    def duck(self) -> float:
+        return self._duck
+
+    @property
+    def effective_gain(self) -> float:
+        return self._volume * self._duck
+
+    def set_duck(self, level: float) -> float:
+        """Set a temporary gain multiplier independent of the user's volume setting."""
+        self._duck = max(0.0, min(1.0, float(level)))
+        self.snapshot.duck = self._duck
+        return self._duck
+
+    def get_suspended_media(self) -> dict[str, Any] | None:
+        return dict(self._suspended) if self._suspended else None
+
+    def restore_suspended_media(self, media: dict[str, Any] | None) -> None:
+        if not media:
+            self._suspended = None
+            return
+        if not (media.get("queue") or media.get("current_track")):
+            self._suspended = None
+            return
+        self._suspended = dict(media)
 
     def set_output_device(self, preferred_name: str) -> str:
         idx, resolved = resolve_output_device(preferred_name)
@@ -387,22 +422,36 @@ class AudioPlayer:
         on_progress: Callable[[float], None] | None = None,
     ) -> float:
         """Serialize every speaker write through _sink_lock so two streams NEVER play simultaneously."""
+
+        def _tap() -> Any:
+            for chunk in chunks:
+                if stop_event.is_set():
+                    break
+                try:
+                    arr = np.asarray(chunk, dtype=np.float32)
+                    if arr.size > 0:
+                        self.playback_reference.append(
+                            arr, sample_rate, channels, gain=self.effective_gain
+                        )
+                except Exception:
+                    pass
+                yield chunk
+
         with self._sink_lock:
             if stop_event.is_set():
                 return 0.0
             return self.sink.play_pcm_chunks(
-                chunks,
+                _tap(),
                 sample_rate=sample_rate,
                 channels=channels,
                 device_index=self._output_device_index,
-                volume_getter=lambda: self._volume,
+                volume_getter=lambda: self.effective_gain,
                 stop_event=stop_event,
                 pause_event=pause_event,
                 on_progress=on_progress,
             )
 
-    async def stop_media(self) -> None:
-        """Completely halt any running media queue or TTS poem recitation and wait until speaker is free."""
+    async def _halt_current_playback(self) -> None:
         self._media_stop.set()
         self._active_stop.set()
         self._media_pause.clear()
@@ -426,7 +475,11 @@ class AudioPlayer:
                 pass
         # Wait briefly for any active PortAudio write loop to exit _sink_lock cleanly
         await asyncio.to_thread(self._drain_sink_lock)
-        if self.snapshot.status in ("playing", "paused", "speaking"):
+
+    async def stop_media(self) -> None:
+        """Completely halt any running media queue or TTS poem recitation and wait until speaker is free."""
+        await self._halt_current_playback()
+        if self.snapshot.status in ("playing", "paused", "speaking", "suspended"):
             self.snapshot.status = "idle"
             self.snapshot.position_sec = 0.0
             await self._emit_state()
@@ -437,6 +490,8 @@ class AudioPlayer:
 
     async def interrupt(self) -> None:
         """Immediately stop EVERYTHING (songs, poems, TTS speech, chimes) — never resumes old audio."""
+        self._suspended = None
+        self._pending_resume_position = 0.0
         self._active_stop.set()
         await self.stop_media()
 
@@ -452,21 +507,97 @@ class AudioPlayer:
             self.snapshot.status = "playing"
             await self._emit_state()
 
+    async def suspend_media(self) -> dict[str, Any] | None:
+        """Stop current media at a precise breakpoint, keeping it ready for explicit resume."""
+        async with self._lock:
+            snap = self.snapshot
+            if snap.status not in ("playing", "paused") or not snap.current_track:
+                return None
+            self._suspending = True
+            try:
+                await self._halt_current_playback()
+            finally:
+                self._suspending = False
+            media = {
+                "queue": [dict(t) for t in snap.queue],
+                "queue_index": int(snap.queue_index),
+                "repeat_mode": snap.repeat_mode,
+                "mode": snap.mode,
+                "current_track": dict(snap.current_track) if snap.current_track else None,
+                "position_sec": round(max(0.0, float(snap.position_sec)), 2),
+                "duration_sec": round(max(0.0, float(snap.duration_sec)), 2),
+            }
+            self._suspended = dict(media)
+            snap.status = "suspended"
+            snap.position_sec = float(media["position_sec"])
+            await self._emit_state()
+            return media
+
+    async def resume_suspended(self) -> dict[str, Any] | None:
+        """Resume the last suspended media from its saved breakpoint (never from 0)."""
+        async with self._lock:
+            media = self._suspended
+            if not media:
+                return None
+            queue = list(media.get("queue") or [])
+            track = media.get("current_track")
+            if not queue and track:
+                queue = [dict(track)]
+            if not queue:
+                self._suspended = None
+                return None
+            self._suspended = None
+            self._suspending = True
+            try:
+                await self._halt_current_playback()
+            finally:
+                self._suspending = False
+            idx = max(0, min(int(media.get("queue_index") or 0), len(queue) - 1))
+            position = max(0.0, float(media.get("position_sec") or 0.0))
+            snap = self.snapshot
+            snap.queue = [dict(t) for t in queue]
+            snap.queue_index = idx
+            snap.repeat_mode = str(media.get("repeat_mode") or snap.repeat_mode or "off")
+            snap.mode = str(media.get("mode") or "audio")
+            snap.current_track = snap.queue[idx]
+            snap.position_sec = position
+            snap.duration_sec = float(
+                media.get("duration_sec") or snap.queue[idx].get("duration_sec") or 0.0
+            )
+            self._pending_resume_position = position
+            self._media_stop.clear()
+            self._media_pause.clear()
+            self._active_stop.clear()
+            snap.status = "playing"
+            self._media_task = asyncio.create_task(
+                self._run_queue_loop(prefer_mode=snap.mode)
+            )
+            await self._emit_state()
+            return {
+                "track": dict(snap.current_track),
+                "position_sec": position,
+                "queue_index": idx,
+                "mode": snap.mode,
+            }
+
     async def play_queue(
         self,
         tracks: list[dict[str, Any]],
         *,
         start_index: int = 0,
         prefer_mode: str = "auto",
+        start_position_sec: float = 0.0,
     ) -> dict[str, Any] | None:
         """Start playing a track queue (replaces any previous audio completely)."""
         if not tracks:
             return None
         async with self._lock:
+            self._suspended = None
             await self.interrupt()
             self.snapshot.queue = list(tracks)
             idx = max(0, min(start_index, len(tracks) - 1))
             self.snapshot.queue_index = idx
+            self._pending_resume_position = max(0.0, float(start_position_sec))
             self._media_stop.clear()
             self._media_pause.clear()
             self._active_stop.clear()
@@ -556,6 +687,8 @@ class AudioPlayer:
         stop_existing_media: bool = False,
         lead_in_ms: float = 380.0,
         tail_ms: float = 220.0,
+        track_position: bool = False,
+        position_base_sec: float = 0.0,
     ) -> float:
         """Play synthesized TTS speech exclusively with Bluetooth A2DP wake lead-in to prevent start clipping."""
         if pcm_float32.size == 0:
@@ -572,7 +705,9 @@ class AudioPlayer:
 
         self._active_stop.clear()
         stop_ev = self._active_stop
-        self.snapshot.status = "speaking"
+        prev_status = self.snapshot.status
+        if prev_status != "playing":
+            self.snapshot.status = "speaking"
         await self._emit_state()
 
         chunk_size = max(1024, int(sample_rate * 0.08))
@@ -583,6 +718,9 @@ class AudioPlayer:
                     break
                 yield padded[offset : offset + chunk_size]
 
+        def _on_progress(pos: float) -> None:
+            self.snapshot.position_sec = position_base_sec + pos
+
         try:
             return await asyncio.to_thread(
                 self._run_sink_exclusively,
@@ -591,10 +729,13 @@ class AudioPlayer:
                 channels=1,
                 stop_event=stop_ev,
                 pause_event=threading.Event(),
+                on_progress=_on_progress if track_position else None,
             )
         finally:
             if self.snapshot.status == "speaking":
-                self.snapshot.status = "idle"
+                self.snapshot.status = (
+                    "suspended" if prev_status == "suspended" and self._suspended else "idle"
+                )
                 await self._emit_state()
 
     async def play_tts_stream(
@@ -659,6 +800,7 @@ class AudioPlayer:
         first_pcm, sample_rate = payload
         first_pcm = np.asarray(first_pcm, dtype=np.float32)
 
+        prev_status = self.snapshot.status
         self.snapshot.status = "speaking"
         await self._emit_state()
         logger.info(
@@ -714,7 +856,9 @@ class AudioPlayer:
                 stop_ev.set()
             await producer_future
             if self.snapshot.status == "speaking":
-                self.snapshot.status = "idle"
+                self.snapshot.status = (
+                    "suspended" if prev_status == "suspended" and self._suspended else "idle"
+                )
                 await self._emit_state()
 
     async def _run_queue_loop(self, *, prefer_mode: str = "auto") -> None:
@@ -726,24 +870,36 @@ class AudioPlayer:
                     break
                 track = self.snapshot.queue[idx]
                 mode = self._resolve_mode(track, prefer_mode if first_item else "auto")
+                item_resume = self._pending_resume_position if first_item else 0.0
+                if first_item:
+                    self._pending_resume_position = 0.0
                 first_item = False
 
                 self.snapshot.current_track = track
                 self.snapshot.mode = mode
-                self.snapshot.position_sec = 0.0
+                self.snapshot.position_sec = item_resume
                 self.snapshot.duration_sec = float(track.get("duration_sec") or 0.0)
                 self.snapshot.status = "playing"
                 await self._emit_state()
 
                 listened_sec = 0.0
                 if mode == "audio" and track.get("audio_path") and Path(track["audio_path"]).exists():
-                    listened_sec = await self._play_audio_file(Path(track["audio_path"]))
+                    listened_sec = await self._play_audio_file(
+                        Path(track["audio_path"]), start_position_sec=item_resume
+                    )
                 elif self.on_recite_track and (track.get("lyrics_text") or track.get("title")):
                     mode = "tts_recite"
                     self.snapshot.mode = mode
-                    listened_sec = await self.on_recite_track(track)
+                    recite_track = track
+                    if item_resume > 0.05:
+                        recite_track = dict(track)
+                        recite_track["_resume_position_sec"] = item_resume
+                    listened_sec = await self.on_recite_track(recite_track)
                 else:
                     logger.warning("Track %s has neither audio file nor recite handler", track.get("title"))
+
+                if self._media_stop.is_set() or self._suspending:
+                    break
 
                 if self.on_listen_finished and listened_sec > 0.2:
                     try:
@@ -773,7 +929,7 @@ class AudioPlayer:
             self._active_stop.set()
             raise
         finally:
-            if self.snapshot.status in ("playing", "paused"):
+            if not self._suspending and self.snapshot.status in ("playing", "paused"):
                 self.snapshot.status = "idle"
                 self.snapshot.position_sec = 0.0
                 await self._emit_state()
@@ -787,15 +943,21 @@ class AudioPlayer:
             return "audio"
         return "audio" if has_audio else "tts_recite"
 
-    async def _play_audio_file(self, file_path: Path) -> float:
+    async def _play_audio_file(
+        self,
+        file_path: Path,
+        *,
+        start_position_sec: float = 0.0,
+    ) -> float:
         ffmpeg = get_ffmpeg_exe()
         sample_rate = 44100
         channels = 2
         loop = asyncio.get_running_loop()
         last_emit = [0.0]
+        base_pos = max(0.0, float(start_position_sec))
 
         def _on_progress(pos: float) -> None:
-            self.snapshot.position_sec = pos
+            self.snapshot.position_sec = base_pos + pos
             now = time.monotonic()
             if now - last_emit[0] >= 1.0:
                 last_emit[0] = now
@@ -809,6 +971,10 @@ class AudioPlayer:
                     sr = wf.getframerate()
                     ch = wf.getnchannels()
                     sw = wf.getsampwidth()
+                    total_frames = wf.getnframes()
+                    start_frame = min(total_frames, max(0, int(round(base_pos * sr))))
+                    if start_frame > 0:
+                        wf.setpos(start_frame)
 
                     def _wav_chunks() -> Any:
                         while not self._media_stop.is_set():
@@ -823,7 +989,7 @@ class AudioPlayer:
                                 data = data.reshape(-1, ch)
                             yield data
 
-                    return self._run_sink_exclusively(
+                    played = self._run_sink_exclusively(
                         _wav_chunks(),
                         sample_rate=sr,
                         channels=ch,
@@ -831,6 +997,7 @@ class AudioPlayer:
                         pause_event=self._media_pause,
                         on_progress=_on_progress,
                     )
+                    return base_pos + played
 
             if not ffmpeg:
                 raise RuntimeError("ffmpeg is required to decode non-WAV audio files")
@@ -840,18 +1007,24 @@ class AudioPlayer:
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-i",
-                str(file_path),
-                "-f",
-                "f32le",
-                "-acodec",
-                "pcm_f32le",
-                "-ac",
-                str(channels),
-                "-ar",
-                str(sample_rate),
-                "pipe:1",
             ]
+            if base_pos > 0.02:
+                cmd.extend(["-ss", f"{base_pos:.3f}"])
+            cmd.extend(
+                [
+                    "-i",
+                    str(file_path),
+                    "-f",
+                    "f32le",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ac",
+                    str(channels),
+                    "-ar",
+                    str(sample_rate),
+                    "pipe:1",
+                ]
+            )
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             frame_bytes = 4 * channels
             chunk_bytes = frame_bytes * 4096
@@ -878,7 +1051,7 @@ class AudioPlayer:
                         except Exception:
                             pass
 
-            return self._run_sink_exclusively(
+            played = self._run_sink_exclusively(
                 _ffmpeg_chunks(),
                 sample_rate=sample_rate,
                 channels=channels,
@@ -886,5 +1059,6 @@ class AudioPlayer:
                 pause_event=self._media_pause,
                 on_progress=_on_progress,
             )
+            return base_pos + played
 
         return await asyncio.to_thread(_decode_and_play)

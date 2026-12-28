@@ -87,6 +87,10 @@ class AppRuntime:
             self.vad,
         )
 
+    @property
+    def working_memory(self) -> dict[str, Any]:
+        return self.state_machine.get_working_memory_state()
+
     async def startup(self) -> None:
         await init_database(self.config.db_path, seed_poems=True)
         await self._apply_persisted_settings()
@@ -98,6 +102,7 @@ class AppRuntime:
 
     async def shutdown(self) -> None:
         self.input_manager.stop_local_mic()
+        await self.state_machine.shutdown()
         await self.player.interrupt()
 
     async def broadcast_event(self, event: str, data: dict[str, Any]) -> None:
