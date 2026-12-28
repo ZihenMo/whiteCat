@@ -93,10 +93,14 @@ async def test_tts_voice(request: Request) -> dict[str, Any]:
     sample = f"你好呀，我是{role}，现在你听到的是当前选中的声音。"
     t0 = time.monotonic()
     dur = await rt.state_machine.speak(sample)
+    used_fallback = bool(getattr(rt.tts, "last_used_fallback", False))
+    fallback_detail = getattr(getattr(rt.tts, "fallback", None), "detail", "") if used_fallback else ""
     return {
         "ok": dur > 0,
         "engine": rt.tts.name,
         "detail": rt.tts.detail,
+        "used_fallback": used_fallback,
+        "actual_detail": fallback_detail or rt.tts.detail,
         "duration_sec": round(dur, 2),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }

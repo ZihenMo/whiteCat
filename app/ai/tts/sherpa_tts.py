@@ -131,9 +131,16 @@ class SherpaTTSEngine:
         self.config = config
         self._tts = None
         self._is_kokoro = False
+        self._sid = int(config.voice_models.sherpa_tts_sid)
         self.is_ready = False
         self.detail = "uninitialized"
         self._try_load()
+
+    def set_speaker(self, sid: int) -> None:
+        """Switch Kokoro speaker ID instantly (0ms, no ONNX model reload)."""
+        self._sid = max(0, min(102, int(sid)))
+        if self._is_kokoro:
+            self.detail = f"kokoro v1.1 CPU (sid={self._sid})"
 
     def _try_load(self) -> None:
         try:

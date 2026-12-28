@@ -311,3 +311,33 @@ async def test_filler_noise_ignored_and_poem_recitation_caches_seamlessly(tmp_pa
 
     await sm.recite_track_via_tts(deng)
     assert len(stub_tts.calls) == first_call_count  # 0ms cache hit!
+
+
+@pytest.mark.asyncio
+async def test_speak_pipelines_long_multi_sentence_reply(tmp_path: Path):
+    """Ensures long LLM replies stream sentence-by-sentence instead of blocking until full synthesis."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+
+    repo = Repository(cfg.db_path)
+    stub_tts = _StubTTS()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=stub_tts,  # type: ignore[arg-type]
+        llm=_SpyLLM(),  # type: ignore[arg-type]
+    )
+    long_reply = (
+        "两岁宝宝发脾气是很正常的自我意识发展阶段。"
+        "大人先保持冷静蹲下来接纳情绪，给出两个简单选择转移注意力。"
+        "等情绪平复后再简短说明规则，宝宝很快就会配合啦。"
+    )
+    await sm.speak(long_reply)
+    assert len(stub_tts.calls) >= 2
+    assert "".join(c[0] for c in stub_tts.calls) == long_reply

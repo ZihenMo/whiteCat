@@ -65,6 +65,11 @@ class AppRuntime:
         self.vad = VadEngine(self.config)
         self.asr = asr or SenseVoiceASR(self.config)
         self.tts = tts or create_tts_engine(self.config)
+        self._sherpa_tts_cache: TTSEngine | None = None
+        if self.tts.name == "sherpa_cpu":
+            self._sherpa_tts_cache = self.tts
+        elif getattr(self.tts, "fallback", None) is not None and getattr(self.tts.fallback, "name", "") == "sherpa_cpu":
+            self._sherpa_tts_cache = self.tts.fallback
         self.llm = llm or LMStudioClient(self.config)
 
         self.state_machine = InteractionStateMachine(
@@ -146,8 +151,9 @@ class AppRuntime:
             self.config.companion.role_name = str(cleaned["role_name"]).strip() or "白猫"
         if "wake_word" in cleaned:
             ww = str(cleaned["wake_word"]).strip() or "白猫白猫"
-            self.config.companion.wake_word = ww
-            self.kws.reload(ww)
+            if ww != self.config.companion.wake_word:
+                self.config.companion.wake_word = ww
+                self.kws.reload(ww)
         if "child_name" in cleaned:
             self.config.companion.child_name = str(cleaned["child_name"]).strip() or "宝宝"
         if "child_age_months" in cleaned:
@@ -181,22 +187,38 @@ class AppRuntime:
         if "llm_timeout_sec" in cleaned:
             self.config.llm.timeout_sec = max(1.0, min(60.0, float(cleaned["llm_timeout_sec"])))
             self.llm.refresh_config()
-        tts_dirty = False
+        old_engine = self.config.voice_models.tts_engine
         if "tts_engine" in cleaned:
             self.config.voice_models.tts_engine = str(cleaned["tts_engine"]).strip().lower()
-            tts_dirty = True
         if "sherpa_tts_sid" in cleaned:
-            self.config.voice_models.sherpa_tts_sid = max(0, min(102, int(cleaned["sherpa_tts_sid"])))
-            tts_dirty = True
+            sid = max(0, min(102, int(cleaned["sherpa_tts_sid"])))
+            self.config.voice_models.sherpa_tts_sid = sid
+            if self._sherpa_tts_cache is not None and hasattr(self._sherpa_tts_cache, "set_speaker"):
+                self._sherpa_tts_cache.set_speaker(sid)
         if "edge_tts_voice" in cleaned:
             self.config.voice_models.edge_tts_voice = str(cleaned["edge_tts_voice"]).strip() or "zh-CN-XiaoxiaoNeural"
-            tts_dirty = True
         if "edge_tts_proxy" in cleaned:
             self.config.voice_models.edge_tts_proxy = str(cleaned["edge_tts_proxy"]).strip()
-            tts_dirty = True
-        if tts_dirty:
-            self.tts = create_tts_engine(self.config)
+
+        new_engine = self.config.voice_models.tts_engine
+        if new_engine != old_engine:
+            # Reuse already-loaded 347MB Kokoro ONNX model instead of reloading from disk (0ms switch!)
+            if new_engine in ("sherpa", "kokoro", "matcha") and self._sherpa_tts_cache is not None:
+                self.tts = self._sherpa_tts_cache
+            elif new_engine in ("edge", "edge_tts") and self._sherpa_tts_cache is not None:
+                from app.ai.tts.edge_tts_engine import EdgeTTSEngine
+
+                self.tts = EdgeTTSEngine(self.config, fallback=self._sherpa_tts_cache)
+            else:
+                self.tts = create_tts_engine(self.config)
+                if self.tts.name == "sherpa_cpu":
+                    self._sherpa_tts_cache = self.tts
             self.state_machine.tts = self.tts
+        elif self.tts.name == "edge_tts" and hasattr(self.tts, "set_voice"):
+            self.tts.set_voice(
+                self.config.voice_models.edge_tts_voice,
+                self.config.voice_models.edge_tts_proxy,
+            )
         if "enable_bilibili_search" in cleaned:
             self.config.media.enable_bilibili_search = bool(cleaned["enable_bilibili_search"])
 

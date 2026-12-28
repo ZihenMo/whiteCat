@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,6 +139,29 @@ class InteractionStateMachine:
         if res["completed"]:
             await self._emit("listen_recorded", {"track_id": track["id"], "title": track["title"], **res})
 
+    @staticmethod
+    def _split_stream_sentences(text: str) -> list[str]:
+        """Split long conversational replies into pipelined sentence chunks for fast Time-To-First-Audio."""
+        if len(text) <= 42:
+            return [text]
+        parts = re.split(r"(?<=[。！？!?])", text)
+        raw = [p.strip() for p in parts if p.strip()]
+        if len(raw) <= 1:
+            return [text]
+        chunks: list[str] = []
+        buf = ""
+        for sent in raw:
+            if not buf:
+                buf = sent
+            elif len(buf) < 18 and len(buf) + len(sent) <= 48:
+                buf += sent
+            else:
+                chunks.append(buf)
+                buf = sent
+        if buf:
+            chunks.append(buf)
+        return chunks
+
     async def speak(
         self,
         text: str,
@@ -146,7 +170,7 @@ class InteractionStateMachine:
         poetic: bool = False,
         stop_existing_media: bool = False,
     ) -> float:
-        """Speak text exclusively with IS_SPEAKING echo lock + post-speech cooldown."""
+        """Speak text with IS_SPEAKING echo lock and pipelined sentence streaming for low first-audio latency."""
         clean = text.strip()
         if not clean:
             return 0.0
@@ -154,11 +178,46 @@ class InteractionStateMachine:
             await self.player.interrupt()
 
         self.is_speaking = True
+        self.player._active_stop.clear()
         await self._set_state("SPEAKING", clean)
         await self._emit("baimao_reply", {"text": clean})
         try:
-            pcm, sr = await self.tts.synthesize(clean, speed=speed, poetic=poetic)
-            return await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
+            chunks = [clean] if poetic else self._split_stream_sentences(clean)
+            if len(chunks) == 1:
+                pcm, sr = await self.tts.synthesize(chunks[0], speed=speed, poetic=poetic)
+                return await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
+
+            # Pipeline: play sentence i while concurrently synthesizing sentence i+1 (~4x faster first audio!)
+            total_dur = 0.0
+            next_task: asyncio.Task[tuple[np.ndarray, int]] | None = asyncio.create_task(
+                self.tts.synthesize(chunks[0], speed=speed, poetic=False)
+            )
+            try:
+                for idx in range(len(chunks)):
+                    assert next_task is not None
+                    pcm, sr = await next_task
+                    next_task = None
+                    if self.player._active_stop.is_set():
+                        break
+                    is_last = idx == len(chunks) - 1
+                    if not is_last:
+                        next_task = asyncio.create_task(
+                            self.tts.synthesize(chunks[idx + 1], speed=speed, poetic=False)
+                        )
+                    dur = await self.player.play_tts_pcm(
+                        pcm,
+                        sr,
+                        stop_existing_media=False,
+                        lead_in_ms=380.0 if idx == 0 else 0.0,
+                        tail_ms=220.0 if is_last else 0.0,
+                    )
+                    total_dur += dur
+                    if self.player._active_stop.is_set():
+                        break
+            finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+            return total_dur
         finally:
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + (self.config.audio.echo_cooldown_ms / 1000.0)

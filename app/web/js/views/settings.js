@@ -156,8 +156,8 @@ export async function renderSettingsView(container, ctx) {
         <div class="field">
           <label>TTS 语音引擎（均 0 显存占用）</label>
           <select name="tts_engine" id="sel-tts-engine">
-            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>Kokoro v1.1-zh 本地神经语音（推荐 · 纯离线极速 · 0 联网超时）</option>
-            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 在线神经语音（需稳定网络/代理 · 超时自动回退本地）</option>
+            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>Kokoro v1.1-zh 本地神经语音（推荐 · 0ms 切换男女声 · 0 联网超时）</option>
+            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 在线神经语音（需直连微软 WebSocket，代理拦截会自动回退）</option>
             <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
             <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
           </select>
@@ -283,7 +283,11 @@ export async function renderSettingsView(container, ctx) {
         });
         const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
         await refreshSettings();
-        showToast(`试听：${res.detail || res.engine} (${res.elapsed_ms}ms)`, 3200);
+        if (res.used_fallback) {
+          showToast(`⚠️ Edge-TTS 当前代理连接微软超时，已自动回退为本地 ${res.actual_detail}！请切换回“Kokoro 本地语音”以零延迟更换男/女声`, 5500);
+        } else {
+          showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
+        }
       } catch (err) {
         showToast(err.message || "试听失败", 3500);
       } finally {
