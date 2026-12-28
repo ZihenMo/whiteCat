@@ -135,6 +135,8 @@ class AppRuntime:
             "llm_disable_thinking",
             "llm_timeout_sec",
             "tts_engine",
+            "edge_tts_voice",
+            "edge_tts_proxy",
             "enable_bilibili_search",
         }
         cleaned = {k: v for k, v in patch.items() if k in valid_keys}
@@ -178,8 +180,17 @@ class AppRuntime:
         if "llm_timeout_sec" in cleaned:
             self.config.llm.timeout_sec = max(1.0, min(30.0, float(cleaned["llm_timeout_sec"])))
             self.llm.refresh_config()
+        tts_dirty = False
         if "tts_engine" in cleaned:
             self.config.voice_models.tts_engine = str(cleaned["tts_engine"]).strip().lower()
+            tts_dirty = True
+        if "edge_tts_voice" in cleaned:
+            self.config.voice_models.edge_tts_voice = str(cleaned["edge_tts_voice"]).strip() or "zh-CN-XiaoxiaoNeural"
+            tts_dirty = True
+        if "edge_tts_proxy" in cleaned:
+            self.config.voice_models.edge_tts_proxy = str(cleaned["edge_tts_proxy"]).strip()
+            tts_dirty = True
+        if tts_dirty:
             self.tts = create_tts_engine(self.config)
             self.state_machine.tts = self.tts
         if "enable_bilibili_search" in cleaned:
@@ -208,6 +219,8 @@ class AppRuntime:
             "llm_disable_thinking": self.config.llm.disable_thinking,
             "llm_timeout_sec": self.config.llm.timeout_sec,
             "tts_engine": self.config.voice_models.tts_engine,
+            "edge_tts_voice": self.config.voice_models.edge_tts_voice,
+            "edge_tts_proxy": self.config.voice_models.edge_tts_proxy,
             "active_tts_engine": self.tts.name,
             "active_tts_detail": self.tts.detail,
             "enable_bilibili_search": self.config.media.enable_bilibili_search,

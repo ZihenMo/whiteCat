@@ -14,6 +14,7 @@ import numpy as np
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
 from app.ai.fast_router import FastAction, route_fast_path
 from app.ai.llm import LMStudioClient
+from app.ai.speaker_age import SpeakerProfile, classify_speaker
 from app.ai.tts.base import TTSEngine
 from app.audio.player import AudioPlayer
 from app.config import AppConfig
@@ -486,6 +487,15 @@ class InteractionStateMachine:
         started_at: float,
     ) -> dict[str, Any]:
         tracks = await self.repo.list_tracks(include_blacklisted=False)
+        speaker: SpeakerProfile = classify_speaker(raw_pcm, sample_rate, transcript)
+        logger.info(
+            "[SPEAKER] kind=%s f0=%sHz frames=%d reason=%s",
+            speaker.kind,
+            speaker.median_f0_hz,
+            speaker.voiced_frames,
+            speaker.reason,
+        )
+
         fast = route_fast_path(
             transcript,
             tracks,
@@ -494,13 +504,14 @@ class InteractionStateMachine:
             animal_game_active=self.animal_game.active,
             animal_game_awaiting=(self.animal_game.active and self.animal_game.current_animal is not None),
             match_animal_fn=self.sfx.match_animal,
+            speaker_kind=speaker.kind,
         )
         if fast is not None:
             res = await self._execute_fast_action(fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate)
             latency_ms = int((time.monotonic() - started_at) * 1000)
-            logger.info("[ROUTE=fast] action=%s latency=%dms", fast.kind, latency_ms)
+            logger.info("[ROUTE=fast] action=%s speaker=%s latency=%dms", fast.kind, speaker.kind, latency_ms)
             await self.repo.log_dialogue(
-                source=source,
+                source=f"{source}:{speaker.kind}",
                 transcript=transcript,
                 route=f"fast:{fast.kind}",
                 reply_text=str(res.get("reply") or res.get("title") or res.get("action") or ""),
@@ -508,11 +519,20 @@ class InteractionStateMachine:
             )
             return res
 
-        # Fall through to shared local LLM (Strata Qwen4-35B-A3b) for adult & child Q&A
-        llm_resp = await self.llm.chat_with_tools(transcript)
+        # Pass acoustic speaker identity to Qwen4-35B-A3b for accurate adult/toddler tone & ASR typo correction
+        if speaker.is_adult:
+            f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
+            speaker_hint = f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"
+        elif speaker.is_toddler:
+            speaker_hint = f"声学说话人识别：约2岁幼儿（基频约{speaker.median_f0_hz:.0f}Hz），请用温柔简短童语回应"
+        else:
+            speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
+
+        llm_resp = await self.llm.chat_with_tools(transcript, speaker_hint=speaker_hint)
         latency_ms = int((time.monotonic() - started_at) * 1000)
         logger.info(
-            "[ROUTE=llm] model=%s fallback=%s tools=%s reply=%r latency=%dms",
+            "[ROUTE=llm] speaker=%s model=%s fallback=%s tools=%s reply=%r latency=%dms",
+            speaker.kind,
             llm_resp.model_id,
             llm_resp.used_fallback,
             [c.name for c in llm_resp.tool_calls],
@@ -523,7 +543,12 @@ class InteractionStateMachine:
         tool_results: list[dict[str, Any]] = []
         for call in llm_resp.tool_calls:
             res = await self._execute_llm_tool(
-                call.name, call.arguments, transcript=transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
+                call.name,
+                call.arguments,
+                transcript=transcript,
+                raw_pcm=raw_pcm,
+                sample_rate=sample_rate,
+                speaker=speaker,
             )
             tool_results.append({"tool": call.name, "result": res})
 
@@ -533,7 +558,7 @@ class InteractionStateMachine:
             await self._set_state("IDLE")
 
         await self.repo.log_dialogue(
-            source=source,
+            source=f"{source}:{speaker.kind}",
             transcript=transcript,
             route="llm",
             reply_text=llm_resp.reply_text,
@@ -542,6 +567,7 @@ class InteractionStateMachine:
         )
         return {
             "route": "llm",
+            "speaker": speaker.kind,
             "transcript": transcript,
             "reply": llm_resp.reply_text,
             "used_fallback": llm_resp.used_fallback,
@@ -726,6 +752,7 @@ class InteractionStateMachine:
         transcript: str,
         raw_pcm: np.ndarray | None,
         sample_rate: int,
+        speaker: SpeakerProfile | None = None,
     ) -> dict[str, Any]:
         if name == "playback_control":
             act = str(args.get("action") or "pause")
@@ -743,15 +770,19 @@ class InteractionStateMachine:
             query = str(args.get("query") or "").strip()
             prefer = str(args.get("prefer_mode") or "auto")
             category = str(args.get("category") or "song")
-            matched = await self.library.find_best_match(query) if query else None
-            if matched:
-                await self.player.play_single(matched.track, prefer_mode=prefer)
-                return {"ok": True, "source": "local", "title": matched.track["title"]}
+            force_online = bool(args.get("force_online", False))
+            if not force_online and query:
+                matched = await self.library.find_best_match(query, min_score=0.82)
+                if matched:
+                    await self.player.play_single(matched.track, prefer_mode=prefer)
+                    return {"ok": True, "source": "local", "title": matched.track["title"]}
             return await self._search_and_play_online(query, category=category)
 
         if name == "record_toddler_utterance":
+            if speaker and speaker.is_adult:
+                return {"ok": False, "reason": "ignored_adult_speaker"}
             title = str(args.get("title") or "").strip()
-            matched = await self.library.find_best_match(title, min_score=0.60) if title else None
+            matched = await self.library.find_best_match(title, min_score=0.72) if title else None
             if matched:
                 moment = await self._capture_auto_utterance(
                     matched.track,

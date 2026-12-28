@@ -66,17 +66,24 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "play_track",
-            "description": "点播一首古诗、儿歌或儿童故事（本地优先，未命中自动联网搜 B站并缓存）",
+            "description": "点播一首古诗、儿歌或儿童故事（本地优先，未命中自动联网搜 B站并缓存）。调用前必须先纠正语音识别错别字，还原出最准确的正式歌名或关键词！",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "歌名、诗名或故事名，例如：小燕子、咏鹅、小猪佩奇"},
+                    "query": {
+                        "type": "string",
+                        "description": "纠正错别字后的准确歌名、诗名或核心搜索词（去掉“台词是/那首/找一首”等口语废话），例如：“爸爸的爸爸叫什么”应填“家族歌 爸爸的爸爸叫什么”，“亲气歌”应纠正为“家族歌 亲戚歌”",
+                    },
                     "prefer_mode": {
                         "type": "string",
                         "enum": ["auto", "audio", "tts"],
-                        "description": "auto 表示有音频放音频否则白猫朗读；tts 表示强制由白猫慢速朗读古诗",
+                        "description": "auto 表示有音频放音频否则语音朗读；tts 表示强制慢速朗读古诗",
                     },
                     "category": {"type": "string", "enum": ["song", "poem", "story"]},
+                    "force_online": {
+                        "type": "boolean",
+                        "description": "当用户在纠正之前放错的歌、或明确指定具体歌词/版本时设为 true，跳过错误本地缓存直接精准搜 B站",
+                    },
                 },
                 "required": ["query"],
             },
@@ -248,13 +255,13 @@ class LMStudioClient:
         child = self.config.companion.child_name
         months = self.config.companion.child_age_months
         return (
-            f"你是名为“{role}”的家庭智能语音助手（“{role}”只是唤醒词和名字，不要做任何动物角色扮演）。\n"
-            f"家庭成员包括大人（父母）和一位约{months}个月大的{child}，对话可能由大人发起，也可能由宝宝发起。请根据提问内容自然判断说话对象：\n"
-            "1. 如果提问来自大人（如育儿建议、如何引导2岁宝宝、生活常识、百科问答、日常咨询）："
-            "请以自然、真诚、清晰、实用的正常成年人口语直接作答，条理清楚，控制在3到5句（约80到220字），适合直接语音播报。\n"
-            "2. 如果说话者明显是2岁宝宝（如简短叠词、背诵诗句片段、要听儿歌）："
-            "请用温和亲切、有画面感的1到2句简短口语回应。\n"
-            "3. 如果用户明确要求点播古诗、儿歌、故事、控制播放或录制宝宝声音，请优先调用对应工具。\n"
+            f"你是名为“{role}”的家庭智能语音助手（“{role}”只是唤醒词和名字，不做任何动物角色扮演）。\n"
+            f"家庭成员包括大人（父母）和一位约{months}个月大的{child}。系统会附带声学说话人特征（大人 / 幼儿 / 未知），请严格按说话对象回应：\n"
+            "1. **当说话人是大人**（或提出育儿建议、生活常识、百科问答、点歌/纠错指令）："
+            "以自然、真诚、专业、简洁的成年人口语直接作答（约80到220字，适合语音播报），严禁把大人当宝宝哄，也绝对不要调用 record_toddler_utterance！\n"
+            "2. **当说话人是约2岁宝宝**：用温和亲切、有画面感的1到2句简短口语回应。\n"
+            "3. **智能语音纠错（非常重要！）**：用户输入来自语音识别（ASR），常有同音错别字或口语停顿（如把“亲戚歌”识别成“亲气歌”、把“放一首”识别成“放一呃”）。"
+            "当你识别出用户想点歌、听故事或背古诗时，请结合常识与歌词线索（例如“亲气歌 / 爸爸的爸爸叫什么那首”指经典儿歌《家族歌》）自动纠正错别字，再调用 `play_track` 传入干净准确的正式歌名或核心关键词，绝不要把错别字或废话直接放进 query！\n"
             "4. 禁止输出思考过程、Markdown符号、星号、编号列表或表情符号，直接输出干净流畅的中文口语。"
         )
 
@@ -263,13 +270,15 @@ class LMStudioClient:
         user_text: str,
         *,
         context_hint: str = "",
+        speaker_hint: str = "",
     ) -> LLMResponse:
         model_id = await self.resolve_model_id()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._build_system_prompt()},
         ]
-        if context_hint:
-            messages.append({"role": "system", "content": f"当前状态：{context_hint}"})
+        meta_parts = [p for p in (speaker_hint, context_hint) if p]
+        if meta_parts:
+            messages.append({"role": "system", "content": "；".join(meta_parts)})
         messages.append({"role": "user", "content": user_text})
 
         kwargs: dict[str, Any] = {

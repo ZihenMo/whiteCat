@@ -53,9 +53,13 @@ class VoiceModelsConfig(BaseModel):
     kws_model_dir: str = "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
     vad_model_path: str = "models/silero_vad.onnx"
     asr_model_dir: str = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    tts_engine: str = "sherpa"  # "sherpa" | "cosyvoice" | "system"
-    sherpa_tts_model_dir: str = "models/matcha-icefall-zh-baker"
+    tts_engine: str = "edge"  # "edge" (natural neural + local failover) | "sherpa" (kokoro/matcha offline) | "cosyvoice" | "system"
+    edge_tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    edge_tts_proxy: str = ""
+    sherpa_tts_model_dir: str = "models/kokoro-multi-lang-v1_1"
+    sherpa_tts_fallback_dir: str = "models/matcha-icefall-zh-baker"
     sherpa_tts_vocoder: str = "models/vocos-22khz-univ.onnx"
+    sherpa_tts_sid: int = 48
     sherpa_tts_speed: float = 0.95
     poem_speed_ratio: float = Field(default=0.80, ge=0.50, le=1.0)
     cosyvoice_base_url: str = "http://127.0.0.1:50000"

@@ -83,6 +83,10 @@ def _clean_extracted_target(raw: str) -> str:
     return s
 
 
+# Words indicating a descriptive/explanatory/corrective request that MUST go to the LLM for smart understanding
+_DESCRIPTIVE_PLAY_RE = re.compile(r"(?:台词|就是|那首|里面|唱的|什么|叫什么|不是|找一首|关于|那个)")
+
+
 def route_fast_path(
     transcript: str,
     tracks: list[dict[str, Any]],
@@ -92,8 +96,13 @@ def route_fast_path(
     animal_game_active: bool = False,
     animal_game_awaiting: bool = False,
     match_animal_fn: Any = None,
+    speaker_kind: str = "unknown",  # "adult" | "toddler" | "unknown"
 ) -> FastAction | None:
-    """Attempt to resolve a spoken utterance locally without touching the LLM."""
+    """Attempt to resolve unambiguous local commands without hitting the LLM.
+
+    Anything requiring ASR typo correction, descriptive song search (e.g. '亲气歌，爸爸的爸爸叫什么'),
+    or open-ended Q&A intentionally returns None so Qwen4-35B-A3b handles it intelligently!
+    """
     text = _strip_role_prefix(transcript, role_name=role_name)
     cleaned = clean_text(text)
     if not cleaned:
@@ -104,7 +113,6 @@ def route_fast_path(
         return FastAction(kind="stop_recording")
 
     if is_recording:
-        # While actively recording toddler speech, do not hijack speech into playback commands
         return None
 
     # 1.5 Guess-the-Animal game flow
@@ -138,7 +146,7 @@ def route_fast_path(
     m_rec = _START_REC_RE.search(text)
     if m_rec:
         target = _clean_extracted_target(m_rec.group(1) or "")
-        matched = match_track_by_query(target, tracks, min_score=0.65) if target else None
+        matched = match_track_by_query(target, tracks, min_score=0.72) if target else None
         return FastAction(
             kind="start_recording",
             params={
@@ -175,42 +183,47 @@ def route_fast_path(
     if _WEEKLY_RE.search(cleaned):
         return FastAction(kind="play_weekly")
 
-    # 4. Explicit TTS recitation request (e.g. "念一下静夜思", "白猫念咏鹅")
+    # 4. Explicit TTS recitation request for an existing short local poem title (e.g. "念咏鹅")
     m_recite = _RECITE_RE.search(text)
-    if m_recite:
+    if m_recite and not _DESCRIPTIVE_PLAY_RE.search(text):
         target = _clean_extracted_target(m_recite.group(1))
-        if target:
-            matched = match_track_by_query(target, tracks, min_score=0.65)
+        if target and len(clean_text(target)) <= 8:
+            matched = match_track_by_query(target, tracks, min_score=0.82)
             if matched:
                 return FastAction(
                     kind="play_track",
                     params={"track": matched.track, "prefer_mode": "tts"},
                 )
 
-    # 5. Explicit play request (e.g. "放一首小燕子", "我要听咏鹅", "听小猪佩奇故事")
+    # 5. Direct play request ONLY for short, unambiguous LOCAL library hits!
+    # Unmatched online searches or descriptive requests ("放亲气歌，爸爸的爸爸叫什么") go to LLM for smart correction!
     m_play = _PLAY_RE.search(text)
-    if m_play:
+    if m_play and not _DESCRIPTIVE_PLAY_RE.search(text):
         target = _clean_extracted_target(m_play.group(1))
-        if target and len(clean_text(target)) >= 2:
-            matched = match_track_by_query(target, tracks, min_score=0.68)
+        t_len = len(clean_text(target))
+        if 2 <= t_len <= 7:
+            matched = match_track_by_query(target, tracks, min_score=0.88)
             if matched:
                 return FastAction(
                     kind="play_track",
                     params={"track": matched.track, "prefer_mode": "auto"},
                 )
-            cat = "story" if "故事" in target else ("poem" if "古诗" in target or "诗" in target else "song")
-            return FastAction(kind="search_online", params={"query": target, "category": cat})
+        # Do NOT blind-search raw ASR text online; let Qwen4-35B-A3b correct typos & call play_track!
+        return None
 
-    # 6. Spontaneous toddler utterance matching (e.g. "鹅鹅鹅", "床前明月光", "小燕子")
-    utterance_match = match_toddler_utterance(text, tracks)
-    if utterance_match is not None:
-        return FastAction(
-            kind="toddler_utterance",
-            params={
-                "track": utterance_match.track,
-                "matched_snippet": utterance_match.matched_snippet,
-                "score": utterance_match.score,
-            },
-        )
+    # 6. Spontaneous toddler poem utterance matching (STRICT guard!)
+    # NEVER trigger for adult speakers, NEVER trigger on long sentences, and ONLY match poem verses (e.g. "鹅鹅鹅")!
+    if speaker_kind != "adult" and 2 <= len(cleaned) <= 10 and not _DESCRIPTIVE_PLAY_RE.search(text):
+        poems_only = [t for t in tracks if t.get("category") == "poem" and t.get("lyrics_text")]
+        utterance_match = match_toddler_utterance(text, poems_only)
+        if utterance_match is not None and utterance_match.match_type in ("lyric_clause", "lyric_fuzzy"):
+            return FastAction(
+                kind="toddler_utterance",
+                params={
+                    "track": utterance_match.track,
+                    "matched_snippet": utterance_match.matched_snippet,
+                    "score": utterance_match.score,
+                },
+            )
 
     return None

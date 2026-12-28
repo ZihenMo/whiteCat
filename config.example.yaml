@@ -48,10 +48,17 @@ voice_models:
   kws_model_dir: "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
   vad_model_path: "models/silero_vad.onnx"
   asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-  # TTS 引擎选择: "sherpa" (默认0显存CPU离线) | "cosyvoice" (可选克隆声线) | "system" (开发兜底)
-  tts_engine: "sherpa"
-  sherpa_tts_model_dir: "models/matcha-icefall-zh-baker"
+  # TTS 引擎选择:
+  #   "edge"     -> 微软晓晓/晓伊自然神经语音（最自然顺耳、0显存，断网自动回退本地 Kokoro/Matcha）
+  #   "sherpa"   -> 纯本地离线 CPU 神经语音（优先 Kokoro v1.1-zh，次选 Matcha，0显存）
+  #   "cosyvoice"-> 可选本地克隆家长声线
+  tts_engine: "edge"
+  edge_tts_voice: "zh-CN-XiaoxiaoNeural"
+  edge_tts_proxy: ""
+  sherpa_tts_model_dir: "models/kokoro-multi-lang-v1_1"
+  sherpa_tts_fallback_dir: "models/matcha-icefall-zh-baker"
   sherpa_tts_vocoder: "models/vocos-22khz-univ.onnx"
+  sherpa_tts_sid: 48
   sherpa_tts_speed: 0.95
   # 朗诵古诗比正常语速慢 20%
   poem_speed_ratio: 0.80

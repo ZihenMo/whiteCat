@@ -118,12 +118,15 @@ class SherpaTTSEngine:
             return
 
         model_dir = self.config.resolve_path(self.config.voice_models.sherpa_tts_model_dir)
+        fallback_dir = self.config.resolve_path(self.config.voice_models.sherpa_tts_fallback_dir)
+        if not model_dir.exists() and fallback_dir.exists():
+            model_dir = fallback_dir
         vocoder_path = self.config.resolve_path(self.config.voice_models.sherpa_tts_vocoder)
         if not model_dir.exists():
             self.detail = f"model dir missing: {model_dir}"
             return
 
-        # 1. Kokoro multi-lang support (optional ultra-warm voice if downloaded)
+        # 1. Kokoro multi-lang support (warm 0-VRAM offline Chinese multi-speaker neural voice)
         kokoro_onnx = model_dir / "model.onnx"
         kokoro_voices = model_dir / "voices.bin"
         tokens = model_dir / "tokens.txt"
@@ -149,14 +152,22 @@ class SherpaTTSEngine:
                     provider="cpu",
                 )
                 self._tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=model_cfg))
+                self._sid = int(self.config.voice_models.sherpa_tts_sid)
                 self.is_ready = True
-                self.detail = "kokoro CPU"
+                self.detail = f"kokoro v1.1 CPU (sid={self._sid})"
                 return
 
-            # 2. Matcha Chinese neural TTS (fast 0-VRAM default)
-            matcha_acoustic = next(model_dir.glob("model-steps-*.onnx"), None) or next(
-                model_dir.glob("*matcha*.onnx"), None
+            # 2. Matcha Chinese neural TTS (fallback if Kokoro not downloaded yet)
+            matcha_dir = model_dir
+            matcha_acoustic = next(matcha_dir.glob("model-steps-*.onnx"), None) or next(
+                matcha_dir.glob("*matcha*.onnx"), None
             )
+            if not matcha_acoustic and fallback_dir.exists():
+                matcha_dir = fallback_dir
+                matcha_acoustic = next(matcha_dir.glob("model-steps-*.onnx"), None)
+                lexicon = matcha_dir / "lexicon.txt"
+                tokens = matcha_dir / "tokens.txt"
+                dict_dir = matcha_dir / "dict"
             if matcha_acoustic and vocoder_path.exists() and tokens.exists():
                 matcha_cfg = sherpa_onnx.OfflineTtsMatchaModelConfig(
                     acoustic_model=str(matcha_acoustic),
@@ -171,6 +182,7 @@ class SherpaTTSEngine:
                     provider="cpu",
                 )
                 self._tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=model_cfg))
+                self._sid = 0
                 self.is_ready = True
                 self.detail = f"matcha CPU ({matcha_acoustic.name})"
                 return
@@ -225,8 +237,9 @@ class SherpaTTSEngine:
         def _gen() -> tuple[np.ndarray, int]:
             pieces: list[np.ndarray] = []
             sr = 22050
+            sid = getattr(self, "_sid", 0)
             for idx, (seg_text, pause_sec) in enumerate(segments):
-                audio = self._tts.generate(seg_text, sid=0, speed=spd)
+                audio = self._tts.generate(seg_text, sid=sid, speed=spd)
                 samples = np.asarray(audio.samples, dtype=np.float32)
                 sr = int(audio.sample_rate)
                 if samples.size == 0:

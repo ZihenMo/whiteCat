@@ -9,6 +9,7 @@ import pytest
 
 from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse, clean_spoken_reply, strip_thinking_tags, trim_to_toddler_sentences
+from app.ai.speaker_age import classify_speaker
 from app.ai.tts.sherpa_tts import sanitize_tts_text, split_speech_segments
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
@@ -26,9 +27,15 @@ class _SpyLLM:
     async def probe_models(self) -> list[str]:
         return ["qwen4-35b-a3b"]
 
-    async def chat_with_tools(self, user_text: str, *, context_hint: str = "") -> LLMResponse:
+    async def chat_with_tools(
+        self,
+        user_text: str,
+        *,
+        context_hint: str = "",
+        speaker_hint: str = "",
+    ) -> LLMResponse:
         self.calls.append(user_text)
-        return LLMResponse(reply_text="白猫在呢，宝宝真可爱！")
+        return LLMResponse(reply_text="我在呢，请问有什么可以帮您？")
 
 
 class _StubTTS:
@@ -119,13 +126,49 @@ def test_fast_router_handles_high_frequency_commands_locally():
     assert recite.kind == "play_track"
     assert recite.params["prefer_mode"] == "tts"
 
-    online = route_fast_path("放一首两只老虎", tracks)
-    assert online.kind == "search_online"
-    assert online.params["query"] == "两只老虎"
+    # Unmatched online searches MUST fall through to LLM for smart ASR typo correction
+    assert route_fast_path("放一首两只老虎", tracks) is None
+    assert route_fast_path("播放亲气歌", tracks) is None
 
-    utter = route_fast_path("鹅鹅鹅", tracks)
+    utter = route_fast_path("鹅鹅鹅", tracks, speaker_kind="toddler")
     assert utter.kind == "toddler_utterance"
     assert utter.params["track"]["title"] == "咏鹅"
+
+
+def test_adult_corrective_song_request_never_triggers_toddler_utterance_or_bad_cache():
+    """Prevents regression where adult saying '亲戚歌就是爸爸的爸爸叫什么那首' triggered toddler praise."""
+    tracks = [
+        {"id": 1, "title": "亲气歌", "category": "song", "lyrics_text": "", "is_blacklisted": False},
+        {"id": 2, "title": "咏鹅", "category": "poem", "lyrics_text": "鹅，鹅，鹅，曲项向天歌。", "is_blacklisted": False},
+    ]
+    assert route_fast_path("亲戚歌就是爸爸的爸爸叫什么那首", tracks, speaker_kind="adult") is None
+    assert route_fast_path("播放亲气歌台词是爸爸的爸爸叫什么那首", tracks, speaker_kind="adult") is None
+    # Even if an adult says a short poem phrase, adult speaker must not trigger toddler auto-praise
+    assert route_fast_path("鹅鹅鹅", tracks, speaker_kind="adult") is None
+
+
+def test_acoustic_speaker_pitch_distinguishes_adult_and_toddler():
+    """Prevents regression in F0 acoustic pitch separation between adult (male/female) and ~2yo toddler."""
+    sr = 16000
+    t = np.linspace(0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+
+    def _voice_wave(f0_hz: float) -> np.ndarray:
+        return (0.25 * np.sin(2 * np.pi * f0_hz * t) + 0.12 * np.sin(4 * np.pi * f0_hz * t)).astype(np.float32)
+
+    male = classify_speaker(_voice_wave(135.0), sr, "放小燕子")
+    assert male.kind == "adult"
+    assert male.median_f0_hz is not None and 125.0 <= male.median_f0_hz <= 145.0
+
+    female = classify_speaker(_voice_wave(215.0), sr, "小狗")
+    assert female.kind == "adult"
+
+    toddler = classify_speaker(_voice_wave(385.0), sr, "鹅鹅鹅")
+    assert toddler.kind == "toddler"
+    assert toddler.median_f0_hz is not None and toddler.median_f0_hz >= 350.0
+
+    # Complex adult sentence stays adult even at high pitch
+    adult_sentence = classify_speaker(_voice_wave(360.0), sr, "亲戚歌就是爸爸的爸爸叫什么那首")
+    assert adult_sentence.kind == "adult"
 
 
 @pytest.mark.asyncio

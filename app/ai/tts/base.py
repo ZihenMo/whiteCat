@@ -27,15 +27,29 @@ class TTSEngine(Protocol):
 
 
 def create_tts_engine(config: AppConfig) -> TTSEngine:
-    """Instantiate configured TTS engine, gracefully falling back to SystemTTSEngine if models missing."""
-    choice = (config.voice_models.tts_engine or "sherpa").strip().lower()
+    """Instantiate configured TTS engine with clean fallback chain (Edge -> Local Sherpa -> System)."""
+    choice = (config.voice_models.tts_engine or "edge").strip().lower()
 
     if choice == "cosyvoice":
         from app.ai.tts.cosyvoice import CosyVoiceTTSEngine
 
         return CosyVoiceTTSEngine(config)
 
-    if choice == "sherpa":
+    if choice in ("edge", "edge_tts"):
+        from app.ai.tts.edge_tts_engine import EdgeTTSEngine
+        from app.ai.tts.sherpa_tts import SherpaTTSEngine
+        from app.ai.tts.system_tts import SystemTTSEngine
+
+        local_fallback: TTSEngine = SherpaTTSEngine(config)
+        if not local_fallback.is_ready:
+            local_fallback = SystemTTSEngine(config)
+        engine = EdgeTTSEngine(config, fallback=local_fallback)
+        if engine.is_ready:
+            return engine
+        logger.warning("edge-tts not available (%s); falling back to %s", engine.detail, local_fallback.name)
+        return local_fallback
+
+    if choice in ("sherpa", "kokoro", "matcha"):
         from app.ai.tts.sherpa_tts import SherpaTTSEngine
 
         engine = SherpaTTSEngine(config)

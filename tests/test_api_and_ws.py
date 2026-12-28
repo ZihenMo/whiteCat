@@ -48,9 +48,15 @@ class _FakeLLM:
     async def probe_models(self) -> list[str]:
         return ["qwen4-35b-a3b"]
 
-    async def chat_with_tools(self, user_text: str, *, context_hint: str = "") -> LLMResponse:
+    async def chat_with_tools(
+        self,
+        user_text: str,
+        *,
+        context_hint: str = "",
+        speaker_hint: str = "",
+    ) -> LLMResponse:
         self.call_count += 1
-        return LLMResponse(reply_text="白猫陪宝宝玩！")
+        return LLMResponse(reply_text="我在呢！")
 
 
 def _make_wav_bytes(duration_sec: float = 0.5, sr: int = 16000) -> bytes:

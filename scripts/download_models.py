@@ -43,6 +43,12 @@ MODELS = {
         "extract": False,
         "check": "vocos-22khz-univ.onnx",
     },
+    "kokoro": {
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2",
+        "filename": "kokoro-multi-lang-v1_1.tar.bz2",
+        "extract": True,
+        "check": "kokoro-multi-lang-v1_1/model.onnx",
+    },
 }
 
 

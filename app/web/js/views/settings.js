@@ -131,11 +131,23 @@ export async function renderSettingsView(container, ctx) {
         </div>
 
         <div class="field">
-          <label>TTS 引擎（推荐 sherpa 纯 CPU 0显存）</label>
+          <label>TTS 语音引擎（均 0 显存占用）</label>
           <select name="tts_engine">
-            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>sherpa-onnx 离线 CPU（推荐 · 0显存）</option>
-            <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
+            <option value="edge" ${s.tts_engine === "edge" ? "selected" : ""}>Edge-TTS 自然神经语音（推荐 · 真人感最强 · 断网自动回退本地）</option>
+            <option value="sherpa" ${s.tts_engine === "sherpa" ? "selected" : ""}>纯本地离线 CPU（Kokoro v1.1 / Matcha · 极速 0 联网）</option>
             <option value="cosyvoice" ${s.tts_engine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
+            <option value="system" ${s.tts_engine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>Edge-TTS 音色选择</label>
+          <select name="edge_tts_voice">
+            <option value="zh-CN-XiaoxiaoNeural" ${s.edge_tts_voice === "zh-CN-XiaoxiaoNeural" ? "selected" : ""}>晓晓（温暖亲切女声 · 推荐）</option>
+            <option value="zh-CN-XiaoyiNeural" ${s.edge_tts_voice === "zh-CN-XiaoyiNeural" ? "selected" : ""}>晓伊（甜美活泼女声）</option>
+            <option value="zh-CN-XiaohanNeural" ${s.edge_tts_voice === "zh-CN-XiaohanNeural" ? "selected" : ""}>晓涵（温柔舒缓女声）</option>
+            <option value="zh-CN-YunxiNeural" ${s.edge_tts_voice === "zh-CN-YunxiNeural" ? "selected" : ""}>云希（温和阳光男声）</option>
+            <option value="zh-CN-YunyangNeural" ${s.edge_tts_voice === "zh-CN-YunyangNeural" ? "selected" : ""}>云扬（沉稳清晰男声）</option>
           </select>
         </div>
 
@@ -215,7 +227,8 @@ export async function renderSettingsView(container, ctx) {
       child_age_months: Number(fd.get("child_age_months") || 24),
       llm_base_url: fd.get("llm_base_url"),
       llm_model: fd.get("llm_model") || "auto",
-      tts_engine: fd.get("tts_engine") || "sherpa",
+      tts_engine: fd.get("tts_engine") || "edge",
+      edge_tts_voice: fd.get("edge_tts_voice") || "zh-CN-XiaoxiaoNeural",
       input_device_name: fd.get("input_device_name") || "",
       auto_save_utterance_clips: e.currentTarget.querySelector('[name="auto_save_utterance_clips"]').checked,
       enable_bilibili_search: e.currentTarget.querySelector('[name="enable_bilibili_search"]').checked,
