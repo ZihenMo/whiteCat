@@ -18,7 +18,31 @@ export async function renderSettingsView(container, ctx) {
     }
   }
 
-  const outputs = (cachedDevices && cachedDevices.outputs) || [];
+  const rawOutputs = (cachedDevices && cachedDevices.outputs) || [];
+  // Filter out 8kHz HFP degraded devices and deduplicate by name (prefer WASAPI > DirectSound > MME)
+  const hostRank = (api) => {
+    const u = String(api || "").toUpperCase();
+    if (u.includes("WASAPI")) return 3;
+    if (u.includes("DIRECTSOUND")) return 2;
+    if (u.includes("MME")) return 1;
+    return 0;
+  };
+  const byName = new Map();
+  for (const d of rawOutputs) {
+    if (d.is_hfp_warning) continue;
+    const prev = byName.get(d.name);
+    if (!prev || hostRank(d.hostapi) > hostRank(prev.hostapi)) {
+      byName.set(d.name, d);
+    }
+  }
+  const outputs = Array.from(byName.values());
+  const targetOut = (s.resolved_output_device || s.output_device_name || "").toLowerCase();
+  let matchedOutName = "";
+  if (targetOut) {
+    const exact = outputs.find((d) => d.name.toLowerCase() === targetOut);
+    const partial = outputs.find((d) => d.name.toLowerCase().includes(targetOut));
+    matchedOutName = (exact || partial)?.name || "";
+  }
 
   container.innerHTML = `
     <section class="card">
@@ -85,10 +109,9 @@ export async function renderSettingsView(container, ctx) {
             <option value="">系统默认输出</option>
             ${outputs
               .map((d) => {
-                const selected =
-                  s.output_device_name && d.name.toLowerCase().includes(s.output_device_name.toLowerCase());
+                const selected = matchedOutName && d.name === matchedOutName;
                 return `<option value="${escapeHtml(d.name)}" ${selected ? "selected" : ""}>
-                  ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]${d.is_hfp_warning ? " ⚠️HFP降级" : ""}
+                  ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]
                 </option>`;
               })
               .join("")}
