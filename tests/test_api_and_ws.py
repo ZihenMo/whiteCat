@@ -287,7 +287,7 @@ def test_ws_ptt_stop_does_not_block_receive_loop(tmp_path: Path):
             assert init_msg["data"]["conversation_active"] is False
 
             ws.send_json({"type": "ptt_start"})
-            ws.send_bytes((np.ones(1600, dtype=np.int16) * 1000).tobytes())
+            ws.send_bytes((np.ones(4800, dtype=np.int16) * 1000).tobytes())
             ws.send_json({"type": "ptt_stop"})
             ws.send_json({"type": "ping"})
 
@@ -436,9 +436,12 @@ def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Pat
     assert "btn-hero-stop" not in home_js
     assert "text-drawer" not in home_js
     assert "now-playing" not in home_js
-    assert "volume-rail" in home_js
+    assert "volume-hud" in home_js
+    assert "volume-rail" not in home_js
+    assert 'class="card voice-hero' not in home_js
     assert "input type=\"range\"" not in home_js
     assert "setPointerCapture" in home_js
+    assert "pointerdown" in home_js
     assert "pointermove" in home_js
     assert "松开发送" in home_js
     assert "withListeningPending" in animals_js
@@ -452,6 +455,9 @@ def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Pat
     assert "ui-switch" in css
     assert "speech-dock" in css
     assert "state-pill.stoppable" in css
+    assert ".volume-hud" in css
+    assert ".volume-rail" not in css
+    assert "top: 32dvh" in css
     assert ".status-dot.warn" in css
     assert "escapeHtml" in markdown_js
     assert "javascript:" not in markdown_js

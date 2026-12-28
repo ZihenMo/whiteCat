@@ -1,11 +1,13 @@
-/** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and borderless vertical volume slider. */
+/** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229d";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
+import { apiFetch } from "/static/js/api.js?v=20261229e";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229e";
 
 let _ctxRef = null;
 let _windowReleaseBound = false;
-let _volumeDragging = false;
+let _volumeGesture = null;
+let _volumeHideTimer = null;
+let _homeGestureAbort = null;
 
 export function setOrbAudioLevel(level) {
   const stage = document.getElementById("orb-stage");
@@ -44,18 +46,34 @@ async function _handleGlobalPointerRelease() {
   updateHomeViewInPlace(store);
 }
 
+function _paintVolumeHud(value, cap) {
+  const hud = document.getElementById("volume-hud");
+  if (!hud) return;
+  const clamped = Math.max(5, Math.min(cap, Number(value)));
+  const ratio = (clamped - 5) / Math.max(1, cap - 5);
+  hud.style.setProperty("--vol-ratio", ratio.toFixed(4));
+  hud.setAttribute("aria-valuenow", String(Math.round(clamped)));
+  hud.setAttribute("aria-valuemax", String(cap));
+  const label = document.getElementById("volume-hud-value");
+  if (label) {
+    label.textContent = `${Math.round(clamped)}%`;
+    label.title = `护耳上限 ${cap}%`;
+  }
+}
+
 export function mountHomeView(container, ctx) {
   _ctxRef = ctx;
-  _volumeDragging = false;
+  _volumeGesture = null;
+  clearTimeout(_volumeHideTimer);
+  _homeGestureAbort?.abort();
   const { store, micStreamer, showToast } = ctx;
   const micOk = MicStreamer.isSupported();
   const pb = store.playback || {};
   const capPct = Math.round(Number(pb.max_volume_cap ?? 0.7) * 100);
   const volPct = Math.max(5, Math.min(Math.round(Number(pb.volume ?? 0.5) * 100), capPct));
-  const initialRatio = (volPct - 5) / Math.max(1, capPct - 5);
 
   container.innerHTML = `
-    <section class="card voice-hero home-voice-panel">
+    <section class="voice-hero home-voice-panel" aria-label="语音控制">
       <div class="orb-layout">
         <div id="orb-stage" class="orb-stage">
           <div class="orb-ring r3"></div>
@@ -67,25 +85,6 @@ export function mountHomeView(container, ctx) {
             <span class="orb-sub" id="orb-sub">松开立即识别执行</span>
           </button>
         </div>
-        <div class="volume-rail" aria-label="音量控制">
-          <span class="volume-rail-icon" aria-hidden="true">🔊</span>
-          <div
-            class="volume-rail-track"
-            id="vol-track"
-            role="slider"
-            tabindex="0"
-            aria-label="音量"
-            aria-orientation="vertical"
-            aria-valuemin="5"
-            aria-valuemax="${capPct}"
-            aria-valuenow="${volPct}"
-            style="--vol-ratio:${initialRatio.toFixed(4)}"
-          >
-            <div class="volume-rail-fill" aria-hidden="true"></div>
-            <div class="volume-rail-thumb" id="vol-thumb" aria-hidden="true"></div>
-          </div>
-          <span class="volume-rail-value" id="vol-label">${volPct}%</span>
-        </div>
       </div>
 
       ${
@@ -94,18 +93,25 @@ export function mountHomeView(container, ctx) {
           : ""
       }
     </section>
-  `;
 
-  async function ctrl(action, value = undefined) {
-    try {
-      const res = await apiFetch("/api/playback/control", { method: "POST", body: { action, value } });
-      if (res && res.playback) store.playback = { ...store.playback, ...res.playback };
-      return true;
-    } catch (err) {
-      showToast(err.message);
-      return false;
-    }
-  }
+    <div
+      id="volume-hud"
+      class="volume-hud"
+      role="status"
+      aria-label="音量"
+      aria-hidden="true"
+      aria-valuemin="5"
+      aria-valuemax="${capPct}"
+      aria-valuenow="${volPct}"
+    >
+      <span class="volume-hud-icon" aria-hidden="true">🔊</span>
+      <div class="volume-hud-track" aria-hidden="true">
+        <div class="volume-hud-fill"></div>
+        <div class="volume-hud-thumb"></div>
+      </div>
+      <span class="volume-hud-value" id="volume-hud-value">${volPct}%</span>
+    </div>
+  `;
 
   if (!_windowReleaseBound) {
     _windowReleaseBound = true;
@@ -113,6 +119,160 @@ export function mountHomeView(container, ctx) {
     window.addEventListener("pointercancel", _handleGlobalPointerRelease);
     window.addEventListener("blur", _handleGlobalPointerRelease);
   }
+
+  // Volume gesture: vertical swipe on any blank home area opens the floating HUD and adjusts live.
+  const abort = new AbortController();
+  _homeGestureAbort = abort;
+  const signal = abort.signal;
+  const hud = container.querySelector("#volume-hud");
+
+  const readCap = () => Math.round(Number(store.playback?.max_volume_cap ?? 0.7) * 100);
+  const readVolume = () => Math.round(Number(store.playback?.volume ?? 0.5) * 100);
+  let lastCommitted = volPct;
+
+  let volumePending = null;
+  let volumeSending = false;
+  async function pumpVolumeCommits() {
+    if (volumeSending) return;
+    volumeSending = true;
+    try {
+      while (volumePending !== null) {
+        const next = volumePending;
+        volumePending = null;
+        try {
+          const res = await apiFetch("/api/playback/control", {
+            method: "POST",
+            body: { action: "volume", value: next / 100 },
+          });
+          lastCommitted = next;
+          if (res && res.playback) {
+            if (_volumeGesture?.active) {
+              store.playback = { ...store.playback, ...res.playback, volume: store.playback.volume };
+            } else {
+              store.playback = { ...store.playback, ...res.playback };
+              updateHomeViewInPlace(store);
+            }
+          }
+        } catch (err) {
+          volumePending = null;
+          store.playback.volume = lastCommitted / 100;
+          if (!_volumeGesture?.active) updateHomeViewInPlace(store);
+          showToast?.(err.message || "音量调节失败", 2600);
+          break;
+        }
+      }
+    } finally {
+      volumeSending = false;
+    }
+  }
+  const queueVolumeCommit = (value) => {
+    volumePending = Math.max(5, Math.min(readCap(), Math.round(value)));
+    pumpVolumeCommits();
+  };
+  const paintVolume = (rawValue) => {
+    const cap = readCap();
+    const value = Math.max(5, Math.min(cap, Number(rawValue)));
+    store.playback.volume = value / 100;
+    _paintVolumeHud(value, cap);
+    return value;
+  };
+
+  const showHud = () => {
+    clearTimeout(_volumeHideTimer);
+    if (!hud) return;
+    hud.classList.add("visible");
+    hud.setAttribute("aria-hidden", "false");
+  };
+  const scheduleHudHide = () => {
+    clearTimeout(_volumeHideTimer);
+    _volumeHideTimer = setTimeout(() => {
+      if (_volumeGesture?.active) return;
+      hud?.classList.remove("visible");
+      hud?.setAttribute("aria-hidden", "true");
+    }, 900);
+  };
+
+  const releaseCapture = (pointerId) => {
+    try {
+      if (pointerId !== undefined && container.hasPointerCapture?.(pointerId)) {
+        container.releasePointerCapture(pointerId);
+      }
+    } catch (_) {}
+  };
+
+  container.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (store.tab !== "home" || store.pttHolding) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (_volumeGesture) return;
+      const target = e.target;
+      if (target instanceof Element && target.closest("button, a, input, select, textarea, label, .notice")) {
+        return;
+      }
+      _volumeGesture = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startVolume: readVolume(),
+        active: false,
+        current: readVolume(),
+        lastPushAt: 0,
+      };
+      try {
+        container.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    },
+    { signal }
+  );
+
+  container.addEventListener(
+    "pointermove",
+    (e) => {
+      const gesture = _volumeGesture;
+      if (!gesture || e.pointerId !== gesture.pointerId) return;
+      const dy = e.clientY - gesture.startY;
+      const dx = e.clientX - gesture.startX;
+      if (!gesture.active) {
+        if (Math.abs(dy) < 12) return;
+        if (Math.abs(dy) <= Math.abs(dx) * 1.15) {
+          _volumeGesture = null;
+          releaseCapture(gesture.pointerId);
+          return;
+        }
+        gesture.active = true;
+        gesture.lastPushAt = 0;
+        showHud();
+        paintVolume(gesture.startVolume);
+      }
+      e.preventDefault();
+      const span = Math.max(180, window.innerHeight * 0.32);
+      const cap = readCap();
+      const raw = gesture.startVolume + (-dy / span) * (cap - 5);
+      gesture.current = paintVolume(raw);
+      const now = performance.now();
+      if (now - gesture.lastPushAt >= 80) {
+        gesture.lastPushAt = now;
+        queueVolumeCommit(gesture.current);
+      }
+    },
+    { signal, passive: false }
+  );
+
+  const finishVolumeGesture = (e) => {
+    const gesture = _volumeGesture;
+    if (!gesture) return;
+    if (e?.pointerId !== undefined && e.pointerId !== gesture.pointerId) return;
+    const wasActive = gesture.active;
+    const finalValue = gesture.current;
+    _volumeGesture = null;
+    releaseCapture(gesture.pointerId);
+    if (!wasActive) return;
+    queueVolumeCommit(finalValue);
+    scheduleHudHide();
+  };
+  container.addEventListener("pointerup", finishVolumeGesture, { signal });
+  container.addEventListener("pointercancel", finishVolumeGesture, { signal });
 
   const orbBtn = container.querySelector("#btn-voice-orb");
   orbBtn?.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -145,91 +305,6 @@ export function mountHomeView(container, ctx) {
       updateHomeViewInPlace(store);
       showToast(err.message, 4000);
     }
-  });
-
-  const volTrack = container.querySelector("#vol-track");
-  const volLabel = container.querySelector("#vol-label");
-  const readCap = () => Math.round(Number(store.playback?.max_volume_cap ?? pb.max_volume_cap ?? 0.7) * 100);
-  let committedValue = volPct;
-
-  const paintVolume = (value) => {
-    const cap = readCap();
-    const clamped = Math.max(5, Math.min(cap, Math.round(value)));
-    const ratio = (clamped - 5) / Math.max(1, cap - 5);
-    store.playback.volume = clamped / 100;
-    if (volTrack) {
-      volTrack.style.setProperty("--vol-ratio", ratio.toFixed(4));
-      volTrack.setAttribute("aria-valuemax", String(cap));
-      volTrack.setAttribute("aria-valuenow", String(clamped));
-      volTrack.title = `音量 ${clamped}% · 护耳上限 ${cap}%`;
-    }
-    if (volLabel) {
-      volLabel.textContent = `${clamped}%`;
-      volLabel.title = `护耳上限 ${cap}%`;
-    }
-    return clamped;
-  };
-
-  const valueFromClientY = (clientY) => {
-    const rect = volTrack.getBoundingClientRect();
-    if (!rect.height) return committedValue;
-    const ratio = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
-    const cap = readCap();
-    return 5 + ratio * (cap - 5);
-  };
-
-  const commitVolume = async (value) => {
-    const clamped = Math.max(5, Math.min(readCap(), Math.round(value)));
-    if (clamped === committedValue) return;
-    const ok = await ctrl("volume", clamped / 100);
-    if (ok) {
-      committedValue = clamped;
-    } else {
-      paintVolume(committedValue);
-    }
-  };
-
-  volTrack?.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    _volumeDragging = true;
-    volTrack.classList.add("dragging");
-    try {
-      volTrack.setPointerCapture(e.pointerId);
-    } catch (_) {}
-    paintVolume(valueFromClientY(e.clientY));
-  });
-  volTrack?.addEventListener("pointermove", (e) => {
-    if (!_volumeDragging) return;
-    e.preventDefault();
-    paintVolume(valueFromClientY(e.clientY));
-  });
-  const endVolumeDrag = (e) => {
-    if (!_volumeDragging) return;
-    _volumeDragging = false;
-    volTrack.classList.remove("dragging");
-    try {
-      if (e?.pointerId !== undefined && volTrack.hasPointerCapture?.(e.pointerId)) {
-        volTrack.releasePointerCapture(e.pointerId);
-      }
-    } catch (_) {}
-    const finalValue = Math.round(Number(store.playback?.volume ?? 0.5) * 100);
-    commitVolume(finalValue);
-  };
-  volTrack?.addEventListener("pointerup", endVolumeDrag);
-  volTrack?.addEventListener("pointercancel", endVolumeDrag);
-  volTrack?.addEventListener("lostpointercapture", endVolumeDrag);
-  volTrack?.addEventListener("keydown", (e) => {
-    const cap = readCap();
-    const current = Math.round(Number(store.playback?.volume ?? 0.5) * 100);
-    let next = null;
-    if (e.key === "ArrowUp" || e.key === "ArrowRight") next = Math.min(cap, current + 5);
-    else if (e.key === "ArrowDown" || e.key === "ArrowLeft") next = Math.max(5, current - 5);
-    else if (e.key === "Home") next = 5;
-    else if (e.key === "End") next = cap;
-    if (next === null) return;
-    e.preventDefault();
-    const painted = paintVolume(next);
-    commitVolume(painted);
   });
 
   updateHomeViewInPlace(store);
@@ -286,21 +361,8 @@ export function updateHomeViewInPlace(store) {
     if (orbSub) orbSub.textContent = "按住说话，松开发送";
   }
 
-  if (_volumeDragging) return;
+  if (_volumeGesture?.active) return;
   const volPct = Math.round(Number(store.playback?.volume ?? 0) * 100);
   const capPct = Math.round(Number(store.playback?.max_volume_cap ?? 0.7) * 100);
-  const clamped = Math.max(5, Math.min(volPct, capPct));
-  const ratio = (clamped - 5) / Math.max(1, capPct - 5);
-  const track = document.getElementById("vol-track");
-  if (track) {
-    track.style.setProperty("--vol-ratio", ratio.toFixed(4));
-    track.setAttribute("aria-valuemax", String(capPct));
-    track.setAttribute("aria-valuenow", String(clamped));
-    track.title = `音量 ${volPct}% · 护耳上限 ${capPct}%`;
-  }
-  const volLabel = document.getElementById("vol-label");
-  if (volLabel) {
-    volLabel.textContent = `${clamped}%`;
-    volLabel.title = `护耳上限 ${capPct}%`;
-  }
+  _paintVolumeHud(volPct, capPct);
 }

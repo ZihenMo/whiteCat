@@ -324,6 +324,50 @@ async def test_filler_noise_ignored_and_poem_recitation_caches_seamlessly(tmp_pa
     assert len(stub_tts.calls) == first_call_count  # 0ms cache hit!
 
 
+@pytest.mark.asyncio
+async def test_state_machine_ignores_silence_and_unvoiced_single_char_hallucination(tmp_path: Path):
+    """Silent PTT or silent-noise ASR hallucination like '我。' must never reach the LLM."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+
+    class _CountingASR(_StubASR):
+        def __init__(self, fixed_text: str) -> None:
+            super().__init__(fixed_text=fixed_text)
+            self.calls = 0
+
+        async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+            self.calls += 1
+            return self.fixed_text
+
+    repo = Repository(cfg.db_path)
+    spy_llm = _SpyLLM()
+    stub_asr = _CountingASR(fixed_text="我。")
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=stub_asr,  # type: ignore[arg-type]
+        tts=_StubTTS(),  # type: ignore[arg-type]
+        llm=spy_llm,  # type: ignore[arg-type]
+    )
+
+    silent = await sm.handle_audio_utterance(np.zeros(8000, dtype=np.float32), sample_rate=16000, source="web_ptt")
+    assert silent["status"] == "ignored_silence"
+    assert stub_asr.calls == 0
+    assert spy_llm.calls == []
+
+    # Non-silent noise that still reaches ASR can hallucinate a single unvoiced char; reject it.
+    hiss = await sm.handle_audio_utterance(np.full(8000, 0.03, dtype=np.float32), sample_rate=16000, source="web_ptt")
+    assert hiss["status"] == "ignored_filler"
+    assert stub_asr.calls == 1
+    assert spy_llm.calls == []
+    assert sm.state == "IDLE"
+
+
 def test_qwen3_stream_synthesize_uses_single_generation_for_full_reply():
     """Ensures multi-sentence replies keep one prosody/loudness context instead of per-sentence synthesis."""
     cfg = AppConfig()

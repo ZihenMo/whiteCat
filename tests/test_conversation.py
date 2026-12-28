@@ -118,7 +118,20 @@ def _pcm16(seconds: float = 0.2, sr: int = 16000) -> bytes:
 
 
 def test_dismiss_phrases_route_to_fast_conversation_dismiss():
-    for phrase in ["退下吧", "白猫退下吧", "白猫，退下吧。", "退下", "退下了", "休息吧", "休息一下"]:
+    for phrase in [
+        "退下吧",
+        "白猫退下吧",
+        "白猫，退下吧。",
+        "嗯，退一下吧",
+        "退一下",
+        "退下去",
+        "退下啦",
+        "退吧",
+        "退下",
+        "退下了",
+        "休息吧",
+        "休息一下",
+    ]:
         action = route_fast_path(phrase, [])
         assert action is not None, phrase
         assert action.kind == "conversation_dismiss", phrase
@@ -235,6 +248,19 @@ async def test_disabling_continuous_mode_stops_active_session_and_returns_to_sta
         and data.get("reason") == "dismissed"
         for event, data in sm.events
     )
+
+
+@pytest.mark.asyncio
+async def test_ptt_silence_is_ignored_without_asr_or_llm():
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    await im.start_ptt("c1")
+    im.feed_ptt_chunk("c1", np.zeros(8000, dtype=np.int16).tobytes())
+    result = await im.stop_ptt("c1")
+
+    assert result["status"] == "ignored_silence"
+    assert sm.utterances == []
+    assert sm.state == "IDLE"
 
 
 @pytest.mark.asyncio

@@ -74,6 +74,29 @@ def transcript_matches_wake_word(transcript: str, wake_word: str) -> bool:
     return False
 
 
+def pcm_has_speech_energy(pcm_float32: np.ndarray, sample_rate: int = 16000) -> bool:
+    """Energy-based fallback speech gate for PTT clips when Silero VAD is unavailable."""
+    if pcm_float32 is None or pcm_float32.size < int(sample_rate * 0.15):
+        return False
+    arr = np.asarray(pcm_float32, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+    overall_rms = float(np.sqrt(np.mean(np.square(arr))))
+    if overall_rms < 0.004:
+        return False
+    frame_len = max(1, int(sample_rate * 0.032))
+    hop = max(1, int(sample_rate * 0.016))
+    active_frames = 0
+    for start in range(0, arr.size - frame_len + 1, hop):
+        frame = arr[start : start + frame_len]
+        frame_rms = float(np.sqrt(np.mean(np.square(frame))))
+        if frame_rms >= 0.012:
+            active_frames += 1
+            if active_frames >= 3:
+                return True
+    return False
+
+
 def _load_valid_tokens(tokens_path: Path) -> set[str]:
     valid: set[str] = set()
     if not tokens_path.exists():
@@ -259,6 +282,27 @@ class VadEngine:
                 if full.size >= int(0.25 * self.sample_rate):
                     segments.append(full)
         return segments
+
+    def has_speech(self, pcm_float32: np.ndarray) -> bool:
+        """Return True when a recorded clip contains actual speech rather than silence/noise."""
+        if pcm_float32 is None or pcm_float32.size < int(self.sample_rate * 0.15):
+            return False
+        arr = np.asarray(pcm_float32, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        if self._vad is None:
+            return pcm_has_speech_energy(arr, self.sample_rate)
+        self.reset()
+        try:
+            segments: list[np.ndarray] = []
+            chunk_size = max(1, self.sample_rate)
+            for start in range(0, arr.size, chunk_size):
+                segments.extend(self.feed(arr[start : start + chunk_size]))
+            segments.extend(self.flush())
+        finally:
+            self.reset()
+        speech_samples = sum(int(seg.size) for seg in segments)
+        return speech_samples >= int(self.sample_rate * 0.10)
 
     def flush(self) -> list[np.ndarray]:
         if self._vad is not None:

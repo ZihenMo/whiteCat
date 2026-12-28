@@ -18,7 +18,8 @@ _STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
 
 # Explicit dismissal commands that end continuous conversation without calling the LLM.
 _DISMISS_RE = re.compile(
-    r"^(?:(?:小)?白猫)*(?:你)?(?:先|可以)?(?:退下|退下吧|退下了|退下去|休息吧|休息一下)(?:吧|了)?(?:(?:小)?白猫)*$"
+    r"^(?:[嗯啊哎诶哦]+)?(?:(?:小)?白猫)?(?:你)?(?:先|可以|就)?"
+    r"(?:退下(?:去)?|退一下|退一退|退吧|休息)(?:一下)?(?:吧|了|啦)?(?:(?:小)?白猫)?$"
 )
 
 # Playback control patterns

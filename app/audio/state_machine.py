@@ -17,7 +17,7 @@ from app.ai.agent_tools import fetch_weather, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
 from app.ai.fast_router import FastAction, route_fast_path
 from app.ai.llm import LMStudioClient
-from app.ai.speaker_age import SpeakerProfile, classify_speaker
+from app.ai.speaker_age import SpeakerProfile, classify_speaker, estimate_median_f0_hz
 from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
 from app.audio.chimes import apply_cosine_fades, generate_cue
@@ -600,7 +600,16 @@ class InteractionStateMachine:
     ) -> dict[str, Any]:
         """Interrupt previous audio, transcribe utterance, and route via Fast-Path -> LLM."""
         if pcm_float32.size < int(sample_rate * 0.15):
+            await self._set_state("IDLE")
             return {"status": "ignored_too_short"}
+        rms = float(np.sqrt(np.mean(np.square(pcm_float32))))
+        peak = float(np.max(np.abs(pcm_float32)))
+        if rms < 0.0025 and peak < 0.015:
+            logger.info(
+                "[ASR][%s] ignored silent audio rms=%.4f peak=%.4f", source, rms, peak
+            )
+            await self._set_state("IDLE")
+            return {"status": "ignored_silence"}
 
         # Stop any active game sequence or speech/media immediately BEFORE waiting for _busy_lock
         await self._set_state("THINKING", "已收到，正在听...")
@@ -616,6 +625,17 @@ class InteractionStateMachine:
                 logger.info("[ASR][%s] ignored empty/filler transcript=%r", source, transcript)
                 await self._set_state("IDLE")
                 return {"status": "ignored_filler"}
+            if len(cleaned_tr) == 1:
+                _, voiced_frames = estimate_median_f0_hz(pcm_float32, sample_rate)
+                if voiced_frames < 3:
+                    logger.info(
+                        "[ASR][%s] ignored unvoiced single-char transcript=%r voiced_frames=%d",
+                        source,
+                        transcript,
+                        voiced_frames,
+                    )
+                    await self._set_state("IDLE")
+                    return {"status": "ignored_filler"}
             await self._emit("asr_transcript", {"text": transcript, "source": source})
             return await self._dispatch_transcript(
                 transcript, raw_pcm=pcm_float32, sample_rate=sample_rate, source=source, started_at=t0

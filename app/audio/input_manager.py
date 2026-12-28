@@ -9,7 +9,12 @@ from typing import Any
 
 import numpy as np
 
-from app.ai.wake_vad import VadEngine, WakeWordEngine, transcript_matches_wake_word
+from app.ai.wake_vad import (
+    VadEngine,
+    WakeWordEngine,
+    pcm_has_speech_energy,
+    transcript_matches_wake_word,
+)
 from app.audio.player import list_audio_devices
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -100,6 +105,12 @@ class AudioInputManager:
     def clear_ptt_processing(self, client_id: str) -> None:
         self._ptt_busy.discard(client_id)
 
+    def _ptt_has_speech(self, pcm: np.ndarray) -> bool:
+        checker = getattr(self.vad, "has_speech", None)
+        if callable(checker):
+            return bool(checker(pcm))
+        return pcm_has_speech_energy(pcm, self.config.audio.sample_rate)
+
     async def stop_ptt(self, client_id: str) -> dict[str, Any]:
         chunks = self._ptt_buffers.pop(client_id, [])
         if not chunks:
@@ -110,11 +121,27 @@ class AudioInputManager:
                 await self.sm._set_state("IDLE")
             return {"status": "empty"}
         pcm = np.concatenate(chunks)
+        samplerate = self.config.audio.sample_rate
         if self.sm.state == "RECORDING_CLIP":
-            self.sm.append_recording_pcm(pcm, self.config.audio.sample_rate)
+            self.sm.append_recording_pcm(pcm, samplerate)
             return {"status": "appended_to_recording"}
+        if not self._ptt_has_speech(pcm):
+            duration_sec = pcm.size / float(samplerate) if samplerate else 0.0
+            rms = float(np.sqrt(np.mean(np.square(pcm)))) if pcm.size else 0.0
+            peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
+            logger.info(
+                "[PTT][%s] ignored no-speech clip duration=%.2fs rms=%.4f peak=%.4f",
+                client_id,
+                duration_sec,
+                rms,
+                peak,
+            )
+            await self.sm._set_state("IDLE")
+            result = {"status": "ignored_silence"}
+            await self._after_turn_result(client_id, result, via="ptt", from_stream=False)
+            return result
         result = await self.sm.handle_audio_utterance(
-            pcm, sample_rate=self.config.audio.sample_rate, source="web_ptt"
+            pcm, sample_rate=samplerate, source="web_ptt"
         )
         await self._after_turn_result(client_id, result, via="ptt", from_stream=False)
         return result
