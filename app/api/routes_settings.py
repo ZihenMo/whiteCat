@@ -36,7 +36,7 @@ async def health(request: Request) -> dict[str, Any]:
                 "base_url": rt.config.llm.base_url,
                 "configured_model": rt.config.llm.model,
                 "available_models": models,
-                "online": len(models) > 0,
+                "online": rt.llm.server_reachable or len(models) > 0,
                 "disable_thinking": rt.config.llm.disable_thinking,
             },
         },

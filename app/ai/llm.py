@@ -200,6 +200,7 @@ class LMStudioClient:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._resolved_model: str | None = None
+        self.server_reachable: bool = False
         self._client = self._build_client()
 
     def _build_client(self) -> AsyncOpenAI:
@@ -225,16 +226,21 @@ class LMStudioClient:
             async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
                 resp = await client.get(url, headers=headers)
                 resp.raise_for_status()
+                self.server_reachable = True
                 payload = resp.json()
                 data = payload.get("data") or []
-                return [
+                models = [
                     str(item["id"])
                     for item in data
                     if isinstance(item, dict)
                     and item.get("id")
                     and "embed" not in str(item["id"]).lower()
                 ]
+                if not models and self.config.llm.model and self.config.llm.model.lower() != "auto":
+                    return [self.config.llm.model]
+                return models
         except Exception as exc:
+            self.server_reachable = False
             logger.debug("LLM server probe failed: %s", exc)
             return []
 
