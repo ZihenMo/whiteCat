@@ -354,7 +354,7 @@ class Qwen3TTSEngine:
                     }
                     if instruct and self._supports_instruct:
                         kwargs["instruct"] = instruct
-                    if stop_criteria is not None:
+                    if stop_criteria is not None and "cuda-graphs" not in self._device:
                         kwargs["stopping_criteria"] = stop_criteria
 
                     try:
