@@ -933,6 +933,8 @@ class InteractionStateMachine:
 
     async def interrupt_for_barge_in(self) -> None:
         """Wake-word barge-in: mute everything now but keep the song breakpoint resumable."""
+        # Save the breakpoint first: straight interrupt() would lose a still-playing song.
+        await self._ensure_music_suspended()
         try:
             await self.player.interrupt(drop_suspended=False)
         except Exception:
