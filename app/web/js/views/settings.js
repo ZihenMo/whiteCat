@@ -54,15 +54,23 @@ export async function renderSettingsView(container, ctx) {
     if (u.includes("MME")) return 1;
     return 0;
   };
+  const nonHfpOutputs = rawOutputs.filter((d) => d && !d.is_hfp_warning);
+  // On Windows, PortAudio exposes MME (31-char truncated), DirectSound, WASAPI, and WDM-KS (stale BT pins).
+  // Windows Sound Settings itself only lists WASAPI endpoints, so prefer WASAPI exclusively when available.
+  const wasapiOutputs = nonHfpOutputs.filter((d) => String(d.hostapi || "").toUpperCase().includes("WASAPI"));
+  const candidateOutputs = wasapiOutputs.length > 0 ? wasapiOutputs : nonHfpOutputs;
   const byName = new Map();
-  for (const d of rawOutputs) {
-    if (d.is_hfp_warning) continue;
-    const prev = byName.get(d.name);
+  for (const d of candidateOutputs) {
+    const name = String(d.name || "").trim();
+    if (!name) continue;
+    if (name.includes("声音映射器") || name === "主声音驱动程序") continue;
+    const prev = byName.get(name);
     if (!prev || hostRank(d.hostapi) > hostRank(prev.hostapi)) {
-      byName.set(d.name, d);
+      byName.set(name, d);
     }
   }
   const outputs = Array.from(byName.values());
+  const showHostApiTag = wasapiOutputs.length === 0;
   const targetOut = (s.resolved_output_device || s.output_device_name || "").toLowerCase();
   let matchedOutName = "";
   if (targetOut) {
@@ -280,8 +288,9 @@ export async function renderSettingsView(container, ctx) {
           ${outputs
             .map((d) => {
               const selected = matchedOutName && d.name === matchedOutName;
+              const suffix = showHostApiTag && d.hostapi ? ` [${d.hostapi}]` : "";
               return `<option value="${escapeHtml(d.name)}" ${selected ? "selected" : ""}>
-                ${escapeHtml(d.name)} [${escapeHtml(d.hostapi)}]
+                ${escapeHtml(d.name + suffix)}
               </option>`;
             })
             .join("")}
