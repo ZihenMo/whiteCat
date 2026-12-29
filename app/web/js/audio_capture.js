@@ -170,11 +170,11 @@ export class MicStreamer {
       }
     }
 
-    try { this.processor?.disconnect(); } catch (_) {}
-    try { this.source?.disconnect(); } catch (_) {}
-    try { this.zeroGain?.disconnect(); } catch (_) {}
-    try { this.mediaStream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
-    try { await this.audioCtx?.close(); } catch (_) {}
+    try { if (this.processor) this.processor.disconnect(); } catch (_) {}
+    try { if (this.source) this.source.disconnect(); } catch (_) {}
+    try { if (this.zeroGain) this.zeroGain.disconnect(); } catch (_) {}
+    try { if (this.mediaStream) this.mediaStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+    try { if (this.audioCtx) await this.audioCtx.close(); } catch (_) {}
     this.processor = null;
     this.source = null;
     this.zeroGain = null;

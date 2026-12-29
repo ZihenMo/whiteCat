@@ -1,6 +1,6 @@
 /** Tab 2: Weekly Ear-Training Rotation, Track Library, Bulk MP3 Upload, and Bilibili Search/Import. */
 
-import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261230a";
+import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229b";
 
 export function renderLibraryView(container, ctx) {
   const { store, showToast, refreshLibrary, renderActiveTab } = ctx;
@@ -176,14 +176,17 @@ export function renderLibraryView(container, ctx) {
     </section>
   `;
 
-  container.querySelector("#btn-lib-play-weekly")?.addEventListener("click", async () => {
-    try {
-      await runListening(() => apiFetch("/api/playback/control", { method: "POST", body: { action: "play_weekly" } }));
-      showToast("开始播放本周主听清单");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  const playWeeklyBtn = container.querySelector("#btn-lib-play-weekly");
+  if (playWeeklyBtn) {
+    playWeeklyBtn.addEventListener("click", async () => {
+      try {
+        await runListening(() => apiFetch("/api/playback/control", { method: "POST", body: { action: "play_weekly" } }));
+        showToast("开始播放本周主听清单");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
 
   // Play single track
   container.querySelectorAll("[data-play]").forEach((btn) => {
@@ -244,22 +247,25 @@ export function renderLibraryView(container, ctx) {
   // Bilibili search
   const biliQueryEl = container.querySelector("#bili-query");
   const biliCatEl = container.querySelector("#bili-cat");
-  container.querySelector("#btn-bili-search")?.addEventListener("click", async () => {
-    const q = biliQueryEl.value.trim();
-    if (!q) return showToast("请输入搜索关键词");
-    showToast("正在搜索 B站儿童音频...");
-    try {
-      const res = await apiFetch("/api/tracks/search-bilibili", {
-        method: "POST",
-        body: { query: q, category: biliCatEl.value, auto_cache_first: false },
-      });
-      store.bilibiliCandidates = res.candidates || [];
-      if (store.bilibiliCandidates.length === 0) showToast("未找到符合儿童安全过滤的结果");
-      renderActiveTab();
-    } catch (err) {
-      showToast(err.message, 4000);
-    }
-  });
+  const biliSearchBtn = container.querySelector("#btn-bili-search");
+  if (biliSearchBtn) {
+    biliSearchBtn.addEventListener("click", async () => {
+      const q = biliQueryEl.value.trim();
+      if (!q) return showToast("请输入搜索关键词");
+      showToast("正在搜索 B站儿童音频...");
+      try {
+        const res = await apiFetch("/api/tracks/search-bilibili", {
+          method: "POST",
+          body: { query: q, category: biliCatEl.value, auto_cache_first: false },
+        });
+        store.bilibiliCandidates = res.candidates || [];
+        if (store.bilibiliCandidates.length === 0) showToast("未找到符合儿童安全过滤的结果");
+        renderActiveTab();
+      } catch (err) {
+        showToast(err.message, 4000);
+      }
+    });
+  }
 
   container.querySelectorAll("[data-import-cand]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -289,23 +295,26 @@ export function renderLibraryView(container, ctx) {
   });
 
   // Direct URL import
-  container.querySelector("#btn-import-url")?.addEventListener("click", async () => {
-    const urlEl = container.querySelector("#import-url-input");
-    const url = urlEl.value.trim();
-    if (!url) return showToast("请先粘贴链接");
-    showToast("正在下载并做护耳响度标准化，请稍候...");
-    try {
-      const res = await apiFetch("/api/tracks/import-url", {
-        method: "POST",
-        body: { url, category: biliCatEl.value, add_to_weekly: true },
-      });
-      urlEl.value = "";
-      showToast(`导入成功：《${res.track.title}》`);
-      await refreshLibrary();
-    } catch (err) {
-      showToast(err.message, 4000);
-    }
-  });
+  const importUrlBtn = container.querySelector("#btn-import-url");
+  if (importUrlBtn) {
+    importUrlBtn.addEventListener("click", async () => {
+      const urlEl = container.querySelector("#import-url-input");
+      const url = urlEl.value.trim();
+      if (!url) return showToast("请先粘贴链接");
+      showToast("正在下载并做护耳响度标准化，请稍候...");
+      try {
+        const res = await apiFetch("/api/tracks/import-url", {
+          method: "POST",
+          body: { url, category: biliCatEl.value, add_to_weekly: true },
+        });
+        urlEl.value = "";
+        showToast(`导入成功：《${res.track.title}》`);
+        await refreshLibrary();
+      } catch (err) {
+        showToast(err.message, 4000);
+      }
+    });
+  }
 
   // Multi-file upload & drag-drop
   async function uploadFiles(fileList) {
@@ -325,26 +334,32 @@ export function renderLibraryView(container, ctx) {
   }
 
   const fileInput = container.querySelector("#upload-file-input");
-  container.querySelector("#btn-pick-files")?.addEventListener("click", () => fileInput.click());
-  fileInput?.addEventListener("change", () => uploadFiles(fileInput.files));
+  const pickFilesBtn = container.querySelector("#btn-pick-files");
+  if (pickFilesBtn && fileInput) pickFilesBtn.addEventListener("click", () => fileInput.click());
+  if (fileInput) fileInput.addEventListener("change", () => uploadFiles(fileInput.files));
 
   const dz = container.querySelector("#upload-dropzone");
-  dz?.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    dz.classList.add("dragover");
-  });
-  dz?.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-  dz?.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dz.classList.remove("dragover");
-    uploadFiles(e.dataTransfer.files);
-  });
+  if (dz) {
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      uploadFiles(e.dataTransfer.files);
+    });
+  }
 
-  container.querySelector("#btn-scan-local")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/tracks/scan", { method: "POST" });
-    showToast(`扫描完成，新发现 ${res.added} 首音频`);
-    await refreshLibrary();
-  });
+  const scanLocalBtn = container.querySelector("#btn-scan-local");
+  if (scanLocalBtn) {
+    scanLocalBtn.addEventListener("click", async () => {
+      const res = await apiFetch("/api/tracks/scan", { method: "POST" });
+      showToast(`扫描完成，新发现 ${res.added} 首音频`);
+      await refreshLibrary();
+    });
+  }
 
   // Filter & search
   container.querySelectorAll("[data-filter]").forEach((btn) => {
@@ -355,13 +370,15 @@ export function renderLibraryView(container, ctx) {
   });
 
   const searchInput = container.querySelector("#lib-search-input");
-  searchInput?.addEventListener("input", () => {
-    store.librarySearch = searchInput.value;
-    renderActiveTab();
-    const refocused = container.querySelector("#lib-search-input");
-    if (refocused) {
-      refocused.focus();
-      refocused.setSelectionRange(refocused.value.length, refocused.value.length);
-    }
-  });
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      store.librarySearch = searchInput.value;
+      renderActiveTab();
+      const refocused = container.querySelector("#lib-search-input");
+      if (refocused) {
+        refocused.focus();
+        refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+      }
+    });
+  }
 }

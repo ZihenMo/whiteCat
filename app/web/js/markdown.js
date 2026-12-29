@@ -1,11 +1,11 @@
 /** Small offline-safe Markdown renderer for spoken replies (no raw HTML, no external dependencies). */
 
 function escapeHtml(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function safeHref(url) {
@@ -36,13 +36,13 @@ function renderInline(raw) {
   text = text.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
 
   for (let i = 0; i < 3; i += 1) {
-    text = text.replace(/\uE000(\d+)\uE001/g, (_, idx) => tokens[Number(idx)] ?? "");
+    text = text.replace(/\uE000(\d+)\uE001/g, (_, idx) => tokens[Number(idx)] || "");
   }
   return text;
 }
 
 export function renderMarkdown(source) {
-  const raw = String(source ?? "").replace(/\r\n?/g, "\n").trim();
+  const raw = String(source == null ? "" : source).replace(/\r\n?/g, "\n").trim();
   if (!raw) return "";
 
   const lines = raw.split("\n");

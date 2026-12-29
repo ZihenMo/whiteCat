@@ -1,6 +1,6 @@
 /** Tab 3: Simple Random 2-3 Animal Sound Guessing Sequence (5s pause, no buttons) & 6-8s Soundboard. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261230a";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
 
 export function renderAnimalsView(container, ctx) {
   const { store, showToast, refreshAnimals } = ctx;
@@ -87,7 +87,8 @@ export function renderAnimalsView(container, ctx) {
     </section>
   `;
 
-  container.querySelector("#btn-game-start")?.addEventListener("click", async () => {
+  const gameStartBtn = container.querySelector("#btn-game-start");
+  if (gameStartBtn) gameStartBtn.addEventListener("click", async () => {
     try {
       const res = await runListening(() => apiFetch("/api/game/animals/start", { method: "POST", body: { gap_sec: 5.0 } }));
       if (res.game) store.animalGame = res.game;
@@ -97,7 +98,8 @@ export function renderAnimalsView(container, ctx) {
     }
   });
 
-  container.querySelector("#btn-game-stop")?.addEventListener("click", async () => {
+  const gameStopBtn = container.querySelector("#btn-game-stop");
+  if (gameStopBtn) gameStopBtn.addEventListener("click", async () => {
     try {
       const res = await apiFetch("/api/game/animals/stop", { method: "POST" });
       if (res.game) store.animalGame = res.game;

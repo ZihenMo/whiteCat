@@ -1,13 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261230a";
-import { renderMarkdown } from "/static/js/markdown.js?v=20261230a";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261230a";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261230a";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261230a";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261230a";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261230a";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229b";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261229b";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229b";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261229b";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229b";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261229b";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261229b";
 
 export const store = {
   tab: "home",
@@ -574,7 +574,7 @@ export async function enterDockMode() {
       const ww = store.settings.wake_word || "白猫白猫";
       hint.textContent = `喊“${ww}”唤醒 · 双击屏幕退出纯黑底座模式`;
     }
-    overlay?.classList.remove("hidden");
+    if (overlay) overlay.classList.remove("hidden");
     updateHeader();
   } catch (err) {
     showToast(err.message || "无法启动常驻收音", 4000);
@@ -583,7 +583,8 @@ export async function enterDockMode() {
 
 export async function exitDockMode() {
   store.dockActive = false;
-  document.getElementById("dock-overlay")?.classList.add("hidden");
+  const dockOverlay = document.getElementById("dock-overlay");
+  if (dockOverlay) dockOverlay.classList.add("hidden");
   showToast("已退出纯黑底座收音模式");
   if (!micStreamer.isActive && store.handsFreeWake) {
     await startDefaultHandsFree();
@@ -622,7 +623,8 @@ function bindNavigation() {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab;
       if (!tab) return;
-      document.getElementById("settings-advanced-modal")?.remove();
+      const advModal = document.getElementById("settings-advanced-modal");
+      if (advModal) advModal.remove();
       store.tab = tab;
       document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
       renderActiveTab();
@@ -634,28 +636,35 @@ function bindNavigation() {
   });
 
   // Hard-reload button in top bar for iOS Home Screen standalone PWA mode (no Safari address bar)
-  document.getElementById("btn-app-reload")?.addEventListener("click", () => {
-    showToast("正在强制刷新页面与最新配置...", 1200);
-    setTimeout(() => {
-      window.location.replace(`/?r=${Date.now()}`);
-    }, 150);
-  });
+  const reloadBtn = document.getElementById("btn-app-reload");
+  if (reloadBtn) {
+    reloadBtn.addEventListener("click", () => {
+      showToast("正在强制刷新页面与最新配置...", 1200);
+      setTimeout(() => {
+        window.location.replace(`/?r=${Date.now()}`);
+      }, 150);
+    });
+  }
 
-  document.getElementById("speech-dock-close")?.addEventListener("click", () => hideSpeechDock());
+  const dockCloseBtn = document.getElementById("speech-dock-close");
+  if (dockCloseBtn) dockCloseBtn.addEventListener("click", () => hideSpeechDock());
 
-  document.getElementById("state-pill")?.addEventListener("click", async () => {
-    if (!STOPPABLE_STATES.has(getEffectiveState())) return;
-    try {
-      const res = await apiFetch("/api/playback/control", { method: "POST", body: { action: "interrupt" } });
-      if (res?.interaction_state) store.interactionState = res.interaction_state;
-      if (res?.playback) store.playback = { ...store.playback, ...res.playback };
-      updateHeader();
-      syncHomeSafely();
-      showToast("已停止", 1600);
-    } catch (err) {
-      showToast(err.message || "停止失败", 3000);
-    }
-  });
+  const statePill = document.getElementById("state-pill");
+  if (statePill) {
+    statePill.addEventListener("click", async () => {
+      if (!STOPPABLE_STATES.has(getEffectiveState())) return;
+      try {
+        const res = await apiFetch("/api/playback/control", { method: "POST", body: { action: "interrupt" } });
+        if (res && res.interaction_state) store.interactionState = res.interaction_state;
+        if (res && res.playback) store.playback = { ...store.playback, ...res.playback };
+        updateHeader();
+        syncHomeSafely();
+        showToast("已停止", 1600);
+      } catch (err) {
+        showToast(err.message || "停止失败", 3000);
+      }
+    });
+  }
 
   // Foreground-only continuous conversation: stop mic stream when page goes hidden.
   let resumeStreamOnVisible = false;
@@ -680,13 +689,16 @@ function bindNavigation() {
 
   // Double-tap to exit pitch-black OLED dock mode
   let lastTap = 0;
-  document.getElementById("dock-overlay")?.addEventListener("click", () => {
-    const now = Date.now();
-    if (now - lastTap < 400) {
-      exitDockMode();
-    }
-    lastTap = now;
-  });
+  const dockOverlayEl = document.getElementById("dock-overlay");
+  if (dockOverlayEl) {
+    dockOverlayEl.addEventListener("click", () => {
+      const now = Date.now();
+      if (now - lastTap < 400) {
+        exitDockMode();
+      }
+      lastTap = now;
+    });
+  }
 }
 
 async function boot() {

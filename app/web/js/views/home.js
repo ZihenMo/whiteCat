@@ -1,13 +1,38 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261230a";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
+import { apiFetch } from "/static/js/api.js?v=20261229b";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
+
+const HAS_POINTER_EVENTS = typeof window !== "undefined" && typeof window.PointerEvent !== "undefined";
+const RELEASE_EVENTS = HAS_POINTER_EVENTS
+  ? ["pointerup", "pointercancel"]
+  : ["touchend", "touchcancel", "mouseup"];
 
 let _ctxRef = null;
 let _windowReleaseBound = false;
+let _homeCleanup = null;
 let _volumeGesture = null;
 let _volumeHideTimer = null;
-let _homeGestureAbort = null;
+
+function readNumber(value, fallback) {
+  return value === null || value === undefined ? fallback : value;
+}
+
+function getEventPoint(e, phase) {
+  let touch = null;
+  if (phase === "end") {
+    if (e.changedTouches && e.changedTouches.length) touch = e.changedTouches[0];
+    else if (e.touches && e.touches.length) touch = e.touches[0];
+  } else if (e.touches && e.touches.length) {
+    touch = e.touches[0];
+  } else if (e.changedTouches && e.changedTouches.length) {
+    touch = e.changedTouches[0];
+  }
+  if (touch) {
+    return { id: touch.identifier, x: touch.clientX, y: touch.clientY };
+  }
+  return { id: e.pointerId !== undefined ? e.pointerId : 0, x: e.clientX, y: e.clientY };
+}
 
 export function setOrbAudioLevel(level) {
   const stage = document.getElementById("orb-stage");
@@ -39,7 +64,7 @@ async function _handleGlobalPointerRelease() {
     store.handsFreeWake = Boolean(ok);
   } catch (err) {
     store.handsFreeWake = false;
-    showToast?.(err.message || "无法继续免提监听，请重新点按说话", 3600);
+    if (showToast) showToast(err.message || "无法继续免提监听，请重新点按说话", 3600);
   } finally {
     store.streamStarting = false;
   }
@@ -65,12 +90,15 @@ export function mountHomeView(container, ctx) {
   _ctxRef = ctx;
   _volumeGesture = null;
   clearTimeout(_volumeHideTimer);
-  _homeGestureAbort?.abort();
+  if (_homeCleanup) {
+    _homeCleanup();
+    _homeCleanup = null;
+  }
   const { store, micStreamer, showToast } = ctx;
   const micOk = MicStreamer.isSupported();
   const pb = store.playback || {};
-  const capPct = Math.round(Number(pb.max_volume_cap ?? 0.7) * 100);
-  const volPct = Math.max(5, Math.min(Math.round(Number(pb.volume ?? 0.5) * 100), capPct));
+  const capPct = Math.round(Number(readNumber(pb.max_volume_cap, 0.7)) * 100);
+  const volPct = Math.max(5, Math.min(Math.round(Number(readNumber(pb.volume, 0.5)) * 100), capPct));
 
   container.innerHTML = `
     <section class="voice-hero home-voice-panel" aria-label="语音控制">
@@ -117,19 +145,28 @@ export function mountHomeView(container, ctx) {
 
   if (!_windowReleaseBound) {
     _windowReleaseBound = true;
-    window.addEventListener("pointerup", _handleGlobalPointerRelease);
-    window.addEventListener("pointercancel", _handleGlobalPointerRelease);
+    RELEASE_EVENTS.forEach((evt) => window.addEventListener(evt, _handleGlobalPointerRelease));
     window.addEventListener("blur", _handleGlobalPointerRelease);
   }
 
+  const listeners = [];
+  const bind = (target, type, handler, options) => {
+    target.addEventListener(type, handler, options);
+    listeners.push([target, type, handler, options]);
+  };
+  _homeCleanup = () => {
+    listeners.forEach(([target, type, handler, options]) => {
+      try {
+        target.removeEventListener(type, handler, options);
+      } catch (_) {}
+    });
+  };
+
   // Volume gesture: vertical swipe on any blank home area opens the floating HUD and adjusts live.
-  const abort = new AbortController();
-  _homeGestureAbort = abort;
-  const signal = abort.signal;
   const hud = container.querySelector("#volume-hud");
 
-  const readCap = () => Math.round(Number(store.playback?.max_volume_cap ?? 0.7) * 100);
-  const readVolume = () => Math.round(Number(store.playback?.volume ?? 0.5) * 100);
+  const readCap = () => Math.round(Number(readNumber(store.playback && store.playback.max_volume_cap, 0.7)) * 100);
+  const readVolume = () => Math.round(Number(readNumber(store.playback && store.playback.volume, 0.5)) * 100);
   let lastCommitted = volPct;
 
   let volumePending = null;
@@ -148,7 +185,7 @@ export function mountHomeView(container, ctx) {
           });
           lastCommitted = next;
           if (res && res.playback) {
-            if (_volumeGesture?.active) {
+            if (_volumeGesture && _volumeGesture.active) {
               store.playback = { ...store.playback, ...res.playback, volume: store.playback.volume };
             } else {
               store.playback = { ...store.playback, ...res.playback };
@@ -158,8 +195,8 @@ export function mountHomeView(container, ctx) {
         } catch (err) {
           volumePending = null;
           store.playback.volume = lastCommitted / 100;
-          if (!_volumeGesture?.active) updateHomeViewInPlace(store);
-          showToast?.(err.message || "音量调节失败", 2600);
+          if (!(_volumeGesture && _volumeGesture.active)) updateHomeViewInPlace(store);
+          if (showToast) showToast(err.message || "音量调节失败", 2600);
           break;
         }
       }
@@ -188,102 +225,123 @@ export function mountHomeView(container, ctx) {
   const scheduleHudHide = () => {
     clearTimeout(_volumeHideTimer);
     _volumeHideTimer = setTimeout(() => {
-      if (_volumeGesture?.active) return;
-      hud?.classList.remove("visible");
-      hud?.setAttribute("aria-hidden", "true");
+      if (_volumeGesture && _volumeGesture.active) return;
+      if (!hud) return;
+      hud.classList.remove("visible");
+      hud.setAttribute("aria-hidden", "true");
     }, 900);
   };
 
   const releaseCapture = (pointerId) => {
     try {
-      if (pointerId !== undefined && container.hasPointerCapture?.(pointerId)) {
+      if (pointerId !== undefined && container.hasPointerCapture && container.hasPointerCapture(pointerId)) {
         container.releasePointerCapture(pointerId);
       }
     } catch (_) {}
   };
 
-  container.addEventListener(
-    "pointerdown",
-    (e) => {
-      if (store.tab !== "home" || store.pttHolding) return;
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-      if (_volumeGesture) return;
-      const target = e.target;
-      if (target instanceof Element && target.closest("button, a, input, select, textarea, label, .notice")) {
-        return;
-      }
-      _volumeGesture = {
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        startVolume: readVolume(),
-        active: false,
-        current: readVolume(),
-        lastPushAt: 0,
-      };
+  const startVolumeGesture = (e) => {
+    if (store.tab !== "home" || store.pttHolding) return;
+    if (e.type === "mousedown" && e.button !== 0) return;
+    if (e.type === "touchstart" && e.touches && e.touches.length !== 1) return;
+    if (_volumeGesture) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest("button, a, input, select, textarea, label, .notice")) {
+      return;
+    }
+    const point = getEventPoint(e, "start");
+    _volumeGesture = {
+      pointerId: point.id,
+      startX: point.x,
+      startY: point.y,
+      startVolume: readVolume(),
+      active: false,
+      current: readVolume(),
+      lastPushAt: 0,
+    };
+    if (e.type === "touchstart") e.preventDefault();
+    if (e.pointerId !== undefined && container.setPointerCapture) {
       try {
         container.setPointerCapture(e.pointerId);
       } catch (_) {}
-    },
-    { signal }
-  );
+    }
+  };
 
-  container.addEventListener(
-    "pointermove",
-    (e) => {
-      const gesture = _volumeGesture;
-      if (!gesture || e.pointerId !== gesture.pointerId) return;
-      const dy = e.clientY - gesture.startY;
-      const dx = e.clientX - gesture.startX;
-      if (!gesture.active) {
-        if (Math.abs(dy) < 12) return;
-        if (Math.abs(dy) <= Math.abs(dx) * 1.15) {
-          _volumeGesture = null;
-          releaseCapture(gesture.pointerId);
-          return;
-        }
-        gesture.active = true;
-        gesture.lastPushAt = 0;
-        showHud();
-        paintVolume(gesture.startVolume);
+  const moveVolumeGesture = (e) => {
+    const gesture = _volumeGesture;
+    if (!gesture) return;
+    const point = getEventPoint(e, "move");
+    if (point.id !== gesture.pointerId) return;
+    const dy = point.y - gesture.startY;
+    const dx = point.x - gesture.startX;
+    if (!gesture.active) {
+      if (Math.abs(dy) < 12) return;
+      if (Math.abs(dy) <= Math.abs(dx) * 1.15) {
+        _volumeGesture = null;
+        releaseCapture(gesture.pointerId);
+        return;
       }
-      e.preventDefault();
-      const span = Math.max(180, window.innerHeight * 0.32);
-      const cap = readCap();
-      const raw = gesture.startVolume + (-dy / span) * (cap - 5);
-      gesture.current = paintVolume(raw);
-      const now = performance.now();
-      if (now - gesture.lastPushAt >= 80) {
-        gesture.lastPushAt = now;
-        queueVolumeCommit(gesture.current);
-      }
-    },
-    { signal, passive: false }
-  );
+      gesture.active = true;
+      gesture.lastPushAt = 0;
+      showHud();
+      paintVolume(gesture.startVolume);
+    }
+    if (e.cancelable) e.preventDefault();
+    const span = Math.max(180, window.innerHeight * 0.32);
+    const cap = readCap();
+    const raw = gesture.startVolume + (-dy / span) * (cap - 5);
+    gesture.current = paintVolume(raw);
+    const now = performance.now();
+    if (now - gesture.lastPushAt >= 80) {
+      gesture.lastPushAt = now;
+      queueVolumeCommit(gesture.current);
+    }
+  };
 
   const finishVolumeGesture = (e) => {
     const gesture = _volumeGesture;
     if (!gesture) return;
-    if (e?.pointerId !== undefined && e.pointerId !== gesture.pointerId) return;
+    let pointId = 0;
+    if (e) {
+      const point = getEventPoint(e, "end");
+      pointId = point.id;
+      if (point.id !== gesture.pointerId) return;
+    }
     const wasActive = gesture.active;
     const finalValue = gesture.current;
     _volumeGesture = null;
-    releaseCapture(gesture.pointerId);
+    releaseCapture(pointId);
     if (!wasActive) return;
     queueVolumeCommit(finalValue);
     scheduleHudHide();
   };
-  container.addEventListener("pointerup", finishVolumeGesture, { signal });
-  container.addEventListener("pointercancel", finishVolumeGesture, { signal });
+
+  if (HAS_POINTER_EVENTS) {
+    bind(container, "pointerdown", startVolumeGesture, { passive: false });
+    bind(container, "pointermove", moveVolumeGesture, { passive: false });
+    bind(container, "pointerup", finishVolumeGesture);
+    bind(container, "pointercancel", finishVolumeGesture);
+  } else {
+    bind(container, "touchstart", startVolumeGesture, { passive: false });
+    bind(container, "mousedown", startVolumeGesture);
+    bind(document, "touchmove", moveVolumeGesture, { passive: false });
+    bind(document, "touchend", finishVolumeGesture, { passive: false });
+    bind(document, "touchcancel", finishVolumeGesture, { passive: false });
+    bind(document, "mousemove", moveVolumeGesture);
+    bind(document, "mouseup", finishVolumeGesture);
+  }
 
   const orbBtn = container.querySelector("#btn-voice-orb");
-  orbBtn?.addEventListener("contextmenu", (e) => e.preventDefault());
-  orbBtn?.addEventListener("pointerdown", async (e) => {
+  const startOrbPress = async (e) => {
+    if (e.type === "mousedown" && e.button !== 0) return;
+    if (e.type === "touchstart" && e.touches && e.touches.length !== 1) return;
     e.preventDefault();
     if (store.pttHolding) return;
-    try {
-      orbBtn.setPointerCapture(e.pointerId);
-    } catch (_) {}
+    if (e.pointerId !== undefined && orbBtn.setPointerCapture) {
+      try {
+        orbBtn.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
 
     store.pttHolding = true;
     store.conversationActive = false;
@@ -307,7 +365,17 @@ export function mountHomeView(container, ctx) {
       updateHomeViewInPlace(store);
       showToast(err.message, 4000);
     }
-  });
+  };
+
+  if (orbBtn) {
+    bind(orbBtn, "contextmenu", (e) => e.preventDefault());
+    if (HAS_POINTER_EVENTS) {
+      bind(orbBtn, "pointerdown", startOrbPress, { passive: false });
+    } else {
+      bind(orbBtn, "touchstart", startOrbPress, { passive: false });
+      bind(orbBtn, "mousedown", startOrbPress);
+    }
+  }
 
   updateHomeViewInPlace(store);
 }
@@ -386,8 +454,8 @@ export function updateHomeViewInPlace(store) {
     strip.textContent = bits.join(" · ");
   }
 
-  if (_volumeGesture?.active) return;
-  const volPct = Math.round(Number(store.playback?.volume ?? 0) * 100);
-  const capPct = Math.round(Number(store.playback?.max_volume_cap ?? 0.7) * 100);
+  if (_volumeGesture && _volumeGesture.active) return;
+  const volPct = Math.round(Number(readNumber(store.playback && store.playback.volume, 0)) * 100);
+  const capPct = Math.round(Number(readNumber(store.playback && store.playback.max_volume_cap, 0.7)) * 100);
   _paintVolumeHud(volPct, capPct);
 }

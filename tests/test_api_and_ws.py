@@ -461,3 +461,19 @@ def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Pat
     assert ".status-dot.warn" in css
     assert "escapeHtml" in markdown_js
     assert "javascript:" not in markdown_js
+
+
+def test_frontend_js_avoids_ios_12_unsupported_syntax():
+    """iOS 12.4 Safari cannot parse optional chaining, nullish coalescing, or replaceAll."""
+    web = Path(__file__).resolve().parents[1] / "app" / "web"
+    forbidden = ("?.", "??", ".replaceAll(")
+    offenders = []
+    for path in sorted((web / "js").rglob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                offenders.append(f"{path.relative_to(web)}: {token}")
+    assert offenders == []
+    home_js = (web / "js" / "views" / "home.js").read_text(encoding="utf-8")
+    assert 'window.PointerEvent' in home_js
+    assert 'touchstart' in home_js

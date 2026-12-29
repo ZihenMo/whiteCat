@@ -1,7 +1,7 @@
 /** Tab 3: Weekly Ear-Training Stats, One-Tap Baby Recording, and Voice Moment Timeline. */
 
-import { apiFetch, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261230a";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261230a";
+import { apiFetch, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229b";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
 
 export function renderMomentsView(container, ctx) {
   const { store, micStreamer, showToast, refreshMoments } = ctx;
@@ -122,7 +122,8 @@ export function renderMomentsView(container, ctx) {
     </section>
   `;
 
-  container.querySelector("#btn-start-rec")?.addEventListener("click", async () => {
+  const startRecBtn = container.querySelector("#btn-start-rec");
+  if (startRecBtn) startRecBtn.addEventListener("click", async () => {
     const sel = container.querySelector("#rec-track-select");
     const trackId = sel.value ? Number(sel.value) : null;
     try {
@@ -141,7 +142,8 @@ export function renderMomentsView(container, ctx) {
     }
   });
 
-  container.querySelector("#btn-stop-rec")?.addEventListener("click", async () => {
+  const stopRecBtn = container.querySelector("#btn-stop-rec");
+  if (stopRecBtn) stopRecBtn.addEventListener("click", async () => {
     if (micStreamer.isActive && !store.dockActive) {
       await micStreamer.stop();
     }
@@ -154,7 +156,8 @@ export function renderMomentsView(container, ctx) {
     }
   });
 
-  container.querySelector("#btn-filter-star")?.addEventListener("click", async () => {
+  const filterStarBtn = container.querySelector("#btn-filter-star");
+  if (filterStarBtn) filterStarBtn.addEventListener("click", async () => {
     store.momentsStarredOnly = !store.momentsStarredOnly;
     await refreshMoments();
   });

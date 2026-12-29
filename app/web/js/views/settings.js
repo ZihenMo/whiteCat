@@ -1,8 +1,12 @@
 /** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261230a";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
 
 let cachedDevices = null;
+
+function orDefault(value, fallback) {
+  return value === null || value === undefined ? fallback : value;
+}
 
 const TIMEOUT_OPTIONS = [
   { value: 30, label: "30 秒" },
@@ -57,26 +61,28 @@ export async function renderSettingsView(container, ctx) {
   if (targetOut) {
     const exact = outputs.find((d) => d.name.toLowerCase() === targetOut);
     const partial = outputs.find((d) => d.name.toLowerCase().includes(targetOut));
-    matchedOutName = (exact || partial)?.name || "";
+    const matched = exact || partial;
+    matchedOutName = matched ? matched.name : "";
   }
 
-  const timeoutValue = Number(s.continuous_conversation_timeout_sec ?? 60);
+  const timeoutValue = Number(orDefault(s.continuous_conversation_timeout_sec, 60));
   const timeoutOptions = TIMEOUT_OPTIONS.some((o) => o.value === timeoutValue)
     ? TIMEOUT_OPTIONS
     : [...TIMEOUT_OPTIONS, { value: timeoutValue, label: `${timeoutValue} 秒` }].sort((a, b) => a.value - b.value);
   const continuousEnabled = s.continuous_conversation_enabled !== false;
   const ttsEngine = s.tts_engine || "qwen3";
-  const llmModel = engines.llm?.available_models || [];
+  const llmModel = (engines.llm && engines.llm.available_models) || [];
   const resolvedModel = s.llm_model && s.llm_model !== "auto"
     ? s.llm_model
     : llmModel[0] || "自动探测";
-  const llmOnline = Boolean(engines.llm?.online);
-  const llmReachable = Boolean(engines.llm?.server_reachable);
+  const llmOnline = Boolean(engines.llm && engines.llm.online);
+  const llmReachable = Boolean(engines.llm && engines.llm.server_reachable);
   const llmDotClass = llmOnline ? "online" : llmReachable ? "warn" : "offline";
   const llmStatusText = llmOnline ? "就绪" : llmReachable ? "模型未加载" : "未连接";
 
   const closeExistingModal = () => {
-    document.getElementById("settings-advanced-modal")?.remove();
+    const existing = document.getElementById("settings-advanced-modal");
+    if (existing) existing.remove();
   };
   closeExistingModal();
 
@@ -85,11 +91,11 @@ export async function renderSettingsView(container, ctx) {
       const res = await apiFetch("/api/settings", { method: "PATCH", body: patch });
       if (res && res.settings) applySettings(res.settings);
       showToast("已自动保存", 1300);
-      onSuccess?.(res.settings || patch);
+      if (onSuccess) onSuccess(res.settings || patch);
       return true;
     } catch (err) {
       showToast(err.message || "保存失败", 3600);
-      onError?.();
+      if (onError) onError();
       return false;
     }
   }
@@ -123,7 +129,7 @@ export async function renderSettingsView(container, ctx) {
   function bindAutoSelect(el, key) {
     if (!el) return;
     el.addEventListener("change", async () => {
-      const prev = el.dataset.savedValue ?? "";
+      const prev = el.dataset.savedValue || "";
       const next = el.value;
       el.dataset.savedValue = next;
       await patchSettings({ [key]: next }, {
@@ -146,7 +152,7 @@ export async function renderSettingsView(container, ctx) {
         },
       });
       el.disabled = false;
-      if (ok) onChange?.(next);
+      if (ok && onChange) onChange(next);
     });
   }
 
@@ -160,25 +166,25 @@ export async function renderSettingsView(container, ctx) {
         </div>
       </div>
       <div class="status-summary">
-        <div class="status-line" title="${escapeHtml(engines.llm?.detail || "")}">
+        <div class="status-line" title="${escapeHtml((engines.llm && engines.llm.detail) || "")}">
           <span class="status-dot ${llmDotClass}"></span>
           <span class="status-label">大模型</span>
           <span class="status-value">${llmStatusText} · ${escapeHtml(resolvedModel)}</span>
         </div>
         <div class="status-line">
-          <span class="status-dot ${engines.kws?.ready ? "online" : "offline"}"></span>
+          <span class="status-dot ${engines.kws && engines.kws.ready ? "online" : "offline"}"></span>
           <span class="status-label">唤醒与端点</span>
-          <span class="status-value">${engines.kws?.ready ? "KWS 就绪" : "KWS 待就绪"} · ${engines.vad?.ready ? "VAD 就绪" : "VAD 待就绪"}</span>
+          <span class="status-value">${engines.kws && engines.kws.ready ? "KWS 就绪" : "KWS 待就绪"} · ${engines.vad && engines.vad.ready ? "VAD 就绪" : "VAD 待就绪"}</span>
         </div>
         <div class="status-line">
-          <span class="status-dot ${engines.asr?.ready ? "online" : "offline"}"></span>
+          <span class="status-dot ${engines.asr && engines.asr.ready ? "online" : "offline"}"></span>
           <span class="status-label">语音识别</span>
-          <span class="status-value">${engines.asr?.ready ? "就绪" : "待就绪"} · SenseVoice</span>
+          <span class="status-value">${engines.asr && engines.asr.ready ? "就绪" : "待就绪"} · SenseVoice</span>
         </div>
         <div class="status-line">
-          <span class="status-dot ${engines.tts?.ready ? "online" : "offline"}"></span>
+          <span class="status-dot ${engines.tts && engines.tts.ready ? "online" : "offline"}"></span>
           <span class="status-label">语音合成</span>
-          <span class="status-value">${escapeHtml(engines.tts?.name || s.tts_engine || "TTS")} · ${engines.tts?.ready ? "就绪" : "待就绪"}</span>
+          <span class="status-value">${escapeHtml((engines.tts && engines.tts.name) || s.tts_engine || "TTS")} · ${engines.tts && engines.tts.ready ? "就绪" : "待就绪"}</span>
         </div>
       </div>
     </section>
@@ -298,19 +304,23 @@ export async function renderSettingsView(container, ctx) {
     </section>
   `;
 
-  container.querySelector("#btn-refresh-health")?.addEventListener("click", async () => {
-    cachedDevices = null;
-    await refreshSettings();
-    showToast("状态已刷新");
-  });
+  const refreshHealthBtn = container.querySelector("#btn-refresh-health");
+  if (refreshHealthBtn) {
+    refreshHealthBtn.addEventListener("click", async () => {
+      cachedDevices = null;
+      await refreshSettings();
+      showToast("状态已刷新");
+    });
+  }
 
-  container.querySelector("#btn-enter-dock")?.addEventListener("click", () => enterDockMode());
+  const enterDockBtn = container.querySelector("#btn-enter-dock");
+  if (enterDockBtn) enterDockBtn.addEventListener("click", () => enterDockMode());
 
   const timeoutRow = container.querySelector("#row-continuous-timeout");
   const timeoutSelect = container.querySelector("#set-continuous-timeout");
   const applyContinuousEnabledUi = (enabled) => {
     if (timeoutSelect) timeoutSelect.disabled = !enabled;
-    timeoutRow?.classList.toggle("is-disabled", !enabled);
+    if (timeoutRow) timeoutRow.classList.toggle("is-disabled", !enabled);
   };
   applyContinuousEnabledUi(continuousEnabled);
 
@@ -320,7 +330,7 @@ export async function renderSettingsView(container, ctx) {
 
   if (timeoutSelect) {
     timeoutSelect.addEventListener("change", async () => {
-      const prev = timeoutSelect.dataset.savedValue ?? "60";
+      const prev = timeoutSelect.dataset.savedValue || "60";
       const next = timeoutSelect.value;
       timeoutSelect.dataset.savedValue = next;
       await patchSettings({ continuous_conversation_timeout_sec: Number(next) }, {
@@ -347,22 +357,24 @@ export async function renderSettingsView(container, ctx) {
 
   const capInput = container.querySelector("#set-volume-cap");
   const capVal = container.querySelector("#cap-val");
-  let capSaved = Number(capInput?.value || 70);
-  capInput?.addEventListener("input", () => {
-    if (capVal) capVal.textContent = `${capInput.value}%`;
-  });
-  capInput?.addEventListener("change", async () => {
-    const prev = capSaved;
-    const next = Number(capInput.value);
-    capSaved = next;
-    await patchSettings({ max_volume_cap: next / 100 }, {
-      onError: () => {
-        capSaved = prev;
-        capInput.value = String(prev);
-        if (capVal) capVal.textContent = `${prev}%`;
-      },
+  let capSaved = Number((capInput && capInput.value) || 70);
+  if (capInput) {
+    capInput.addEventListener("input", () => {
+      if (capVal) capVal.textContent = `${capInput.value}%`;
     });
-  });
+    capInput.addEventListener("change", async () => {
+      const prev = capSaved;
+      const next = Number(capInput.value);
+      capSaved = next;
+      await patchSettings({ max_volume_cap: next / 100 }, {
+        onError: () => {
+          capSaved = prev;
+          capInput.value = String(prev);
+          if (capVal) capVal.textContent = `${prev}%`;
+        },
+      });
+    });
+  }
 
   function openAdvancedModal() {
     closeExistingModal();
@@ -429,57 +441,69 @@ export async function renderSettingsView(container, ctx) {
     overlay.addEventListener("click", (e) => {
       if (e.target === overlay) remove();
     });
-    overlay.querySelector("#adv-close")?.addEventListener("click", remove);
-    overlay.querySelector("#adv-done")?.addEventListener("click", remove);
+    const advCloseBtn = overlay.querySelector("#adv-close");
+    if (advCloseBtn) advCloseBtn.addEventListener("click", remove);
+    const advDoneBtn = overlay.querySelector("#adv-done");
+    if (advDoneBtn) advDoneBtn.addEventListener("click", remove);
 
     bindAutoText(overlay.querySelector("#adv-llm-url"), "llm_base_url");
     bindAutoText(overlay.querySelector("#adv-llm-model"), "llm_model");
 
     const engineEl = overlay.querySelector("#adv-tts-engine");
+    const voiceEl = overlay.querySelector("#adv-qwen3-voice");
     const voiceField = overlay.querySelector("#adv-qwen3-voice-field");
     bindAutoSelect(engineEl, "tts_engine");
-    engineEl?.addEventListener("change", () => {
-      if (voiceField) voiceField.style.display = engineEl.value === "qwen3" ? "" : "none";
-    });
-    bindAutoSelect(overlay.querySelector("#adv-qwen3-voice"), "qwen3_tts_voice");
+    if (engineEl) {
+      engineEl.addEventListener("change", () => {
+        if (voiceField) voiceField.style.display = engineEl.value === "qwen3" ? "" : "none";
+      });
+    }
+    bindAutoSelect(voiceEl, "qwen3_tts_voice");
     bindAutoSwitch(overlay.querySelector("#adv-disable-thinking"), "llm_disable_thinking");
 
-    overlay.querySelector("#adv-test-llm")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      const prev = btn.textContent;
-      btn.textContent = "测试中...";
-      try {
-        const res = await apiFetch("/api/settings/test-llm", { method: "POST" });
-        if (res.online) showToast(`连通成功（${res.latency_ms}ms）：${res.sample_reply}`, 4000);
-        else showToast(res.error || "连接失败", 4000);
-      } catch (err) {
-        showToast(err.message, 4000);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = prev;
-      }
-    });
+    const testLlmBtn = overlay.querySelector("#adv-test-llm");
+    if (testLlmBtn) {
+      testLlmBtn.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        const prev = btn.textContent;
+        btn.textContent = "测试中...";
+        try {
+          const res = await apiFetch("/api/settings/test-llm", { method: "POST" });
+          if (res.online) showToast(`连通成功（${res.latency_ms}ms）：${res.sample_reply}`, 4000);
+          else showToast(res.error || "连接失败", 4000);
+        } catch (err) {
+          showToast(err.message, 4000);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = prev;
+        }
+      });
+    }
 
-    overlay.querySelector("#adv-test-tts")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = "试听中...";
-      try {
-        await patchSettings({
-          tts_engine: overlay.querySelector("#adv-tts-engine")?.value || "qwen3",
-          qwen3_tts_voice: overlay.querySelector("#adv-qwen3-voice")?.value || "serena",
-        });
-        const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
-        showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
-      } catch (err) {
-        showToast(err.message || "试听失败", 3500);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "试听";
-      }
-    });
+    const testTtsBtn = overlay.querySelector("#adv-test-tts");
+    if (testTtsBtn) {
+      testTtsBtn.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "试听中...";
+        try {
+          await patchSettings({
+            tts_engine: (engineEl && engineEl.value) || "qwen3",
+            qwen3_tts_voice: (voiceEl && voiceEl.value) || "serena",
+          });
+          const res = await apiFetch("/api/settings/test-tts", { method: "POST" });
+          showToast(`试听成功：${res.actual_detail || res.engine} (${res.elapsed_ms}ms)`, 3000);
+        } catch (err) {
+          showToast(err.message || "试听失败", 3500);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "试听";
+        }
+      });
+    }
   }
 
-  container.querySelector("#btn-open-advanced")?.addEventListener("click", openAdvancedModal);
+  const openAdvancedBtn = container.querySelector("#btn-open-advanced");
+  if (openAdvancedBtn) openAdvancedBtn.addEventListener("click", openAdvancedModal);
 }
