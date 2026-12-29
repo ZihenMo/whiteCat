@@ -85,15 +85,19 @@ class MediaLibrary:
         folder_map = [
             (self.config.poems_dir, "poem", "local"),
             (self.config.music_dir, "song", "local"),
-            (self.config.cache_dir, "song", "bilibili_cache"),
+            (self.config.cache_dir, "song", "bilibili_cache", False),
         ]
         all_tracks = await self.repo.list_tracks(include_blacklisted=True)
         tracks_by_clean_title = {clean_text(t["title"]): t for t in all_tracks}
 
-        for folder, category, source_type in folder_map:
+        for entry in folder_map:
+            folder, category, source_type = entry[:3]
+            recursive = entry[3] if len(entry) > 3 else True
             if not folder.exists():
                 continue
-            for file_path in sorted(folder.rglob("*")):
+            # TTS cache subfolders (e.g. cache/tts_poems) hold generated clips, never library tracks.
+            candidates = folder.rglob("*") if recursive else folder.iterdir()
+            for file_path in sorted(candidates):
                 if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_AUDIO_EXTS:
                     continue
                 abs_str = str(file_path.resolve())
