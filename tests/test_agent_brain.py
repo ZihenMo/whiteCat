@@ -39,9 +39,21 @@ def _tc(call_id: str, name: str, args: dict) -> SimpleNamespace:
     )
 
 
-def _resp(content: str = "", tool_calls: list | None = None) -> SimpleNamespace:
-    message = SimpleNamespace(content=content, tool_calls=tool_calls or [])
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+def _resp(
+    content: str = "",
+    tool_calls: list | None = None,
+    *,
+    reasoning_content: str = "",
+    finish_reason: str = "stop",
+) -> SimpleNamespace:
+    message = SimpleNamespace(
+        content=content,
+        tool_calls=tool_calls or [],
+        reasoning_content=reasoning_content,
+    )
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)]
+    )
 
 
 class _FakeCompletions:
@@ -613,3 +625,67 @@ async def test_dialogue_log_migration_and_enriched_trace_fields(tmp_path):
     assert row["tool_calls"][0]["result"] == {"ok": True}
     assert row["meta"]["tool_rounds"] == 1
     assert row["used_fallback"] is False
+
+
+@pytest.mark.asyncio
+async def test_deep_thinking_passes_budget_ignores_reasoning_and_retries_on_exhaustion_or_leak():
+    """Deep thinking caps reasoning tokens, strips reasoning channels, and auto-retries so answers never stall."""
+    from app.ai.llm import strip_thinking_tags
+
+    assert strip_thinking_tags("内部推理过程</think>直接回答。") == "直接回答。"
+    assert strip_thinking_tags("<thinking>步骤一</thinking>答案在这里。") == "答案在这里。"
+
+    # 1. Normal deep-thinking response: sends thinking_budget + headroom max_tokens, ignores reasoning_content
+    client1, fake1 = _make_client(
+        _resp(
+            content="天空是蓝色的，因为蓝光散射最强。",
+            reasoning_content="The user asks why the sky is blue. Let me explain Rayleigh scattering simply.",
+        ),
+        disable_thinking=False,
+        thinking_budget_tokens=96,
+        max_tokens=320,
+    )
+    res1 = await client1.chat_with_tools("为什么天空是蓝色的", speaker_kind="adult")
+    assert res1.reply_text == "天空是蓝色的，因为蓝光散射最强。"
+    assert "Rayleigh" not in res1.reply_text
+    assert fake1.requests[0]["extra_body"] == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "thinking_budget": 96,
+    }
+    assert fake1.requests[0]["max_tokens"] == 416
+
+    # 2. Thinking hits length limit with empty content -> automatic direct retry with enable_thinking=False
+    client2, fake2 = _make_client(
+        _resp(content="", reasoning_content="很长的推演还没结束...", finish_reason="length"),
+        _resp(content="一到一百里共有二十五个质数。"),
+        disable_thinking=False,
+        thinking_budget_tokens=64,
+    )
+    res2 = await client2.chat_with_tools("1到100有多少质数", speaker_kind="adult")
+    assert res2.reply_text == "一到一百里共有二十五个质数。"
+    assert res2.used_fallback is False
+    assert len(fake2.requests) == 2
+    assert fake2.requests[1]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+    # 3. Reasoning leaks directly into content -> rejected & retried cleanly, never spoken
+    client3, fake3 = _make_client(
+        _resp(content="The user is asking for a bedtime story. Let me plan the plot carefully."),
+        _resp(content="从前有一只爱数星星的小熊，数着数着就睡着啦。"),
+        disable_thinking=False,
+        thinking_budget_tokens=64,
+    )
+    res3 = await client3.chat_with_tools("讲个睡前故事", speaker_kind="adult")
+    assert res3.reply_text == "从前有一只爱数星星的小熊，数着数着就睡着啦。"
+    assert "The user" not in res3.reply_text
+    assert len(fake3.requests) == 2
+
+    # 4. Both attempts fail to emit usable content -> friendly fallback instead of awkward silence
+    client4, _ = _make_client(
+        _resp(content="<think>还在想..."),
+        _resp(content="用户想问什么呢，让我分析一下。"),
+        disable_thinking=False,
+        thinking_budget_tokens=64,
+    )
+    res4 = await client4.chat_with_tools("随便问个问题", speaker_kind="adult")
+    assert res4.used_fallback is True
+    assert "暂时没想好" in res4.reply_text

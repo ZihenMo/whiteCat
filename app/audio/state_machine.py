@@ -17,7 +17,7 @@ import numpy as np
 from app.ai.agent_tools import fetch_weather, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
 from app.ai.fast_router import FastAction, action_priority, route_fast_path
-from app.ai.llm import LMStudioClient
+from app.ai.llm import LMStudioClient, strip_thinking_tags
 from app.ai.speaker_age import SpeakerProfile, classify_speaker, estimate_median_f0_hz
 from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
@@ -266,7 +266,7 @@ class InteractionStateMachine:
         stop_existing_media: bool = False,
     ) -> float:
         """Speak text as one continuous utterance with IS_SPEAKING echo lock and streaming first-audio."""
-        clean = text.strip()
+        clean = strip_thinking_tags(text).strip()
         if not clean:
             return 0.0
         if stop_existing_media:
@@ -1072,7 +1072,7 @@ class InteractionStateMachine:
             return res
 
         self._active_turn_has_tool_calls = False
-        await self._set_state("THINKING", "已收到，正在听...")
+        await self._set_state("THINKING", "正在思考...")
         if speaker.is_adult:
             f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
             speaker_hint = f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"

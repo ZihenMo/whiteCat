@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from app.ai.asr import SenseVoiceASR
-from app.ai.llm import LMStudioClient
+from app.ai.llm import LMStudioClient, normalize_thinking_budget
 from app.ai.tts.base import TTSEngine, create_tts_engine, normalize_tts_engine_name
 from app.ai.wake_vad import VadEngine, WakeWordEngine
 from app.audio.input_manager import AudioInputManager
@@ -141,6 +141,7 @@ class AppRuntime:
             "llm_base_url",
             "llm_model",
             "llm_disable_thinking",
+            "llm_thinking_budget_tokens",
             "llm_timeout_sec",
             "tts_engine",
             "qwen3_tts_voice",
@@ -195,6 +196,11 @@ class AppRuntime:
             self.llm.refresh_config()
         if "llm_disable_thinking" in cleaned:
             self.config.llm.disable_thinking = bool(cleaned["llm_disable_thinking"])
+        if "llm_thinking_budget_tokens" in cleaned:
+            self.config.llm.thinking_budget_tokens = normalize_thinking_budget(
+                cleaned["llm_thinking_budget_tokens"],
+                default=self.config.llm.thinking_budget_tokens,
+            )
         if "llm_timeout_sec" in cleaned:
             self.config.llm.timeout_sec = max(1.0, min(60.0, float(cleaned["llm_timeout_sec"])))
             self.llm.refresh_config()
@@ -248,6 +254,7 @@ class AppRuntime:
             "llm_base_url": self.config.llm.base_url,
             "llm_model": self.config.llm.model,
             "llm_disable_thinking": self.config.llm.disable_thinking,
+            "llm_thinking_budget_tokens": self.config.llm.thinking_budget_tokens,
             "llm_timeout_sec": self.config.llm.timeout_sec,
             "tts_engine": normalize_tts_engine_name(self.config.voice_models.tts_engine),
             "qwen3_tts_voice": self.config.voice_models.qwen3_tts_voice,

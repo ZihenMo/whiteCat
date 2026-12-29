@@ -1,6 +1,6 @@
 /** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229c";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229d";
 
 let cachedDevices = null;
 
@@ -14,6 +14,13 @@ const TIMEOUT_OPTIONS = [
   { value: 90, label: "90 秒" },
   { value: 120, label: "120 秒" },
   { value: 0, label: "持续（仅前台）" },
+];
+
+const THINKING_BUDGET_OPTIONS = [
+  { value: 64, label: "简短（约 64 token）" },
+  { value: 128, label: "适中（约 128 token）" },
+  { value: 192, label: "较深入（约 192 token）" },
+  { value: 256, label: "充分（约 256 token）" },
 ];
 
 function switchHtml(id, checked, label) {
@@ -70,6 +77,11 @@ export async function renderSettingsView(container, ctx) {
     ? TIMEOUT_OPTIONS
     : [...TIMEOUT_OPTIONS, { value: timeoutValue, label: `${timeoutValue} 秒` }].sort((a, b) => a.value - b.value);
   const continuousEnabled = s.continuous_conversation_enabled !== false;
+  const deepThinkingEnabled = s.llm_disable_thinking === false;
+  const thinkingBudgetValue = Number(orDefault(s.llm_thinking_budget_tokens, 128));
+  const thinkingBudgetOptions = THINKING_BUDGET_OPTIONS.some((o) => o.value === thinkingBudgetValue)
+    ? THINKING_BUDGET_OPTIONS
+    : [...THINKING_BUDGET_OPTIONS, { value: thinkingBudgetValue, label: `约 ${thinkingBudgetValue} token` }].sort((a, b) => a.value - b.value);
   const ttsEngine = s.tts_engine || "qwen3";
   const llmModel = (engines.llm && engines.llm.available_models) || [];
   const resolvedModel = s.llm_model && s.llm_model !== "auto"
@@ -218,9 +230,18 @@ export async function renderSettingsView(container, ctx) {
       <div class="setting-row">
         <div class="setting-row-main">
           <div class="setting-row-title">深度思考</div>
-          <div class="setting-row-desc">开启后模型先推理再回答，时间推算和复杂问题更准，但回复会慢一些；关闭响应更快</div>
+          <div class="setting-row-desc">开启后模型先推理再回答，时间推算和复杂问题更准；思考内容不会念出来，关闭响应更快</div>
         </div>
-        ${switchHtml("set-deep-thinking", s.llm_disable_thinking === false, "深度思考")}
+        ${switchHtml("set-deep-thinking", deepThinkingEnabled, "深度思考")}
+      </div>
+      <div class="setting-row" id="row-thinking-budget">
+        <div class="setting-row-main">
+          <div class="setting-row-title">思考长度上限</div>
+          <div class="setting-row-desc">限制单次深度思考长度，超出后立即给出口语回答，避免久等无回应</div>
+        </div>
+        <select class="settings-select" id="set-thinking-budget" data-saved-value="${thinkingBudgetValue}">
+          ${thinkingBudgetOptions.map((o) => `<option value="${o.value}" ${o.value === thinkingBudgetValue ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+        </select>
       </div>
     </section>
 
@@ -342,11 +363,19 @@ export async function renderSettingsView(container, ctx) {
   });
 
   const thinkingSwitch = container.querySelector("#set-deep-thinking");
+  const thinkingBudgetRow = container.querySelector("#row-thinking-budget");
+  const thinkingBudgetSelect = container.querySelector("#set-thinking-budget");
+  const applyDeepThinkingUi = (enabled) => {
+    if (thinkingBudgetSelect) thinkingBudgetSelect.disabled = !enabled;
+    if (thinkingBudgetRow) thinkingBudgetRow.classList.toggle("is-disabled", !enabled);
+  };
+  applyDeepThinkingUi(deepThinkingEnabled);
+
   if (thinkingSwitch) {
     thinkingSwitch.addEventListener("change", async () => {
       const nextEnabled = thinkingSwitch.checked;
       thinkingSwitch.disabled = true;
-      await patchSettings(
+      const ok = await patchSettings(
         { llm_disable_thinking: !nextEnabled },
         {
           onError: () => {
@@ -355,6 +384,21 @@ export async function renderSettingsView(container, ctx) {
         },
       );
       thinkingSwitch.disabled = false;
+      if (ok) applyDeepThinkingUi(nextEnabled);
+    });
+  }
+
+  if (thinkingBudgetSelect) {
+    thinkingBudgetSelect.addEventListener("change", async () => {
+      const prev = thinkingBudgetSelect.dataset.savedValue || "128";
+      const next = thinkingBudgetSelect.value;
+      thinkingBudgetSelect.dataset.savedValue = next;
+      await patchSettings({ llm_thinking_budget_tokens: Number(next) }, {
+        onError: () => {
+          thinkingBudgetSelect.value = prev;
+          thinkingBudgetSelect.dataset.savedValue = prev;
+        },
+      });
     });
   }
 

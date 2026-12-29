@@ -52,6 +52,7 @@ class LLMConfig(BaseModel):
     api_key: str = "lm-studio"
     model: str = "auto"
     disable_thinking: bool = True
+    thinking_budget_tokens: int = Field(default=128, ge=32, le=256)
     timeout_sec: float = Field(default=28.0, ge=1.0, le=60.0)
     max_tokens: int = Field(default=320, ge=64, le=1024)
     temperature: float = Field(default=0.6, ge=0.0, le=1.5)

@@ -1,13 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229c";
-import { renderMarkdown } from "/static/js/markdown.js?v=20261229c";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229c";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229c";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261229c";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229c";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261229c";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229c";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229d";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229d";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261229d";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261229d";
 
 export const store = {
   tab: "home",
@@ -200,12 +200,32 @@ function setSpeechDockSpeaking(speaking) {
 function showHeardDock(text, holdMs = 9000) {
   const clean = String(text || "").trim();
   if (!clean) return;
+  const thinking = getEffectiveState() === "THINKING";
   setSpeechDock({
     mode: "heard",
     tag: "听到",
     text: `“${clean}”`,
+    status: thinking ? "正在思考..." : "",
+    holdMs: thinking ? 0 : holdMs,
+  });
+}
+
+function showThinkingDock(role) {
+  if (speechDockMode === "heard") {
+    clearTimeout(speechDockHideTimer);
+    speechDockHideTimer = null;
+    const statusEl = document.getElementById("speech-dock-status");
+    if (statusEl) statusEl.textContent = "正在思考...";
+    return;
+  }
+  setSpeechDock({
+    mode: "thinking",
+    tag: role || "白猫",
+    text: "正在思考...",
     status: "",
-    holdMs,
+    speaking: false,
+    holdMs: 0,
+    heard: store.lastTranscript || "",
   });
 }
 
@@ -228,7 +248,7 @@ function showReplyDock(text, role) {
 const STATE_MAP = {
   IDLE: { label: "待唤醒", cls: "" },
   LISTENING: { label: "聆听中", cls: "listening" },
-  THINKING: { label: "在听", cls: "processing" },
+  THINKING: { label: "正在思考", cls: "processing" },
   SPEAKING: { label: "播报中", cls: "speaking" },
   PLAYING_MEDIA: { label: "播放中", cls: "playing" },
   RECORDING_CLIP: { label: "录制宝宝中", cls: "recording" },
@@ -361,10 +381,19 @@ export const socket = new BaiMaoSocket(
       store.interactionState = data.state || "IDLE";
       if (store.interactionState === "SPEAKING") {
         if (speechDockMode === "reply") setSpeechDockSpeaking(true);
+      } else if (store.interactionState === "THINKING") {
+        setSpeechDockSpeaking(false);
+        showThinkingDock(store.settings.role_name || "白猫");
       } else if (store.interactionState === "IDLE") {
         if (speechDockMode === "reply") {
           setSpeechDockSpeaking(false);
           scheduleSpeechDockHide(9000);
+        } else if (speechDockMode === "thinking") {
+          hideSpeechDock();
+        } else if (speechDockMode === "heard") {
+          const statusEl = document.getElementById("speech-dock-status");
+          if (statusEl) statusEl.textContent = "";
+          scheduleSpeechDockHide(4000);
         }
       } else {
         setSpeechDockSpeaking(false);

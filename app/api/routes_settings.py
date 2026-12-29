@@ -60,6 +60,7 @@ async def health(request: Request) -> dict[str, Any]:
                 "server_reachable": server_reachable,
                 "detail": llm_detail,
                 "disable_thinking": rt.config.llm.disable_thinking,
+                "thinking_budget_tokens": rt.config.llm.thinking_budget_tokens,
             },
         },
         "local_mic": {

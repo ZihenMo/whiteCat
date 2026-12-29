@@ -1,7 +1,7 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229c";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229c";
+import { apiFetch } from "/static/js/api.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
 
 const HAS_POINTER_EVENTS = typeof window !== "undefined" && typeof window.PointerEvent !== "undefined";
 const RELEASE_EVENTS = HAS_POINTER_EVENTS
@@ -414,9 +414,9 @@ export function updateHomeViewInPlace(store) {
         : "说完停顿一下自动识别";
     }
   } else if (isThinking) {
-    if (orbIcon) orbIcon.textContent = "👂";
-    if (orbLabel) orbLabel.textContent = "在听...";
-    if (orbSub) orbSub.textContent = "已收到，正在准备回应";
+    if (orbIcon) orbIcon.textContent = "💭";
+    if (orbLabel) orbLabel.textContent = "正在思考...";
+    if (orbSub) orbSub.textContent = "正在整理回答，稍等片刻";
   } else if (isSpeaking) {
     if (orbIcon) orbIcon.textContent = "🔊";
     if (orbLabel) orbLabel.textContent = `${role}正在回答`;

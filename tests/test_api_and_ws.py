@@ -176,9 +176,18 @@ def test_settings_patch_persists_and_clamps_volume(tmp_path: Path):
         assert r.json()["settings"]["max_volume_cap"] == 0.55
         assert r.json()["settings"]["llm_disable_thinking"] is True
 
-        r2 = client.patch("/api/settings", json={"llm_disable_thinking": False})
+        r2 = client.patch(
+            "/api/settings",
+            json={"llm_disable_thinking": False, "llm_thinking_budget_tokens": 64},
+        )
         assert r2.status_code == 200
         assert r2.json()["settings"]["llm_disable_thinking"] is False
+        assert r2.json()["settings"]["llm_thinking_budget_tokens"] == 64
+
+        r3 = client.patch("/api/settings", json={"llm_thinking_budget_tokens": 999})
+        assert r3.status_code == 200
+        assert r3.json()["settings"]["llm_thinking_budget_tokens"] == 256
+        assert client.get("/api/health").json()["engines"]["llm"]["thinking_budget_tokens"] == 256
 
         # Playback volume control must respect the new 0.55 cap
         vol_resp = client.post("/api/playback/control", json={"action": "volume", "value": 0.90})
@@ -433,7 +442,9 @@ def test_frontend_assets_include_conversation_and_safe_markdown_ui(tmp_path: Pat
     assert "markdown.js" in app_js
     assert "conversation_state" in app_js
     assert "settings_updated" in app_js
-    assert "在听" in app_js
+    assert "正在思考" in app_js
+    assert "正在思考" in home_js
+    assert "set-thinking-budget" in settings_js
     assert "STOPPABLE_STATES" in app_js
     assert 'action: "interrupt"' in app_js
     assert "withListeningPending" in app_js

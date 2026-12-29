@@ -430,6 +430,10 @@ async def test_speak_uses_single_synthesis_for_consistent_prosody(tmp_path: Path
     assert len(stub_tts.calls) == 1
     assert stub_tts.calls[0][0] == long_reply
 
+    # Belt-and-suspenders guard: speak() never passes <think> blocks to TTS
+    await sm.speak("<think>内部思考内容</think>你好呀！")
+    assert stub_tts.calls[-1][0] == "你好呀！"
+
 
 @pytest.mark.asyncio
 async def test_speak_streams_one_generation_to_single_output_stream(tmp_path: Path):
