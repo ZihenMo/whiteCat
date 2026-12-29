@@ -254,18 +254,32 @@ class BilibiliFetcher:
 
     @staticmethod
     def _ytdlp_search_sync(search_query: str, limit: int) -> list[dict[str, Any]]:
-        """Query Bilibili public web search API (fast, reliable) with yt-dlp fallback."""
+        """Query Bilibili web search (with SPI buvid3/buvid4 priming), falling back to yt-dlp bilisearch & YouTube."""
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
-            "Referer": "https://www.bilibili.com/",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Origin": "https://search.bilibili.com",
+            "Referer": "https://search.bilibili.com/",
         }
         try:
             with httpx.Client(follow_redirects=True, timeout=10.0, headers=headers) as client:
-                # Prime buvid3 cookie from homepage so Bilibili search API returns code=0
-                client.get("https://www.bilibili.com/")
+                # Prime buvid3/buvid4 guest fingerprint cookies to avoid Bilibili HTTP 412 anti-bot
+                try:
+                    spi = client.get("https://api.bilibili.com/x/frontend/finger/spi")
+                    if spi.status_code == 200:
+                        spi_data = (spi.json() or {}).get("data") or {}
+                        if spi_data.get("b_3"):
+                            client.cookies.set("buvid3", str(spi_data["b_3"]), domain=".bilibili.com")
+                        if spi_data.get("b_4"):
+                            client.cookies.set("buvid4", str(spi_data["b_4"]), domain=".bilibili.com")
+                except Exception:
+                    pass
+                if not client.cookies.get("buvid3"):
+                    client.get("https://www.bilibili.com/")
                 resp = client.get(
                     "https://api.bilibili.com/x/web-interface/search/type",
                     params={
@@ -316,7 +330,37 @@ class BilibiliFetcher:
                 if info and info.get("entries"):
                     return [e for e in info["entries"] if isinstance(e, dict)]
             except Exception as exc2:
-                logger.warning("yt-dlp bilisearch fallback failed: %s", exc2)
+                logger.warning("yt-dlp bilisearch fallback failed (%s); falling back to YouTube", exc2)
+
+            # Secondary fallback: YouTube search (resilient when Bilibili returns HTTP 412)
+            try:
+                yt_info = ydl.extract_info(f"ytsearch{limit}:{search_query}", download=False)
+                yt_entries: list[dict[str, Any]] = []
+                for e in (yt_info or {}).get("entries") or []:
+                    if not isinstance(e, dict):
+                        continue
+                    vid = str(e.get("id") or "").strip()
+                    url = str(e.get("webpage_url") or e.get("url") or "").strip()
+                    if url and not url.startswith("http"):
+                        url = f"https://www.youtube.com/watch?v={url}"
+                    elif not url and vid:
+                        url = f"https://www.youtube.com/watch?v={vid}"
+                    if not url:
+                        continue
+                    yt_entries.append(
+                        {
+                            "id": vid,
+                            "title": str(e.get("title") or "").strip(),
+                            "webpage_url": url,
+                            "duration": parse_bilibili_duration(e.get("duration")),
+                            "uploader": str(e.get("uploader") or e.get("channel") or ""),
+                        }
+                    )
+                if yt_entries:
+                    logger.info("YouTube fallback returned %d candidates for %r", len(yt_entries), search_query)
+                    return yt_entries
+            except Exception as exc3:
+                logger.warning("yt-dlp YouTube fallback failed: %s", exc3)
         return []
 
     async def import_url(
