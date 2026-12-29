@@ -673,6 +673,7 @@ async def test_stream_fragment_during_thinking_restarts_as_one_merged_turn(tmp_p
     asr = _LengthAwareASR()
     sm, _, cfg = await _build_sm(tmp_path, llm=llm, asr=asr)
     cfg.companion.utterance_merge_gap_ms = 20
+    cfg.companion.utterance_semantic_endpoint_enabled = False
     cfg.companion.utterance_late_merge_sec = 3.0
     vad = _MiniVAD()
     im = AudioInputManager(cfg, sm, _MiniKWS(), vad)  # type: ignore[arg-type]

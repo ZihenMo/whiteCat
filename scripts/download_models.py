@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download local voice models for BaiMao (KWS + Silero VAD + SenseVoice ASR + Qwen3-TTS-0.6B)."""
+"""Download local voice models for BaiMao (KWS + Silero VAD + Smart Turn + SenseVoice ASR + Qwen3-TTS-0.6B)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,12 @@ MODELS = {
         "filename": "silero_vad.onnx",
         "extract": False,
         "check": "silero_vad.onnx",
+    },
+    "turn": {
+        "url": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx",
+        "filename": "smart-turn-v3.2-cpu.onnx",
+        "extract": False,
+        "check": "smart-turn-v3.2-cpu.onnx",
     },
     "kws": {
         "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",

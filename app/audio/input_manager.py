@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from app.ai.turn_detector import SemanticTurnDetector
 from app.ai.wake_vad import (
     VadEngine,
     WakeWordEngine,
@@ -43,11 +44,15 @@ class AudioInputManager:
         state_machine: InteractionStateMachine,
         kws: WakeWordEngine,
         vad: VadEngine,
+        *,
+        turn_detector: Any | None = None,
     ) -> None:
         self.config = config
         self.sm = state_machine
         self.kws = kws
         self.vad = vad
+        self.turn_detector = turn_detector if turn_detector is not None else SemanticTurnDetector(config)
+        self._semantic_failed: bool = False
 
         self._ptt_buffers: dict[str, list[np.ndarray]] = {}
         self._stream_woken: dict[str, bool] = {}
@@ -75,6 +80,8 @@ class AudioInputManager:
         self._merge_deadline: dict[str, float] = {}
         self._merge_via: dict[str, str] = {}
         self._merge_tasks: dict[str, asyncio.Task[None]] = {}
+        self._merge_versions: dict[str, int] = {}
+        self._merge_events: dict[str, asyncio.Event] = {}
         self._recent_stream_turn: dict[str, dict[str, Any]] = {}
 
         self._local_stream: Any = None
@@ -243,6 +250,24 @@ class AudioInputManager:
 
     def _merge_gap_sec(self) -> float:
         return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 800)) / 1000.0)
+
+    def _semantic_threshold(self) -> float:
+        return float(getattr(self.config.companion, "utterance_semantic_threshold", 0.50))
+
+    def _semantic_incomplete_wait_sec(self) -> float:
+        return max(
+            0.0,
+            float(getattr(self.config.companion, "utterance_semantic_incomplete_wait_ms", 1200)) / 1000.0,
+        )
+
+    def _semantic_ready(self) -> bool:
+        if self._semantic_failed or self._merge_gap_sec() <= 0:
+            return False
+        if not bool(getattr(self.config.companion, "utterance_semantic_endpoint_enabled", True)):
+            return False
+        return bool(
+            self.turn_detector is not None and getattr(self.turn_detector, "is_ready", False)
+        )
 
     def _late_merge_sec(self) -> float:
         return max(0.0, float(getattr(self.config.companion, "utterance_late_merge_sec", 4.0)))
@@ -611,12 +636,18 @@ class AudioInputManager:
         return False
 
     def _touch_pending_merge(self, client_id: str) -> None:
-        gap = self._merge_gap_sec()
-        if gap <= 0 or client_id not in self._merge_segments:
+        if client_id not in self._merge_segments or self._merge_gap_sec() <= 0:
+            return
+        window = (
+            self._semantic_incomplete_wait_sec()
+            if self._semantic_ready()
+            else self._merge_gap_sec()
+        )
+        if window <= 0:
             return
         now = time.monotonic()
         started = self._merge_started_at.get(client_id, now)
-        deadline = min(now + gap, started + _MERGE_MAX_SPAN_SEC)
+        deadline = min(now + window, started + _MERGE_MAX_SPAN_SEC)
         if deadline > self._merge_deadline.get(client_id, 0.0):
             self._merge_deadline[client_id] = deadline
 
@@ -626,6 +657,8 @@ class AudioInputManager:
         self._merge_started_at.pop(client_id, None)
         self._merge_deadline.pop(client_id, None)
         self._merge_via.pop(client_id, None)
+        self._merge_versions.pop(client_id, None)
+        self._merge_events.pop(client_id, None)
         task = self._merge_tasks.pop(client_id, None)
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
@@ -640,6 +673,8 @@ class AudioInputManager:
             segments = [*segments, *[seg for seg in extra if seg is not None and seg.size > 0]]
         self._merge_started_at.pop(client_id, None)
         self._merge_deadline.pop(client_id, None)
+        self._merge_versions.pop(client_id, None)
+        self._merge_events.pop(client_id, None)
         via = self._merge_via.pop(client_id, "")
         task = self._merge_tasks.pop(client_id, None)
         if task is not None and task is not asyncio.current_task() and not task.done():
@@ -662,6 +697,7 @@ class AudioInputManager:
             self._begin_stream_turn(client_id, merged, via=via)
             return
         now = time.monotonic()
+        semantic = self._semantic_ready()
         existing = self._merge_segments.get(client_id)
         if existing:
             existing.extend(parts)
@@ -676,50 +712,123 @@ class AudioInputManager:
             self._merge_segments[client_id] = list(parts)
             self._merge_started_at[client_id] = now
             self._merge_via[client_id] = via
+            self._merge_events[client_id] = asyncio.Event()
             logger.info(
-                "[MERGE][%s] buffering parts=%d seg_sec=%.2f gap_ms=%d via=%s",
+                "[MERGE][%s] buffering parts=%d seg_sec=%.2f mode=%s via=%s",
                 client_id,
                 len(parts),
                 sum(int(seg.size) for seg in parts) / float(self.config.audio.sample_rate),
-                int(gap * 1000),
+                "semantic" if semantic else f"gap_{int(gap * 1000)}ms",
                 via,
             )
         started = self._merge_started_at.get(client_id, now)
-        self._merge_deadline[client_id] = min(now + gap, started + _MERGE_MAX_SPAN_SEC)
+        self._merge_versions[client_id] = self._merge_versions.get(client_id, 0) + 1
+        if semantic:
+            # The watcher evaluates the semantic model immediately and sets the real deadline.
+            self._merge_deadline[client_id] = started + _MERGE_MAX_SPAN_SEC
+        else:
+            self._merge_deadline[client_id] = min(now + gap, started + _MERGE_MAX_SPAN_SEC)
+        event = self._merge_events.get(client_id)
+        if event is not None:
+            event.set()
         task = self._merge_tasks.get(client_id)
         if task is None or task.done():
             self._merge_tasks[client_id] = asyncio.create_task(
                 self._merge_watch(client_id), name=f"baimao-merge-{client_id}"
             )
 
-    async def _merge_watch(self, client_id: str) -> None:
+    async def _evaluate_turn_completion(self, client_id: str, version: int) -> float | None:
+        segments = self._merge_segments.get(client_id)
+        if not segments:
+            return None
+        audio = np.concatenate(segments) if len(segments) > 1 else segments[0]
+        duration = audio.size / float(self.config.audio.sample_rate)
+        t0 = time.monotonic()
         try:
-            while True:
+            prob = await asyncio.to_thread(self.turn_detector.predict_complete, audio)
+        except Exception:
+            logger.exception("[MERGE][%s] semantic endpoint failed; falling back to gap timer", client_id)
+            self._semantic_failed = True
+            return None
+        if prob is None:
+            self._semantic_failed = True
+            return None
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        threshold = self._semantic_threshold()
+        stale = self._merge_versions.get(client_id, 0) != version
+        logger.info(
+            "[MERGE][%s] semantic endpoint prob=%.3f duration=%.2fs parts=%d complete=%s elapsed_ms=%d%s",
+            client_id,
+            prob,
+            duration,
+            len(segments),
+            prob >= threshold,
+            elapsed_ms,
+            " stale" if stale else "",
+        )
+        return float(prob)
+
+    def _flush_pending_merge(self, client_id: str, *, reason: str) -> None:
+        started = self._merge_started_at.get(client_id, 0.0)
+        segments, via = self._take_pending_merge(client_id)
+        if not segments:
+            return
+        merged = np.concatenate(segments) if len(segments) > 1 else segments[0]
+        duration = merged.size / float(self.config.audio.sample_rate)
+        logger.info(
+            "[MERGE][%s] flush parts=%d duration=%.2fs held_ms=%d via=%s reason=%s",
+            client_id,
+            len(segments),
+            duration,
+            int((time.monotonic() - started) * 1000) if started else 0,
+            via or "conversation",
+            reason,
+        )
+        if self._active_stream_client == client_id or self._conversation_client_id == client_id:
+            self._begin_stream_turn(client_id, merged, via=via or "conversation")
+
+    async def _merge_watch(self, client_id: str) -> None:
+        last_version = -1
+        try:
+            while client_id in self._merge_segments:
+                version = self._merge_versions.get(client_id, 0)
+                if version != last_version:
+                    last_version = version
+                    if self._semantic_ready():
+                        prob = await self._evaluate_turn_completion(client_id, version)
+                        if client_id not in self._merge_segments:
+                            return
+                        if self._merge_versions.get(client_id, 0) != version:
+                            continue
+                        now = time.monotonic()
+                        started = self._merge_started_at.get(client_id, now)
+                        if prob is not None and prob >= self._semantic_threshold():
+                            self._flush_pending_merge(
+                                client_id, reason=f"semantic_complete p={prob:.2f}"
+                            )
+                            return
+                        wait = self._semantic_incomplete_wait_sec() if prob is not None else self._merge_gap_sec()
+                        self._merge_deadline[client_id] = min(now + wait, started + _MERGE_MAX_SPAN_SEC)
                 deadline = self._merge_deadline.get(client_id)
                 if deadline is None:
                     return
-                delay = deadline - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                    continue
-                segments = self._merge_segments.pop(client_id, [])
-                started = self._merge_started_at.pop(client_id, 0.0)
-                self._merge_deadline.pop(client_id, None)
-                via = self._merge_via.pop(client_id, "") or "conversation"
-                if segments:
-                    merged = np.concatenate(segments) if len(segments) > 1 else segments[0]
-                    duration = merged.size / float(self.config.audio.sample_rate)
-                    logger.info(
-                        "[MERGE][%s] flush parts=%d duration=%.2fs held_ms=%d via=%s",
-                        client_id,
-                        len(segments),
-                        duration,
-                        int((time.monotonic() - started) * 1000) if started else 0,
-                        via,
+                now = time.monotonic()
+                if now >= deadline:
+                    self._flush_pending_merge(
+                        client_id, reason="semantic_wait_timeout" if self._semantic_ready() else "gap"
                     )
-                    if self._active_stream_client == client_id or self._conversation_client_id == client_id:
-                        self._begin_stream_turn(client_id, merged, via=via)
-                return
+                    return
+                event = self._merge_events.get(client_id)
+                if event is None:
+                    await asyncio.sleep(max(0.0, deadline - now))
+                    continue
+                event.clear()
+                if self._merge_versions.get(client_id, 0) != version:
+                    continue
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=max(0.0, deadline - now))
+                except asyncio.TimeoutError:
+                    pass
         finally:
             current = asyncio.current_task()
             if self._merge_tasks.get(client_id) is current:

@@ -46,6 +46,10 @@ async def health(request: Request) -> dict[str, Any]:
         "engines": {
             "kws": {"ready": rt.kws.is_ready, "detail": rt.kws.detail},
             "vad": {"ready": rt.vad.is_ready, "detail": rt.vad.detail},
+            "turn": {
+                "ready": rt.input_manager.turn_detector.is_ready,
+                "detail": rt.input_manager.turn_detector.detail,
+            },
             "asr": {"ready": rt.asr.is_ready, "detail": rt.asr.detail},
             "tts": {"name": rt.tts.name, "ready": rt.tts.is_ready, "detail": rt.tts.detail},
             "llm": {

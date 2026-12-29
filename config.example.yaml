@@ -18,8 +18,14 @@ companion:
   # 连续对话：唤醒或点按说完后继续聆听；静默超时可选 30/60/90/120 秒，0 表示持续（仅前台）
   continuous_conversation_enabled: true
   continuous_conversation_timeout_sec: 60
-  # 断句合并：VAD 端点后额外等待静默毫秒数，把同一句话的后续片段合并后再识别（0 关闭）
+  # 断句合并兜底：语义端点模型不可用时，VAD 端点后额外等待静默毫秒数（0 关闭全部合并）
   utterance_merge_gap_ms: 800
+  # 语义端点模型：Smart Turn v3.2 判断停顿后是否说完；说完立即提交，未完继续等后续语音
+  utterance_semantic_endpoint_enabled: true
+  # 说完概率阈值（0~1），越高越倾向继续等待
+  utterance_semantic_threshold: 0.50
+  # 模型判定“还没说完”后，等待后续补充语音的毫秒数，超时则按已有内容提交
+  utterance_semantic_incomplete_wait_ms: 1200
   # 思考中补充：首轮回答还在生成且未调用工具时，将新片段并入原音频重新识别（秒，0 关闭）
   utterance_late_merge_sec: 4.0
 
@@ -69,6 +75,8 @@ voice_models:
   num_threads: 8
   kws_model_dir: "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
   vad_model_path: "models/silero_vad.onnx"
+  # Smart Turn v3.2 语义端点 ONNX 模型（约 8.7MB，纯 CPU）
+  turn_model_path: "models/smart-turn-v3.2-cpu.onnx"
   asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
   # TTS 引擎选择:
   #   "qwen3"    -> 阿里通义 Qwen3-TTS-12Hz-0.6B-CustomVoice 本地大模型语音（默认 Serena 温婉女声，纯离线零超时）

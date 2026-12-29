@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 voice = [
     "sherpa-onnx>=1.10.30",
+    "onnxruntime>=1.18.0",
     # FasterQwen3TTS (CUDA Graphs, RTF ~0.3). Verified combo: transformers 5.15.1 + qwen-tts-hf (pulled in transitively).
     # transformers 5.16+ breaks MimiConfig/rope handling; 4.x lacks the API qwen-tts-hf needs.
     "faster-qwen3-tts>=0.5.4",

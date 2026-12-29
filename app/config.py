@@ -28,6 +28,9 @@ class CompanionConfig(BaseModel):
     continuous_conversation_enabled: bool = True
     continuous_conversation_timeout_sec: int = Field(default=60, ge=0, le=3600)
     utterance_merge_gap_ms: int = Field(default=800, ge=0, le=3000)
+    utterance_semantic_endpoint_enabled: bool = True
+    utterance_semantic_threshold: float = Field(default=0.50, ge=0.05, le=0.95)
+    utterance_semantic_incomplete_wait_ms: int = Field(default=1200, ge=100, le=5000)
     utterance_late_merge_sec: float = Field(default=4.0, ge=0.0, le=10.0)
 
 
@@ -68,6 +71,7 @@ class VoiceModelsConfig(BaseModel):
     num_threads: int = 8
     kws_model_dir: str = "models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
     vad_model_path: str = "models/silero_vad.onnx"
+    turn_model_path: str = "models/smart-turn-v3.2-cpu.onnx"
     asr_model_dir: str = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     tts_engine: str = "qwen3"  # "qwen3" (Qwen3-TTS-12Hz-0.6B-CustomVoice local) | "cosyvoice" | "system"
     qwen3_tts_repo_id: str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"

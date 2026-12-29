@@ -70,7 +70,7 @@ AiBot/
 │   └── web/                        # 移动端优先 PWA（原生 ES Modules，零 Node 构建依赖）
 ├── scripts/
 │   ├── setup_lan_https.py          # 一键生成支持 hostname.local + 局域网 IP 的自签 Root CA 与 TLS 证书
-│   ├── download_models.py          # 下载本地语音模型（Silero VAD / KWS / SenseVoice / Qwen3-TTS-0.6B）
+│   ├── download_models.py          # 下载本地语音模型（Silero VAD / Smart Turn / KWS / SenseVoice / Qwen3-TTS-0.6B）
 │   ├── download_animal_sfx.py      # 下载并标准化 12 种 3～5 秒真实动物原声到 data/assets/sfx/animals/
 │   ├── deploy_windows.sh           # 从 macOS 通过 SSH 同步代码与音效包至 Windows PC
 │   ├── start_baimao_http.bat       # Windows 手动启动脚本（双栈 / HTTP）
@@ -105,7 +105,7 @@ python scripts/download_models.py
 # 如需走代理：python scripts/download_models.py --proxy http://127.0.0.1:7897
 ```
 
-下载 `silero_vad.onnx`、`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`、`SenseVoice-Small` 与 `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` 到 `models/`，不会重复下载或干扰你已有的大语言模型。
+下载 `silero_vad.onnx`、`smart-turn-v3.2-cpu.onnx`（语义端点判断）、`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`、`SenseVoice-Small` 与 `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` 到 `models/`，不会重复下载或干扰你已有的大语言模型。
 
 ### 4. 生成局域网 HTTPS 证书（解锁 iPhone Safari 麦克风）
 
