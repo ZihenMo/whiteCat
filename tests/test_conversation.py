@@ -110,6 +110,8 @@ def _make_manager(sm: _FakeSM, *, vad: _FakeVAD | None = None) -> AudioInputMana
     cfg = AppConfig()
     cfg.companion.continuous_conversation_enabled = True
     cfg.companion.continuous_conversation_timeout_sec = 60
+    cfg.companion.utterance_merge_gap_ms = 0
+    cfg.companion.utterance_late_merge_sec = 0.0
     return AudioInputManager(cfg, sm, _FakeKWS(), vad or _FakeVAD())  # type: ignore[arg-type]
 
 

@@ -23,6 +23,7 @@ from app.config import AppConfig
 logger = logging.getLogger(__name__)
 
 _WAKE_WAIT_TIMEOUT_SEC = 10.0
+_MERGE_MAX_SPAN_SEC = 12.0
 
 
 def pcm16_bytes_to_float32(raw_bytes: bytes) -> np.ndarray:
@@ -68,6 +69,13 @@ class AudioInputManager:
         self._conversation_deadline: float | None = None
         self._conversation_timer_task: asyncio.Task[None] | None = None
         self._conversation_generation: int = 0
+
+        self._merge_segments: dict[str, list[np.ndarray]] = {}
+        self._merge_started_at: dict[str, float] = {}
+        self._merge_deadline: dict[str, float] = {}
+        self._merge_via: dict[str, str] = {}
+        self._merge_tasks: dict[str, asyncio.Task[None]] = {}
+        self._recent_stream_turn: dict[str, dict[str, Any]] = {}
 
         self._local_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -233,6 +241,12 @@ class AudioInputManager:
     def _conversation_timeout_sec(self) -> int:
         return int(getattr(self.config.companion, "continuous_conversation_timeout_sec", 60))
 
+    def _merge_gap_sec(self) -> float:
+        return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 800)) / 1000.0)
+
+    def _late_merge_sec(self) -> float:
+        return max(0.0, float(getattr(self.config.companion, "utterance_late_merge_sec", 4.0)))
+
     def _pause_conversation_timer(self) -> None:
         self._conversation_generation += 1
         task = self._conversation_timer_task
@@ -303,6 +317,8 @@ class AudioInputManager:
     async def _end_conversation(self, *, reason: str, set_idle: bool, force_emit: bool = False) -> None:
         was_active = self._conversation_active
         client = self._conversation_client_id
+        if client:
+            self._drop_pending_merge(client, reason=reason)
         self._conversation_active = False
         self._conversation_client_id = None
         self._conversation_origin = ""
@@ -391,6 +407,11 @@ class AudioInputManager:
     # ------------------------------------------------------------------
 
     def start_continuous_client(self, client_id: str) -> None:
+        previous = self._active_stream_client
+        if previous and previous != client_id:
+            self._drop_pending_merge(previous, reason="client_changed")
+        self._drop_pending_merge(client_id, reason="stream_started")
+        self._recent_stream_turn.pop(client_id, None)
         self._active_stream_client = client_id
         self._stream_woken[client_id] = False
         self._stream_woken_at.pop(client_id, None)
@@ -406,6 +427,8 @@ class AudioInputManager:
         )
 
     def stop_continuous_client(self, client_id: str) -> None:
+        self._drop_pending_merge(client_id, reason="stream_stopped")
+        self._recent_stream_turn.pop(client_id, None)
         if self._active_stream_client == client_id:
             self._active_stream_client = None
         self._stream_woken.pop(client_id, None)
@@ -514,6 +537,8 @@ class AudioInputManager:
         if conditioned is None or conditioned.size == 0:
             return
         pcm_float32 = conditioned
+        if client_id in self._merge_segments and self._chunk_has_voice(pcm_float32):
+            self._touch_pending_merge(client_id)
 
         # 3. Active continuous conversation: VAD directly, no wake word needed.
         if self._conversation_active:
@@ -528,7 +553,9 @@ class AudioInputManager:
                 return
             segments = self.vad.feed(pcm_float32)
             if segments:
-                self._begin_stream_turn(client_id, segments[0], via=self._conversation_origin or "conversation")
+                await self._queue_stream_segments(
+                    client_id, segments, via=self._conversation_origin or "conversation"
+                )
             return
 
         woken = self._stream_woken.get(client_id, False)
@@ -558,8 +585,9 @@ class AudioInputManager:
             self._stream_woken[client_id] = False
             self._stream_woken_at.pop(client_id, None)
             await self._restore_input_duck()
-            if flushed:
-                self._begin_stream_turn(client_id, flushed[0], via="wake")
+            pending, pending_via = self._take_pending_merge(client_id, extra=flushed)
+            if pending:
+                self._begin_stream_turn(client_id, np.concatenate(pending), via=pending_via or "wake")
             else:
                 if self.sm.state == "LISTENING":
                     await self.sm._set_state("IDLE")
@@ -567,7 +595,188 @@ class AudioInputManager:
 
         segments = self.vad.feed(pcm_float32)
         if segments:
-            self._begin_stream_turn(client_id, segments[0], via="wake")
+            await self._queue_stream_segments(client_id, segments, via="wake")
+
+    def _chunk_has_voice(self, pcm: np.ndarray) -> bool:
+        if pcm is None or pcm.size < 160:
+            return False
+        frame_len = max(1, int(self.config.audio.sample_rate * 0.032))
+        if pcm.size < frame_len:
+            return float(np.sqrt(np.mean(np.square(pcm)))) >= 0.018
+        hop = max(1, int(self.config.audio.sample_rate * 0.016))
+        for start in range(0, pcm.size - frame_len + 1, hop):
+            frame = pcm[start : start + frame_len]
+            if float(np.sqrt(np.mean(np.square(frame)))) >= 0.018:
+                return True
+        return False
+
+    def _touch_pending_merge(self, client_id: str) -> None:
+        gap = self._merge_gap_sec()
+        if gap <= 0 or client_id not in self._merge_segments:
+            return
+        now = time.monotonic()
+        started = self._merge_started_at.get(client_id, now)
+        deadline = min(now + gap, started + _MERGE_MAX_SPAN_SEC)
+        if deadline > self._merge_deadline.get(client_id, 0.0):
+            self._merge_deadline[client_id] = deadline
+
+    def _drop_pending_merge(self, client_id: str, *, reason: str = "") -> None:
+        had_pending = client_id in self._merge_segments
+        self._merge_segments.pop(client_id, None)
+        self._merge_started_at.pop(client_id, None)
+        self._merge_deadline.pop(client_id, None)
+        self._merge_via.pop(client_id, None)
+        task = self._merge_tasks.pop(client_id, None)
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+        if had_pending:
+            logger.info("[MERGE][%s] dropped pending buffer reason=%s", client_id, reason or "clear")
+
+    def _take_pending_merge(
+        self, client_id: str, *, extra: list[np.ndarray] | None = None
+    ) -> tuple[list[np.ndarray], str]:
+        segments = self._merge_segments.pop(client_id, [])
+        if extra:
+            segments = [*segments, *[seg for seg in extra if seg is not None and seg.size > 0]]
+        self._merge_started_at.pop(client_id, None)
+        self._merge_deadline.pop(client_id, None)
+        via = self._merge_via.pop(client_id, "")
+        task = self._merge_tasks.pop(client_id, None)
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+        return segments, via
+
+    def _accumulate_stream_segments(
+        self,
+        client_id: str,
+        segments: list[np.ndarray],
+        *,
+        via: str,
+    ) -> None:
+        parts = [seg for seg in segments if seg is not None and seg.size > 0]
+        if not parts:
+            return
+        gap = self._merge_gap_sec()
+        if gap <= 0:
+            merged = np.concatenate(parts) if len(parts) > 1 else parts[0]
+            self._begin_stream_turn(client_id, merged, via=via)
+            return
+        now = time.monotonic()
+        existing = self._merge_segments.get(client_id)
+        if existing:
+            existing.extend(parts)
+            logger.info(
+                "[MERGE][%s] appended parts=%d seg_sec=%.2f via=%s",
+                client_id,
+                len(existing),
+                sum(int(seg.size) for seg in parts) / float(self.config.audio.sample_rate),
+                via,
+            )
+        else:
+            self._merge_segments[client_id] = list(parts)
+            self._merge_started_at[client_id] = now
+            self._merge_via[client_id] = via
+            logger.info(
+                "[MERGE][%s] buffering parts=%d seg_sec=%.2f gap_ms=%d via=%s",
+                client_id,
+                len(parts),
+                sum(int(seg.size) for seg in parts) / float(self.config.audio.sample_rate),
+                int(gap * 1000),
+                via,
+            )
+        started = self._merge_started_at.get(client_id, now)
+        self._merge_deadline[client_id] = min(now + gap, started + _MERGE_MAX_SPAN_SEC)
+        task = self._merge_tasks.get(client_id)
+        if task is None or task.done():
+            self._merge_tasks[client_id] = asyncio.create_task(
+                self._merge_watch(client_id), name=f"baimao-merge-{client_id}"
+            )
+
+    async def _merge_watch(self, client_id: str) -> None:
+        try:
+            while True:
+                deadline = self._merge_deadline.get(client_id)
+                if deadline is None:
+                    return
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    continue
+                segments = self._merge_segments.pop(client_id, [])
+                started = self._merge_started_at.pop(client_id, 0.0)
+                self._merge_deadline.pop(client_id, None)
+                via = self._merge_via.pop(client_id, "") or "conversation"
+                if segments:
+                    merged = np.concatenate(segments) if len(segments) > 1 else segments[0]
+                    duration = merged.size / float(self.config.audio.sample_rate)
+                    logger.info(
+                        "[MERGE][%s] flush parts=%d duration=%.2fs held_ms=%d via=%s",
+                        client_id,
+                        len(segments),
+                        duration,
+                        int((time.monotonic() - started) * 1000) if started else 0,
+                        via,
+                    )
+                    if self._active_stream_client == client_id or self._conversation_client_id == client_id:
+                        self._begin_stream_turn(client_id, merged, via=via)
+                return
+        finally:
+            current = asyncio.current_task()
+            if self._merge_tasks.get(client_id) is current:
+                self._merge_tasks.pop(client_id, None)
+
+    async def _queue_stream_segments(
+        self,
+        client_id: str,
+        segments: list[np.ndarray],
+        *,
+        via: str,
+    ) -> None:
+        parts = [seg for seg in segments if seg is not None and seg.size > 0]
+        if not parts:
+            return
+        if not self._merge_segments.get(client_id):
+            merged = await self._try_merge_recent_thinking_turn(client_id, parts)
+            if merged is not None:
+                parts, via = merged
+        self._accumulate_stream_segments(client_id, parts, via=via)
+
+    async def _try_merge_recent_thinking_turn(
+        self, client_id: str, parts: list[np.ndarray]
+    ) -> tuple[list[np.ndarray], str] | None:
+        late_sec = self._late_merge_sec()
+        if late_sec <= 0:
+            return None
+        recent = self._recent_stream_turn.get(client_id)
+        if not recent:
+            return None
+        task = recent.get("task")
+        if task is None or task.done():
+            self._recent_stream_turn.pop(client_id, None)
+            return None
+        age = time.monotonic() - float(recent.get("started_at") or 0.0)
+        if age > late_sec:
+            return None
+        if getattr(self.sm, "state", "") != "THINKING":
+            return None
+        if bool(getattr(self.sm, "is_speaking", False)):
+            return None
+        if bool(getattr(self.sm, "_active_turn_has_tool_calls", False)):
+            return None
+        previous_segment = recent.get("segment")
+        previous_via = str(recent.get("via") or "conversation")
+        self._recent_stream_turn.pop(client_id, None)
+        logger.info(
+            "[MERGE][%s] supplement during thinking age=%.2fs -> restart merged turn",
+            client_id,
+            age,
+        )
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if previous_segment is None or getattr(previous_segment, "size", 0) <= 0:
+            return parts, previous_via
+        return [previous_segment, *parts], previous_via
 
     def _begin_stream_turn(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
         self._stream_woken[client_id] = False
@@ -578,6 +787,12 @@ class AudioInputManager:
             name=f"baimao-turn-{client_id}",
         )
         self._stream_turn_tasks.setdefault(client_id, set()).add(task)
+        self._recent_stream_turn[client_id] = {
+            "task": task,
+            "segment": segment,
+            "via": via,
+            "started_at": time.monotonic(),
+        }
 
     async def _run_stream_utterance(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
         result: dict[str, Any] | None = None
@@ -602,6 +817,9 @@ class AudioInputManager:
                 return
             await self._after_turn_result(client_id, result, via=via, from_stream=True)
         finally:
+            recent = self._recent_stream_turn.get(client_id)
+            if recent is not None and recent.get("task") is asyncio.current_task():
+                self._recent_stream_turn.pop(client_id, None)
             tasks = self._stream_turn_tasks.get(client_id)
             if tasks is not None:
                 tasks.discard(asyncio.current_task())
@@ -612,6 +830,7 @@ class AudioInputManager:
         self, client_id: str, keyword: str, *, via: str = "kws", barge_in: bool = False
     ) -> None:
         logger.info("[WAKE][%s] DETECTED: %s (via=%s, barge_in=%s)", client_id, keyword, via, barge_in)
+        self._drop_pending_merge(client_id, reason="wake")
         self._stream_woken[client_id] = True
         self.vad.reset()
         if barge_in:

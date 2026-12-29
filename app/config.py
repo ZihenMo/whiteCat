@@ -27,6 +27,8 @@ class CompanionConfig(BaseModel):
     max_reply_sentences: int = 2
     continuous_conversation_enabled: bool = True
     continuous_conversation_timeout_sec: int = Field(default=60, ge=0, le=3600)
+    utterance_merge_gap_ms: int = Field(default=800, ge=0, le=3000)
+    utterance_late_merge_sec: float = Field(default=4.0, ge=0.0, le=10.0)
 
 
 class AudioConfig(BaseModel):

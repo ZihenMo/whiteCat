@@ -655,6 +655,47 @@ async def test_media_barge_in_requires_wake_word_and_idle_requires_wake():
     idle_im.stop_continuous_client("c2")
 
 
+class _LengthAwareASR:
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+        self.calls.append(int(pcm.size))
+        return "第一段" if pcm.size < 4000 else "第一段第二段"
+
+
+@pytest.mark.asyncio
+async def test_stream_fragment_during_thinking_restarts_as_one_merged_turn(tmp_path: Path):
+    llm = _ScriptedLLM()
+    asr = _LengthAwareASR()
+    sm, _, cfg = await _build_sm(tmp_path, llm=llm, asr=asr)
+    cfg.companion.utterance_merge_gap_ms = 20
+    cfg.companion.utterance_late_merge_sec = 3.0
+    vad = _MiniVAD()
+    im = AudioInputManager(cfg, sm, _MiniKWS(), vad)  # type: ignore[arg-type]
+    im.start_continuous_client("c1")
+    await im._arm_conversation("c1", via="wake")
+
+    vad.segment = np.full(3200, 0.05, dtype=np.float32)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.wait_for(llm.first_entered.wait(), timeout=1.0)
+    assert sm.state == "THINKING"
+
+    vad.segment = np.full(1600, 0.05, dtype=np.float32)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    for _ in range(100):
+        if len(llm.calls) >= 2 and sm.state != "THINKING":
+            break
+        await asyncio.sleep(0.02)
+    assert llm.calls == ["第一段", "第一段第二段"]
+    assert asr.calls[-1] == 4800
+    im.stop_continuous_client("c1")
+    await sm.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_conversation_activation_ducks_music_and_timeout_restores_without_stopping_it():
     cfg = AppConfig()

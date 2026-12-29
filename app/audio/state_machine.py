@@ -107,6 +107,7 @@ class InteractionStateMachine:
         self._echo_unlock_at: float = 0.0
         self._gate = PriorityTurnGate()
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._active_turn_has_tool_calls: bool = False
         self._pending_entries: list[dict[str, Any]] = []
         self._pending_seq: int = 0
         ttl = float(getattr(config.audio, "working_memory_ttl_sec", 900))
@@ -1070,6 +1071,7 @@ class InteractionStateMachine:
             self.memory.remember_turn(transcript, reply_text, source=source)
             return res
 
+        self._active_turn_has_tool_calls = False
         await self._set_state("THINKING", "已收到，正在听...")
         if speaker.is_adult:
             f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
@@ -1088,6 +1090,7 @@ class InteractionStateMachine:
             )
 
         async def _tool_executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            self._active_turn_has_tool_calls = True
             return await self._execute_llm_tool(
                 name,
                 args,
