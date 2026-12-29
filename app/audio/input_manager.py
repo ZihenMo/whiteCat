@@ -537,15 +537,11 @@ class AudioInputManager:
                 self._player_status() in ("playing", "speaking")
             )
             if media_like:
+                # Barge-in requires the wake word: background chatter must never become a command.
                 if self.kws.is_ready:
                     hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)
                     if hit:
-                        await self._handle_wake_detected(client_id, hit)
-                        return
-                segments = self.vad.feed(pcm_float32)
-                if segments:
-                    await self._duck_media_for_input()
-                    self._begin_stream_turn(client_id, segments[0], via="barge_in")
+                        await self._handle_wake_detected(client_id, hit, barge_in=True)
                 return
             if self.kws.is_ready:
                 hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)
@@ -612,14 +608,22 @@ class AudioInputManager:
                 if not tasks:
                     self._stream_turn_tasks.pop(client_id, None)
 
-    async def _handle_wake_detected(self, client_id: str, keyword: str, *, via: str = "kws") -> None:
-        logger.info("[WAKE][%s] DETECTED: %s (via=%s)", client_id, keyword, via)
+    async def _handle_wake_detected(
+        self, client_id: str, keyword: str, *, via: str = "kws", barge_in: bool = False
+    ) -> None:
+        logger.info("[WAKE][%s] DETECTED: %s (via=%s, barge_in=%s)", client_id, keyword, via, barge_in)
         self._stream_woken[client_id] = True
         self.vad.reset()
+        if barge_in:
+            # Wake word during a reply or music is an explicit interrupt: silence now, listen clean.
+            await self.sm.interrupt_for_barge_in()
         await self.sm._emit("wake_detected", {"keyword": keyword, "source": client_id})
         await self.sm._set_state("LISTENING", f"已唤醒：{keyword}")
         media_busy = self._player_status() in ("playing", "paused", "suspended", "speaking")
-        await self._duck_media_for_input()
+        if barge_in:
+            await self._restore_input_duck()
+        else:
+            await self._duck_media_for_input()
         if not media_busy:
             # Suppress the wake chime's echo while still acknowledging wake immediately.
             self.sm.is_speaking = True

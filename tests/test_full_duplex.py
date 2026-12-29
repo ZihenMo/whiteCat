@@ -401,7 +401,7 @@ async def test_explicit_new_play_clears_old_suspended_snapshot(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_background_search_notifies_and_waits_for_confirmation(tmp_path: Path):
+async def test_explicit_search_plays_immediately_without_background_task(tmp_path: Path):
     wav_path = tmp_path / "found.wav"
     _write_wav(wav_path, duration_sec=2.0)
     found = {
@@ -412,33 +412,14 @@ async def test_background_search_notifies_and_waits_for_confirmation(tmp_path: P
         "duration_sec": 2.0,
     }
     fetcher = _StubFetcher(found)
-    events: list[tuple[str, dict[str, Any]]] = []
-    player = AudioPlayer(AppConfig(), sink=NullAudioSink())
-    sm, _, _ = await _build_sm(tmp_path, player=player, fetcher=fetcher, events=events)
-
-    quick = await sm._search_and_play_online("孤勇者", category="song")
-    assert quick["action"] == "search_queued"
-    assert quick["task_id"]
-    await asyncio.wait_for(fetcher.started.wait(), timeout=1.0)
-    assert player.snapshot.current_track is None
-    assert sm.memory.background_tasks[quick["task_id"]].status == "running"
-
     fetcher.release.set()
-    deadline = time.monotonic() + 2.0
-    while sm.memory.get_pending_action() is None and time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
-    pending = sm.memory.get_pending_action()
-    assert pending is not None and pending["kind"] == "play_track"
-    assert pending["track"]["title"] == "孤勇者"
-    assert sm.memory.background_tasks[quick["task_id"]].status == "done"
-    assert sm.memory.peek_notifications()
-    assert any(event == "task_notification" for event, _ in events)
-    assert player.snapshot.current_track is None  # Never auto-plays before confirmation
+    player = AudioPlayer(AppConfig(), sink=NullAudioSink())
+    sm, _, _ = await _build_sm(tmp_path, player=player, fetcher=fetcher)
 
-    confirmed = await sm.handle_text_command("放吧")
-    assert confirmed["route"] == "fast"
-    assert confirmed["action"] == "confirm_pending_action"
-    assert confirmed["ok"] is True
+    result = await sm._search_and_play_online("孤勇者", category="song", announce=False)
+    assert result["action"] == "search_cached_and_played"
+    assert result["title"] == "孤勇者"
+    assert not sm.memory.background_tasks
     assert sm.memory.get_pending_action() is None
     deadline = time.monotonic() + 1.0
     while player.snapshot.current_track is None and time.monotonic() < deadline:
@@ -490,6 +471,12 @@ class _MiniSM:
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.utterances: list[dict[str, Any]] = []
         self.results: list[dict[str, Any]] = []
+        self.barge_ins = 0
+
+    async def interrupt_for_barge_in(self) -> None:
+        self.barge_ins += 1
+        self.player.snapshot.status = "idle"
+        self.is_speaking = False
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         self.events.append((event, data))
@@ -532,11 +519,14 @@ class _MiniVAD:
 class _MiniKWS:
     is_ready = True
 
+    def __init__(self, hit: str | None = None) -> None:
+        self.hit = hit
+
     def reset(self) -> None:
         pass
 
     def accept_waveform(self, pcm: np.ndarray, sample_rate: int = 16000) -> str | None:
-        return None
+        return self.hit
 
 
 def _mini_manager(sm: _MiniSM, vad: _MiniVAD) -> AudioInputManager:
@@ -544,7 +534,52 @@ def _mini_manager(sm: _MiniSM, vad: _MiniVAD) -> AudioInputManager:
 
 
 @pytest.mark.asyncio
-async def test_media_barge_in_ducks_music_without_wake_word_and_idle_requires_wake():
+async def test_barge_in_interrupt_keeps_breakpoint_for_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Wake-word barge-in must silence audio without losing the resumable song."""
+    import app.audio.player as player_mod
+
+    monkeypatch.setattr(player_mod, "get_ffmpeg_exe", lambda: None)
+    wav_path = tmp_path / "song.wav"
+    _write_wav(wav_path, duration_sec=3.0)
+    player = AudioPlayer(AppConfig(), sink=NullAudioSink(simulate_realtime=True))
+    sm, _, _ = await _build_sm(tmp_path, player=player)
+    track = {
+        "id": 1,
+        "title": "小燕子",
+        "category": "song",
+        "audio_path": str(wav_path),
+        "duration_sec": 3.0,
+    }
+    await player.play_queue([track], prefer_mode="audio")
+    deadline = time.monotonic() + 2.0
+    while player.snapshot.position_sec < 0.18 and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert player.snapshot.status == "playing"
+
+    await sm._ensure_music_suspended()
+    suspended = sm.memory.get_suspended_media()
+    assert suspended is not None and suspended["current_track"]["title"] == "小燕子"
+    saved_pos = float(suspended["position_sec"])
+
+    await sm.interrupt_for_barge_in()
+    assert player.snapshot.status == "idle"
+    assert sm.memory.get_suspended_media() is not None
+    assert player.get_suspended_media() is not None
+
+    resumed = await sm._resume_suspended_media_action()
+    assert resumed["ok"] is True
+    assert resumed["title"] == "小燕子"
+    assert float(resumed["position_sec"]) == pytest.approx(saved_pos, abs=0.05)
+    assert player.snapshot.status == "playing"
+    await player.interrupt()
+    await sm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_media_barge_in_requires_wake_word_and_idle_requires_wake():
+    # Media playing + no wake word: background chatter must never start a turn.
     segment = np.full(8000, 0.05, dtype=np.float32)
     sm = _MiniSM(state="PLAYING_MEDIA", player_status="playing")
     vad = _MiniVAD(segment)
@@ -552,9 +587,21 @@ async def test_media_barge_in_ducks_music_without_wake_word_and_idle_requires_wa
     im.start_continuous_client("c1")
     await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
     await asyncio.sleep(0.03)
-    assert len(sm.utterances) == 1
-    assert sm.utterances[0]["source"] == "c1"
-    assert sm.player.snapshot.duck <= 0.7
+    assert sm.utterances == []
+    assert sm.player.snapshot.duck == pytest.approx(1.0)
+
+    # Wake word during media playback preempts: silence now, then listen for the new task.
+    wake_sm = _MiniSM(state="SPEAKING", player_status="speaking")
+    wake_sm.is_speaking = True
+    wake_im = AudioInputManager(
+        AppConfig(), wake_sm, _MiniKWS(hit="白猫白猫"), _MiniVAD()  # type: ignore[arg-type]
+    )
+    wake_im.start_continuous_client("c3")
+    await wake_im.feed_continuous_chunk("c3", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.sleep(0.03)
+    assert wake_sm.barge_ins == 1
+    assert wake_sm.state == "LISTENING"
+    assert any(event == "wake_detected" for event, _ in wake_sm.events)
 
     # IDLE (not woken) must only run wake-word detection, never treat speech as a command.
     idle_sm = _MiniSM(state="IDLE", player_status="idle")
@@ -565,6 +612,7 @@ async def test_media_barge_in_ducks_music_without_wake_word_and_idle_requires_wa
     await asyncio.sleep(0.03)
     assert idle_sm.utterances == []
     im.stop_continuous_client("c1")
+    wake_im.stop_continuous_client("c3")
     idle_im.stop_continuous_client("c2")
 
 

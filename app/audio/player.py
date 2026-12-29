@@ -488,9 +488,14 @@ class AudioPlayer:
         with self._sink_lock:
             pass
 
-    async def interrupt(self) -> None:
-        """Immediately stop EVERYTHING (songs, poems, TTS speech, chimes) — never resumes old audio."""
-        self._suspended = None
+    async def interrupt(self, *, drop_suspended: bool = True) -> None:
+        """Immediately stop EVERYTHING (songs, poems, TTS speech, chimes).
+
+        `drop_suspended=False` keeps the saved media breakpoint so a barge-in or a new reply
+        can still be followed by "继续播放刚才的音乐".
+        """
+        if drop_suspended:
+            self._suspended = None
         self._pending_resume_position = 0.0
         self._active_stop.set()
         await self.stop_media()

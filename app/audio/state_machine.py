@@ -7,7 +7,6 @@ import logging
 import random
 import re
 import time
-import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +28,6 @@ from app.audio.work_queue import (
     PRIORITY_CONTROL,
     PRIORITY_DIALOGUE,
     PRIORITY_NOTIFICATION,
-    BackgroundTaskRecord,
     PriorityTurnGate,
     WorkingMemory,
 )
@@ -933,6 +931,23 @@ class InteractionStateMachine:
         ordered = sorted(self._pending_entries, key=lambda item: (item["priority"], item["id"]))
         self.memory.set_pending_turns(ordered)
 
+    async def interrupt_for_barge_in(self) -> None:
+        """Wake-word barge-in: mute everything now but keep the song breakpoint resumable."""
+        try:
+            await self.player.interrupt(drop_suspended=False)
+        except Exception:
+            logger.warning("Barge-in interrupt failed", exc_info=True)
+        try:
+            await self._cancel_animal_game_task()
+        except Exception:
+            pass
+        task = self._active_turn_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.sleep(0)
+        self.is_speaking = False
+        self._echo_unlock_at = time.monotonic() + 0.1
+
     async def _preempt_active_turn(self) -> None:
         snap = getattr(self.player, "snapshot", None)
         status = str(getattr(snap, "status", "") or "")
@@ -1445,103 +1460,41 @@ class InteractionStateMachine:
         category: str = "song",
         announce: bool = True,
     ) -> dict[str, Any]:
+        """Search Bilibili and play immediately; only explicit search orders reach this path."""
         if not self.config.media.enable_bilibili_search:
             await self.speak(f"本地曲库还没有{query}，可以先上传进来哦。")
             return {"route": "fast", "action": "search_disabled", "query": query}
 
-        task_id = self._start_background_search(query, category=category)
         if announce:
             await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
-        return {
-            "route": "fast",
-            "action": "search_queued",
-            "query": query,
-            "task_id": task_id,
-        }
-
-    def _start_background_search(self, query: str, *, category: str = "song") -> str:
-        task_id = f"search_{uuid.uuid4().hex[:8]}"
-        record = BackgroundTaskRecord(id=task_id, label=f"找{query}")
-        self.memory.background_tasks[task_id] = record
-        task = asyncio.create_task(
-            self._run_background_search(task_id, query, category),
-            name=f"baimao-bg-{task_id}",
-        )
-        self._background_tasks[task_id] = task
-        task.add_done_callback(lambda _t, tid=task_id: self._background_tasks.pop(tid, None))
-        asyncio.create_task(self._emit("background_task", record.to_dict()))
-        return task_id
-
-    async def _run_background_search(self, task_id: str, query: str, category: str) -> None:
-        record = self.memory.background_tasks.get(task_id)
-        if record is None:
-            return
         try:
             track = await self.fetcher.search_and_cache(query, category=category)
         except asyncio.CancelledError:
-            record.status = "cancelled"
-            record.finished_at = time.monotonic()
             raise
         except Exception as exc:
             logger.warning("Online fetch failed for '%s': %s", query, exc)
-            record.status = "failed"
-            record.finished_at = time.monotonic()
-            record.error = str(exc)
-            notification = {
-                "kind": "search_error",
-                "task_id": task_id,
-                "label": record.label,
-                "text": f"网络有点卡顿，待会儿再帮你找{query}吧。",
-            }
-            self.memory.add_notification(notification)
-            await self._emit("background_task", record.to_dict())
-            await self._emit("task_notification", notification)
-            await self._emit("working_memory", self.memory.to_public_dict())
-            self._schedule_notification_speech(notification["text"])
-            return
+            await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
+            return {"route": "fast", "action": "search_error", "query": query, "error": str(exc)}
 
-        record.finished_at = time.monotonic()
         if track is None:
-            record.status = "failed"
-            record.error = "not_found"
-            notification = {
-                "kind": "search_not_found",
-                "task_id": task_id,
-                "label": record.label,
-                "text": f"没有找到适合播放的{query}，我们换一首试试吧。",
-            }
-            self.memory.add_notification(notification)
-            await self._emit("background_task", record.to_dict())
-            await self._emit("task_notification", notification)
-            await self._emit("working_memory", self.memory.to_public_dict())
-            self._schedule_notification_speech(notification["text"])
-            return
+            await self.speak(f"没有找到适合播放的{query}，我们换一首试试吧。")
+            return {"route": "fast", "action": "search_not_found", "query": query}
 
-        record.status = "done"
-        record.result = {"track": track}
-        title = str(track.get("title") or query)
-        pending = {
-            "kind": "play_track",
-            "task_id": task_id,
-            "label": record.label,
-            "track": track,
-            "prefer_mode": "audio",
-            "title": title,
-        }
-        self.memory.set_pending_action(pending)
-        notification = {
-            "kind": "search_ready",
-            "task_id": task_id,
-            "label": record.label,
-            "title": title,
-            "text": f"找到{title}了，要现在播放吗？",
-            "action": "play_track",
-        }
-        self.memory.add_notification(notification)
-        await self._emit("background_task", record.to_dict())
-        await self._emit("task_notification", notification)
+        self.memory.clear_pending_action()
+        await self._clear_suspended_memory()
+        await self._set_duck_level(1.0, "play_media")
+        await self.player.play_single(track, prefer_mode="audio")
+        await self._set_state("PLAYING_MEDIA")
         await self._emit("working_memory", self.memory.to_public_dict())
-        self._schedule_notification_speech(notification["text"], pending_task_id=task_id)
+        title = str(track.get("title") or query)
+        return {
+            "route": "fast",
+            "action": "search_cached_and_played",
+            "query": query,
+            "track_id": track.get("id"),
+            "title": title,
+            "track": track,
+        }
 
     def _schedule_notification_speech(
         self, text: str, *, pending_task_id: str | None = None
