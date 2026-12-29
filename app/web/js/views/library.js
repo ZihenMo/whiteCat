@@ -1,6 +1,6 @@
 /** Tab 2: Weekly Ear-Training Rotation, Track Library, Bulk MP3 Upload, and Bilibili Search/Import. */
 
-import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229b";
+import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229c";
 
 export function renderLibraryView(container, ctx) {
   const { store, showToast, refreshLibrary, renderActiveTab } = ctx;

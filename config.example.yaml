@@ -48,6 +48,8 @@ llm:
   # 留空 "auto" 将自动探测当前已加载模型（如 qwen4-35b-a3b-ud-iq4_xs）；也可手填模型 ID
   model: "auto"
   # 关闭思考链（避免 35B-A3B 生成大段 <think> 拉高延迟）
+  # true=关闭深度思考响应更快；false=开启深度思考，时间推算/复杂问题更准但更慢
+  # 也可在前端“设置 → 深度思考”随时切换
   disable_thinking: true
   # 单次模型请求超时兜底：兼顾 Strata 闲置后冷启动加载与完整回答
   timeout_sec: 28.0

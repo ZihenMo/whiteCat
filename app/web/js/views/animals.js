@@ -1,6 +1,6 @@
 /** Tab 3: Simple Random 2-3 Animal Sound Guessing Sequence (5s pause, no buttons) & 6-8s Soundboard. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229c";
 
 export function renderAnimalsView(container, ctx) {
   const { store, showToast, refreshAnimals } = ctx;

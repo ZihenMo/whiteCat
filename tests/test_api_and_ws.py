@@ -174,6 +174,11 @@ def test_settings_patch_persists_and_clamps_volume(tmp_path: Path):
         assert r.status_code == 200
         assert r.json()["settings"]["role_name"] == "小白"
         assert r.json()["settings"]["max_volume_cap"] == 0.55
+        assert r.json()["settings"]["llm_disable_thinking"] is True
+
+        r2 = client.patch("/api/settings", json={"llm_disable_thinking": False})
+        assert r2.status_code == 200
+        assert r2.json()["settings"]["llm_disable_thinking"] is False
 
         # Playback volume control must respect the new 0.55 cap
         vol_resp = client.post("/api/playback/control", json={"action": "volume", "value": 0.90})

@@ -1,6 +1,6 @@
 /** Tab 4: Compact status summary, grouped mobile settings with auto-save, and advanced modal. */
 
-import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229b";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261229c";
 
 let cachedDevices = null;
 
@@ -213,6 +213,19 @@ export async function renderSettingsView(container, ctx) {
 
     <section class="card settings-group">
       <div class="card-header">
+        <h2 class="card-title">回答方式</h2>
+      </div>
+      <div class="setting-row">
+        <div class="setting-row-main">
+          <div class="setting-row-title">深度思考</div>
+          <div class="setting-row-desc">开启后模型先推理再回答，时间推算和复杂问题更准，但回复会慢一些；关闭响应更快</div>
+        </div>
+        ${switchHtml("set-deep-thinking", s.llm_disable_thinking === false, "深度思考")}
+      </div>
+    </section>
+
+    <section class="card settings-group">
+      <div class="card-header">
         <h2 class="card-title">唤醒与称呼</h2>
       </div>
       <div class="setting-field">
@@ -328,6 +341,23 @@ export async function renderSettingsView(container, ctx) {
     onChange: applyContinuousEnabledUi,
   });
 
+  const thinkingSwitch = container.querySelector("#set-deep-thinking");
+  if (thinkingSwitch) {
+    thinkingSwitch.addEventListener("change", async () => {
+      const nextEnabled = thinkingSwitch.checked;
+      thinkingSwitch.disabled = true;
+      await patchSettings(
+        { llm_disable_thinking: !nextEnabled },
+        {
+          onError: () => {
+            thinkingSwitch.checked = !nextEnabled;
+          },
+        },
+      );
+      thinkingSwitch.disabled = false;
+    });
+  }
+
   if (timeoutSelect) {
     timeoutSelect.addEventListener("change", async () => {
       const prev = timeoutSelect.dataset.savedValue || "60";
@@ -421,13 +451,6 @@ export async function renderSettingsView(container, ctx) {
               <button class="btn sm" id="adv-test-tts" type="button">试听</button>
             </div>
           </div>
-          <div class="setting-row">
-            <div class="setting-row-main">
-              <div class="setting-row-title">关闭思考链</div>
-              <div class="setting-row-desc">减少大模型无关推理，降低响应延迟</div>
-            </div>
-            ${switchHtml("adv-disable-thinking", cur.llm_disable_thinking !== false, "关闭思考链")}
-          </div>
           <div class="modal-actions">
             <button class="btn" id="adv-test-llm" type="button">测试连接</button>
             <button class="btn primary" id="adv-done" type="button">完成</button>
@@ -459,7 +482,6 @@ export async function renderSettingsView(container, ctx) {
       });
     }
     bindAutoSelect(voiceEl, "qwen3_tts_voice");
-    bindAutoSwitch(overlay.querySelector("#adv-disable-thinking"), "llm_disable_thinking");
 
     const testLlmBtn = overlay.querySelector("#adv-test-llm");
     if (testLlmBtn) {

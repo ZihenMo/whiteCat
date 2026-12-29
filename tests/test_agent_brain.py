@@ -15,7 +15,13 @@ import pytest
 from app.ai.agent_tools import fetch_weather, parse_bing_results, parse_ddg_results, web_search
 from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse, LMStudioClient, ToolInvocation
-from app.ai.time_context import format_date_reply, format_time_reply, weekday_zh
+from app.ai.time_context import (
+    format_date_reference,
+    format_date_reply,
+    format_lunar_for_prompt,
+    format_time_reply,
+    weekday_zh,
+)
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -124,6 +130,9 @@ async def test_agent_prompt_injects_local_clock_and_feeds_tool_results(monkeypat
     system_text = "\n".join(m["content"] for m in first_messages if m["role"] == "system")
     assert "2026年12月28日 星期一 23:05" in system_text
     assert "当前本地时间" in system_text
+    assert "日期参照" in system_text
+    assert "农历" in system_text
+    assert "不要凭记忆猜测" in system_text
     assert "get_weather" in system_text
     assert fake.requests[0]["tools"]
 
@@ -278,12 +287,18 @@ def test_fast_router_answers_date_and_time_without_llm():
     assert weekday_zh(fixed) == "星期一"
     assert format_date_reply(fixed) == "今天是2026年12月28日，星期一。"
     assert format_time_reply(fixed) == "现在是晚上11点5分。"
+    ref = format_date_reference(fixed)
+    assert "昨天：2026年12月27日 星期日" in ref
+    assert "今天：2026年12月28日 星期一" in ref
+    assert "明天：2026年12月29日 星期二" in ref
+    assert "后天：2026年12月30日 星期三" in ref
+    assert format_lunar_for_prompt(datetime(2026, 12, 29)) == "农历：丙午年（马年）冬月廿一"
 
     act = route_fast_path("白猫，今天星期几？", [], now=fixed)
     assert act is not None and act.kind == "datetime"
     assert act.params["reply"] == "今天是2026年12月28日，星期一。"
 
-    act2 = route_fast_path("现在几点了", [], now=fixed)
+    act2 = route_fast_path("现在几点了呀", [], now=fixed)
     assert act2 is not None and act2.kind == "datetime"
     assert "晚上11点5分" in act2.params["reply"]
 
@@ -291,8 +306,18 @@ def test_fast_router_answers_date_and_time_without_llm():
     assert act3 is not None and "2026年12月29日" in act3.params["reply"]
     assert "星期二" in act3.params["reply"]
 
+    act4 = route_fast_path("今天是什么日期", [], now=fixed)
+    assert act4 is not None and "2026年12月28日" in act4.params["reply"]
+    act5 = route_fast_path("今年是哪一年", [], now=fixed)
+    assert act5 is not None and act5.params["reply"] == "今年是2026年。"
+    act6 = route_fast_path("今天农历几号", [], now=fixed)
+    assert act6 is not None and "冬月二十" in act6.params["reply"]
+    act7 = route_fast_path("今年是什么生肖", [], now=fixed)
+    assert act7 is not None and "马" in act7.params["reply"]
+
     assert route_fast_path("今天天气怎么样", [], now=fixed) is None
     assert route_fast_path("今天吃什么", [], now=fixed) is None
+    assert route_fast_path("现在时间不够", [], now=fixed) is None
 
 
 @pytest.mark.asyncio

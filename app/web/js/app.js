@@ -1,13 +1,13 @@
 /** Main SPA controller, shared reactive store, WebSocket sync, and live audio meter routing. */
 
-import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229b";
-import { renderMarkdown } from "/static/js/markdown.js?v=20261229b";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229b";
-import { renderLibraryView } from "/static/js/views/library.js?v=20261229b";
-import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229b";
-import { renderMomentsView } from "/static/js/views/moments.js?v=20261229b";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229b";
+import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229c";
+import { renderMarkdown } from "/static/js/markdown.js?v=20261229c";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229c";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229c";
+import { renderLibraryView } from "/static/js/views/library.js?v=20261229c";
+import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229c";
+import { renderMomentsView } from "/static/js/views/moments.js?v=20261229c";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261229c";
 
 export const store = {
   tab: "home",

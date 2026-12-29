@@ -1,7 +1,7 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229b";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229b";
+import { apiFetch } from "/static/js/api.js?v=20261229c";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229c";
 
 const HAS_POINTER_EVENTS = typeof window !== "undefined" && typeof window.PointerEvent !== "undefined";
 const RELEASE_EVENTS = HAS_POINTER_EVENTS

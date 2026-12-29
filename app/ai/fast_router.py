@@ -11,7 +11,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.ai.time_context import format_date_reply, format_time_reply
+from app.ai.time_context import (
+    format_date_reply,
+    format_lunar_reply,
+    format_month_reply,
+    format_time_reply,
+    format_year_reply,
+    format_zodiac_reply,
+)
 from app.media.pinyin_utils import clean_text, match_toddler_utterance, match_track_by_query
 
 _STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
@@ -74,11 +81,28 @@ _PLAY_RE = re.compile(r"(?:播放|放一[首段个]|放个|放|听一[首段个]
 
 # Local clock / calendar questions (answered instantly with 0 LLM calls)
 _ASK_TIME_RE = re.compile(
-    r"^(?:请问)?(?:现在|当前|目前)(?:是)?(?:几点(?:了|钟)?|什么时间(?:了)?|啥时间)(?:了|呢|啊|呀)?$"
+    r"^(?:请问)?(?:现在|当前|目前)(?:是)?"
+    r"(?:几点(?:钟)?(?:几分)?|多少点|几时|什么时间|啥时间|什么时刻|时间(?:是)?(?:多少|几点)?)"
+    r"(?:了|呢|啊|呀|吗|啦)*$"
 )
 _ASK_DATE_RE = re.compile(
-    r"^(?:请问)?(?:(今天|今日|明天|明日|后天|昨天|昨日|前天)(?:是)?)?"
-    r"(?:几月几[号日]|几号|星期几|周几|礼拜几|什么日子|哪一天|日期)(?:了|呢|啊|呀)?$"
+    r"^(?:请问)?(?:(?:现在|当前|目前)(?:是)?)?"
+    r"(?:(今天|今日|明天|明日|后天|昨天|昨日|前天)(?:是)?)?"
+    r"(?:(?:什么|啥)(?:日子|日期)|几月几[号日]|几号|星期几|周几|礼拜几|哪一天|日期)"
+    r"(?:了|呢|啊|呀|吗|啦)*$"
+)
+_ASK_YEAR_RE = re.compile(
+    r"^(?:请问)?(?:今年|现在|当前|目前)(?:是)?(?:哪一年|哪年|几几年|什么年份|多少年)(?:了|呢|啊|呀|吗|啦)*$"
+)
+_ASK_MONTH_RE = re.compile(
+    r"^(?:请问)?(?:现在|当前|目前|这个月|本月)(?:是)?(?:几月|几月份|哪个月)(?:了|呢|啊|呀|吗|啦)*$"
+)
+_ASK_LUNAR_RE = re.compile(
+    r"^(?:请问)?(?:今年(?:的)?)?(?:(今天|今日|明天|明日|后天|昨天|昨日|前天)(?:的)?)?"
+    r"(?:农历|阴历)(?:是)?(?:几月几[号日]|几号|多少号?|什么日子|日期)(?:了|呢|啊|呀|吗|啦)*$"
+)
+_ASK_ZODIAC_RE = re.compile(
+    r"^(?:请问)?(?:今年|现在)?(?:是)?(?:什么生肖|属什么|什么年|农历什么年)(?:了|呢|啊|呀|吗|啦)*$"
 )
 _DAY_PREFIX_OFFSETS = {
     "今天": 0,
@@ -200,6 +224,21 @@ def route_fast_path(
     clock_now = now or datetime.now()
     if _ASK_TIME_RE.match(cleaned):
         return FastAction(kind="datetime", params={"reply": format_time_reply(clock_now)})
+    if _ASK_YEAR_RE.match(cleaned):
+        return FastAction(kind="datetime", params={"reply": format_year_reply(clock_now)})
+    if _ASK_MONTH_RE.match(cleaned):
+        return FastAction(kind="datetime", params={"reply": format_month_reply(clock_now)})
+    ask_lunar = _ASK_LUNAR_RE.match(cleaned)
+    if ask_lunar:
+        day_word = ask_lunar.group(1) or "今天"
+        offset = _DAY_PREFIX_OFFSETS.get(day_word, 0)
+        lunar_reply = format_lunar_reply(clock_now, offset_days=offset)
+        if lunar_reply:
+            return FastAction(kind="datetime", params={"reply": lunar_reply})
+    if _ASK_ZODIAC_RE.match(cleaned):
+        zodiac_reply = format_zodiac_reply(clock_now)
+        if zodiac_reply:
+            return FastAction(kind="datetime", params={"reply": zodiac_reply})
     ask_date = _ASK_DATE_RE.match(cleaned)
     if ask_date:
         day_word = ask_date.group(1) or "今天"
