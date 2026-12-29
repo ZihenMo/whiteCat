@@ -2,8 +2,8 @@
 
 import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261229d";
 import { renderMarkdown } from "/static/js/markdown.js?v=20261229d";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229f";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261229f";
 import { renderLibraryView } from "/static/js/views/library.js?v=20261229d";
 import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
 import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";

@@ -125,7 +125,7 @@ export class MicStreamer {
 
       // Compute perceptual RMS voice level for vivid live ripple animation (~22Hz)
       const now = performance.now();
-      if (this.onLevel && now - this._lastLevelEmit >= 45) {
+      if (this.onLevel && now - this._lastLevelEmit >= 90) {
         this._lastLevelEmit = now;
         let sumSq = 0;
         for (let i = 0; i < input.length; i += 4) {

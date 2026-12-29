@@ -689,3 +689,51 @@ async def test_deep_thinking_passes_budget_ignores_reasoning_and_retries_on_exha
     res4 = await client4.chat_with_tools("随便问个问题", speaker_kind="adult")
     assert res4.used_fallback is True
     assert "暂时没想好" in res4.reply_text
+
+
+@pytest.mark.asyncio
+async def test_failed_action_tool_speaks_fallback_resets_idle_and_logs_history(tmp_path):
+    """When play_background_music fails (e.g. Bilibili 412), state must not stick in THINKING and reply is logged."""
+
+    class _FailToolLLM:
+        async def chat_with_tools(self, user_text: str, *, tool_executor=None, **kwargs) -> LLMResponse:
+            return LLMResponse(
+                reply_text="",
+                tool_calls=[
+                    ToolInvocation(
+                        name="play_background_music",
+                        arguments={"query": "温馨钢琴曲"},
+                        result={"ok": False, "reason": "not_found", "query": "温馨钢琴曲"},
+                        round_index=1,
+                        elapsed_ms=10,
+                    )
+                ],
+                model_id="fake-agent",
+                tool_rounds=1,
+            )
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    tts = _StubTTS()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=tts,  # type: ignore[arg-type]
+        llm=_FailToolLLM(),  # type: ignore[arg-type]
+    )
+
+    res = await sm.handle_text_command("播放一些温馨的钢琴曲")
+    assert sm.state == "IDLE"
+    assert "温馨钢琴曲" in res["reply"]
+    assert len(tts.spoken) == 1
+    assert "温馨钢琴曲" in tts.spoken[0]
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["reply_text"] == res["reply"]

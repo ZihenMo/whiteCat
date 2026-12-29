@@ -1,7 +1,7 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
 import { apiFetch } from "/static/js/api.js?v=20261229d";
-import { MicStreamer } from "/static/js/audio_capture.js?v=20261229d";
+import { MicStreamer } from "/static/js/audio_capture.js?v=20261229f";
 
 const HAS_POINTER_EVENTS = typeof window !== "undefined" && typeof window.PointerEvent !== "undefined";
 const RELEASE_EVENTS = HAS_POINTER_EVENTS
@@ -34,11 +34,29 @@ function getEventPoint(e, phase) {
   return { id: e.pointerId !== undefined ? e.pointerId : 0, x: e.clientX, y: e.clientY };
 }
 
+let _orbStageEl = null;
+let _pendingOrbLevel = null;
+let _orbLevelRaf = null;
+let _lastPaintedOrbLevel = -1;
+
 export function setOrbAudioLevel(level) {
-  const stage = document.getElementById("orb-stage");
-  if (stage) {
-    stage.style.setProperty("--mic-level", String(Number(level || 0).toFixed(3)));
+  const next = Math.max(0, Math.min(1, Number(level || 0)));
+  if (next > 0 && _lastPaintedOrbLevel >= 0 && Math.abs(next - _lastPaintedOrbLevel) < 0.018) {
+    return;
   }
+  _pendingOrbLevel = next;
+  if (_orbLevelRaf !== null) return;
+  _orbLevelRaf = requestAnimationFrame(() => {
+    _orbLevelRaf = null;
+    const val = _pendingOrbLevel;
+    if (val === null) return;
+    const stage = _orbStageEl && _orbStageEl.isConnected ? _orbStageEl : document.getElementById("orb-stage");
+    _orbStageEl = stage;
+    if (stage) {
+      _lastPaintedOrbLevel = val;
+      stage.style.setProperty("--mic-level", val.toFixed(3));
+    }
+  });
 }
 
 export function flashWakeAnimation() {

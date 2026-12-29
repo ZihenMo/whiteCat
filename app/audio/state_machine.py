@@ -1136,20 +1136,37 @@ class InteractionStateMachine:
             and bool(c.result.get("ok"))
             for c in llm_resp.tool_calls
         )
+        final_reply_text = llm_resp.reply_text
         if playback_started:
             # Tool already started playback; speaking here would suspend the new track.
             pass
-        elif llm_resp.reply_text:
-            await self.speak(llm_resp.reply_text)
-        elif not llm_resp.tool_calls:
-            await self._set_state("IDLE")
+        elif final_reply_text:
+            await self.speak(final_reply_text)
+        else:
+            failed_tool = next(
+                (
+                    c
+                    for c in llm_resp.tool_calls
+                    if isinstance(c.result, dict) and c.result.get("ok") is False
+                ),
+                None,
+            )
+            if failed_tool is not None:
+                final_reply_text = self._build_tool_failure_reply(
+                    failed_tool.name,
+                    failed_tool.arguments,
+                    failed_tool.result or {},
+                )
+                await self.speak(final_reply_text)
+            elif self.state == "THINKING":
+                await self._set_state("IDLE")
 
         await self.repo.log_dialogue(
             source=f"{source}:{speaker.kind}",
             speaker_kind=speaker.kind,
             transcript=transcript,
             route="llm",
-            reply_text=llm_resp.reply_text,
+            reply_text=final_reply_text,
             tool_calls=tool_calls_log,
             latency_ms=latency_ms,
             model_id=llm_resp.model_id,
@@ -1161,7 +1178,7 @@ class InteractionStateMachine:
                 "source": source,
             },
         )
-        self.memory.remember_turn(transcript, llm_resp.reply_text, source=source)
+        self.memory.remember_turn(transcript, final_reply_text, source=source)
         tool_results = [
             {"tool": c.name, "arguments": c.arguments, "result": c.result}
             for c in llm_resp.tool_calls
@@ -1170,12 +1187,36 @@ class InteractionStateMachine:
             "route": "llm",
             "speaker": speaker.kind,
             "transcript": transcript,
-            "reply": llm_resp.reply_text,
+            "reply": final_reply_text,
             "used_fallback": llm_resp.used_fallback,
             "tools": tool_results,
         }
         llm_result["conversation_continue"] = self._should_continue_conversation(llm_result)
         return llm_result
+
+    @staticmethod
+    def _build_tool_failure_reply(
+        tool_name: str,
+        arguments: dict[str, Any],
+        result: dict[str, Any],
+    ) -> str:
+        """Return a short randomized spoken fallback when an action tool fails so the turn never stalls."""
+        query = str(result.get("query") or arguments.get("query") or "").strip()
+        if tool_name in {"play_background_music", "play_track", "play_weekly_playlist"}:
+            target = f"“{query}”" if query else "这首音乐"
+            options = [
+                f"不好意思，刚才没找到{target}，换个歌名再试试吧。",
+                f"没能搜到{target}，可能是音乐源暂时限流了，要不换一首？",
+                f"{target}这会儿没找着，换首别的听听吧。",
+                f"刚才找{target}没成功，稍后再试或者换一首吧。",
+            ]
+            return random.choice(options)
+        options = [
+            "不好意思，刚才这个操作没执行成功，稍后再试试吧。",
+            "这个任务刚才没办成，换个说法再让我试试吧。",
+            "刚才处理失败了，待会儿再试一次吧。",
+        ]
+        return random.choice(options)
 
     def _should_continue_conversation(self, result: dict[str, Any]) -> bool:
         """Return True when a completed turn should re-enter continuous listening."""
