@@ -534,6 +534,45 @@ def _mini_manager(sm: _MiniSM, vad: _MiniVAD) -> AudioInputManager:
 
 
 @pytest.mark.asyncio
+async def test_background_music_tool_plays_online_instrumental_not_poem(tmp_path: Path):
+    wav_path = tmp_path / "bgm.wav"
+    _write_wav(wav_path, duration_sec=2.0)
+    found = {
+        "id": 99,
+        "title": "轻柔学习背景音乐 纯音乐",
+        "category": "song",
+        "audio_path": str(wav_path),
+        "duration_sec": 2.0,
+        "lyrics_text": "",
+    }
+    fetcher = _StubFetcher(found)
+    fetcher.release.set()
+    player = AudioPlayer(AppConfig(), sink=NullAudioSink())
+    sm, _, _ = await _build_sm(tmp_path, player=player, fetcher=fetcher)
+
+    result = await sm._execute_llm_tool(
+        "play_background_music",
+        {},
+        transcript="找一下学习用的音乐当背景音乐",
+        raw_pcm=None,
+        sample_rate=16000,
+    )
+    assert result["ok"] is True
+    assert result["source"] == "online"
+    assert result["title"] == "轻柔学习背景音乐 纯音乐"
+    deadline = time.monotonic() + 1.0
+    while player.snapshot.current_track is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert player.snapshot.current_track is not None
+    assert player.snapshot.current_track["category"] == "song"
+    assert sm._should_continue_conversation(
+        {"route": "llm", "reply": "好了", "tools": [{"tool": "play_background_music", "result": result}]}
+    ) is False
+    await player.interrupt()
+    await sm.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_barge_in_interrupt_keeps_breakpoint_for_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

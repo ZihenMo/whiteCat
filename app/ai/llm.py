@@ -24,6 +24,7 @@ ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 ACTION_TOOL_NAMES = {
     "play_track",
     "play_weekly_playlist",
+    "play_background_music",
     "playback_control",
     "record_toddler_utterance",
     "start_recording_mode",
@@ -83,7 +84,7 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "play_track",
-            "description": "点播一首古诗、儿歌或儿童故事（本地优先，未命中自动联网搜 B站并缓存）。调用前必须先纠正语音识别错别字，还原出最准确的正式歌名或关键词！",
+            "description": "点播一首具体的儿歌、儿童故事或古诗（本地优先，未命中自动联网搜 B站并缓存）。调用前必须先纠正语音识别错别字，还原出最准确的正式歌名或关键词！若用户要的是学习/背景音乐、轻音乐或纯音乐，不要用本工具找一首古诗充数，必须改用 play_background_music。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -110,8 +111,25 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "play_weekly_playlist",
-            "description": "播放宝宝的“本周主听清单”磨耳朵歌单",
+            "description": "播放宝宝的“本周主听清单”（启蒙古诗磨耳朵清单，全部是古诗）。仅当用户明确说“本周歌单/磨耳朵/主听清单/听古诗”时调用；用户说“学习用的背景音乐/背景音乐/轻音乐”时绝不能调用本工具，应调用 play_background_music。",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_background_music",
+            "description": "播放学习/玩耍时的背景音乐（轻音乐、钢琴曲、纯音乐等），不会播放古诗。用户说“学习用的背景音乐/来点背景音乐/放个轻音乐/纯音乐”时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "背景音乐类型或关键词，如“轻音乐”“钢琴曲”“自然音”；留空则默认轻柔学习背景音乐",
+                    },
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -341,6 +359,7 @@ class LMStudioClient:
             "2. 当说话人是约2岁宝宝：用温和亲切、有画面感的1到2句简短口语回应。\n"
             "3. 智能语音纠错（非常重要！）：用户输入来自语音识别（ASR），常有同音错别字或口语停顿（如把“亲戚歌”识别成“亲气歌”、把“放一首”识别成“放一呃”）。"
             "当你识别出用户想点歌、听故事或背古诗时，请结合常识与歌词线索（例如“亲气歌 / 爸爸的爸爸叫什么那首”指经典儿歌《家族歌》）自动纠正错别字，再调用 `play_track` 传入干净准确的正式歌名或核心关键词，绝不要把错别字或废话直接放进 query！\n"
+            "3.1 背景音乐与古诗严格分开：用户说“学习用的背景音乐/背景音乐/轻音乐/纯音乐”时必须调用 `play_background_music`，绝不能调用 `play_weekly_playlist` 或 `play_track(category=poem)` 用古诗充当背景音乐；`play_weekly_playlist` 只用于“本周磨耳朵/主听清单/听古诗”。\n"
             "4. 当前日期、星期、时间以系统消息中的“当前本地时间”为准，不要凭记忆猜测。遇到天气、新闻、实时信息、家庭播放状态或你不确定的事实时，"
             "先调用对应工具（get_weather / web_search / get_local_status），再根据工具结果用简短自然的中文口语回答；已有知识能确定且不随时间变化的常识可直接回答。"
             "工具失败或查不到就如实说没查到，禁止编造。\n"

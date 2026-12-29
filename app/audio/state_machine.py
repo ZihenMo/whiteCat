@@ -1127,7 +1127,16 @@ class InteractionStateMachine:
             latency_ms,
         )
 
-        if llm_resp.reply_text:
+        playback_started = any(
+            c.name in {"play_track", "play_weekly_playlist", "play_background_music"}
+            and isinstance(c.result, dict)
+            and bool(c.result.get("ok"))
+            for c in llm_resp.tool_calls
+        )
+        if playback_started:
+            # Tool already started playback; speaking here would suspend the new track.
+            pass
+        elif llm_resp.reply_text:
             await self.speak(llm_resp.reply_text)
         elif not llm_resp.tool_calls:
             await self._set_state("IDLE")
@@ -1192,6 +1201,7 @@ class InteractionStateMachine:
             name = str(tool.get("tool") or "")
             if name in {
                 "play_weekly_playlist",
+                "play_background_music",
                 "play_track",
                 "start_recording_mode",
                 "start_animal_game",
@@ -1582,6 +1592,46 @@ class InteractionStateMachine:
             await self._set_duck_level(1.0, "playback_control")
             await self._apply_playback_control(act)
             return {"ok": True, "action": act}
+
+        if name == "play_background_music":
+            query = str(args.get("query") or "").strip() or "轻柔学习背景音乐"
+            matched = await self.library.find_best_match(query, category="song", min_score=0.82)
+            if matched:
+                self.memory.clear_pending_action()
+                await self._clear_suspended_memory()
+                await self._set_duck_level(1.0, "play_media")
+                await self.player.play_single(matched.track, prefer_mode="audio")
+                await self._set_state("PLAYING_MEDIA")
+                return {
+                    "ok": True,
+                    "source": "local",
+                    "title": matched.track["title"],
+                    "track_id": matched.track.get("id"),
+                }
+            if not self.config.media.enable_bilibili_search:
+                return {"ok": False, "reason": "search_disabled"}
+            try:
+                track = await self.fetcher.search_and_cache(query, category="background")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background music fetch failed for '%s': %s", query, exc)
+                return {"ok": False, "reason": "search_error", "error": str(exc)}
+            if not track:
+                return {"ok": False, "reason": "not_found", "query": query}
+            self.memory.clear_pending_action()
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
+            await self.player.play_single(track, prefer_mode="audio")
+            await self._set_state("PLAYING_MEDIA")
+            await self._emit("working_memory", self.memory.to_public_dict())
+            return {
+                "ok": True,
+                "source": "online",
+                "title": str(track.get("title") or query),
+                "track_id": track.get("id"),
+                "query": query,
+            }
 
         if name == "play_weekly_playlist":
             weekly = await self.repo.get_weekly_playlist()

@@ -115,6 +115,8 @@ def build_child_search_query(raw_query: str, category_hint: str | None = None) -
         return f"{q} 古诗 儿歌 朗诵"
     if category_hint == "story":
         return f"{q} 儿童故事"
+    if category_hint == "background":
+        return f"{q} 轻音乐 纯音乐"
     return f"{q} 儿歌"
 
 
@@ -214,7 +216,9 @@ class BilibiliFetcher:
         if not self.config.media.enable_bilibili_search:
             return None
 
-        candidates = await self.search_candidates(query, category_hint=category, limit=6)
+        search_hint = "background" if category == "background" else category
+        stored_category = "song" if category == "background" else category
+        candidates = await self.search_candidates(query, category_hint=search_hint, limit=6)
         if not candidates:
             return None
 
@@ -222,7 +226,7 @@ class BilibiliFetcher:
         return await self.import_url(
             best.url,
             title=query.strip() or best.title,
-            category=category,
+            category=stored_category,
             add_to_weekly=add_to_weekly,
         )
 

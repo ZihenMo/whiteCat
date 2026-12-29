@@ -25,6 +25,7 @@ def test_child_search_query_augments_bare_title_without_duplicating():
     """Prevents overly broad Bilibili queries from returning non-child videos."""
     assert "儿歌" in build_child_search_query("小燕子")
     assert "古诗" in build_child_search_query("咏鹅", category_hint="poem")
+    assert "轻音乐" in build_child_search_query("学习背景音乐", category_hint="background")
     assert build_child_search_query("贝瓦儿歌 小燕子") == "贝瓦儿歌 小燕子"
 
 
