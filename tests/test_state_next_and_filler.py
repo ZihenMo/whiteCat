@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse, ToolInvocation
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
@@ -239,3 +240,26 @@ async def test_play_filler_pcm_fades_out_immediately_when_signalled(tmp_path: Pa
     await trigger
     # Should have exited well before the full 3.0s duration!
     assert played < 1.0
+
+
+def test_fast_router_artist_works_never_hijacked_by_homonymous_track():
+    """'播放五月天的歌' means songs BY 五月天, NEVER a song titled 《五月天》 by another artist."""
+    tracks = [
+        {"id": 1, "title": "五月天", "author": "火鸡", "category": "music", "is_blacklisted": False},
+        {"id": 2, "title": "倔强", "author": "五月天", "category": "music", "is_blacklisted": False},
+        {"id": 3, "title": "温柔", "author": "五月天", "category": "music", "is_blacklisted": False},
+    ]
+    act = route_fast_path("播放五月天的歌吧。", tracks, speaker_kind="adult")
+    assert act is not None
+    assert act.kind == "play_artist_queue"
+    assert [t["title"] for t in act.params["tracks"]] == ["倔强", "温柔"]
+
+    # If no local tracks by that artist exist, MUST return None (hand off to LLM) — never match homonymous song!
+    only_homonym = [
+        {"id": 1, "title": "五月天", "author": "火鸡", "category": "music", "is_blacklisted": False},
+    ]
+    assert route_fast_path("播放五月天的歌", only_homonym, speaker_kind="adult") is None
+
+    # '其他/别的' goes to LLM for discovery
+    assert route_fast_path("继续播放五月天的其他歌", tracks, speaker_kind="adult") is None
+

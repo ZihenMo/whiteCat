@@ -148,7 +148,45 @@ def _clean_extracted_target(raw: str) -> str:
 
 
 # Words indicating a descriptive/explanatory/corrective request that MUST go to the LLM for smart understanding
-_DESCRIPTIVE_PLAY_RE = re.compile(r"(?:台词|就是|那首|里面|唱的|什么|叫什么|不是|找一首|关于|那个)")
+_DESCRIPTIVE_PLAY_RE = re.compile(r"(?:台词|就是|那首|里面|唱的|什么|叫什么|不是|找一首|关于|那个|其他|别的)")
+
+# Artist/author work-collection pattern: "五月天的歌", "周杰伦的歌曲", "李白的诗", "凯叔的故事"
+# In Chinese, "的歌/的诗/的故事" is the head noun (works BY that creator), NEVER a single song titled "<artist>".
+_ARTIST_WORKS_RE = re.compile(
+    r"^(.+?)(?:的)(?:一些|几首|一首|所有|全部)?(歌|歌曲|音乐|曲子|儿歌|诗|古诗|故事)$"
+)
+
+
+def _match_tracks_by_author(
+    artist: str,
+    tracks: list[dict[str, Any]],
+    *,
+    work_kind: str = "歌",
+) -> list[dict[str, Any]]:
+    artist_norm = clean_text(artist).lower()
+    if not artist_norm:
+        return []
+    if work_kind in ("诗", "古诗"):
+        allowed_cats = {"poem"}
+    elif work_kind == "故事":
+        allowed_cats = {"story"}
+    elif work_kind == "儿歌":
+        allowed_cats = {"song"}
+    else:
+        allowed_cats = {"music", "song"}
+
+    matched: list[dict[str, Any]] = []
+    for t in tracks:
+        if t.get("is_blacklisted"):
+            continue
+        if allowed_cats and t.get("category") not in allowed_cats:
+            continue
+        author_norm = clean_text(str(t.get("author") or "")).lower()
+        if not author_norm:
+            continue
+        if artist_norm == author_norm or artist_norm in author_norm or author_norm in artist_norm:
+            matched.append(t)
+    return matched
 
 
 IMMEDIATE_CONTROL_KINDS = frozenset(
@@ -308,6 +346,17 @@ def route_fast_path(
     m_recite = _RECITE_RE.search(text)
     if m_recite and not _DESCRIPTIVE_PLAY_RE.search(text):
         target = _clean_extracted_target(m_recite.group(1))
+        m_aw = _ARTIST_WORKS_RE.match(target)
+        if m_aw:
+            artist = m_aw.group(1).strip()
+            work_kind = m_aw.group(2)
+            by_author = _match_tracks_by_author(artist, tracks, work_kind=work_kind)
+            if by_author:
+                return FastAction(
+                    kind="play_artist_queue",
+                    params={"artist": artist, "tracks": by_author, "prefer_mode": "tts"},
+                )
+            return None
         if target and len(clean_text(target)) <= 8:
             matched = match_track_by_query(target, tracks, min_score=0.82)
             if matched:
@@ -321,6 +370,18 @@ def route_fast_path(
     m_play = _PLAY_RE.search(text)
     if m_play and not _DESCRIPTIVE_PLAY_RE.search(text):
         target = _clean_extracted_target(m_play.group(1))
+        # "<artist>的歌/的歌曲/的诗/的故事" means works BY that artist, NEVER a song titled "<artist>"!
+        m_aw = _ARTIST_WORKS_RE.match(target)
+        if m_aw:
+            artist = m_aw.group(1).strip()
+            work_kind = m_aw.group(2)
+            by_author = _match_tracks_by_author(artist, tracks, work_kind=work_kind)
+            if by_author:
+                return FastAction(
+                    kind="play_artist_queue",
+                    params={"artist": artist, "tracks": by_author, "prefer_mode": "auto"},
+                )
+            return None
         t_len = len(clean_text(target))
         if 2 <= t_len <= 7:
             matched = match_track_by_query(target, tracks, min_score=0.88)

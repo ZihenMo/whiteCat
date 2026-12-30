@@ -1536,6 +1536,7 @@ class InteractionStateMachine:
             "start_recording",
             "play_weekly",
             "play_track",
+            "play_artist_queue",
             "search_online",
             "toddler_utterance",
             "conversation_dismiss",
@@ -1686,10 +1687,37 @@ class InteractionStateMachine:
             self.memory.clear_pending_action()
             await self._clear_suspended_memory()
             await self._set_duck_level(1.0, "play_media")
+            self._remember_played_track(track)
             await self.player.play_single(track, prefer_mode=prefer)
             await self._set_state("PLAYING_MEDIA")
             await self._emit("working_memory", self.memory.to_public_dict())
             return {"route": "fast", "action": kind, "track_id": track["id"], "title": track["title"]}
+
+        if kind == "play_artist_queue":
+            artist_tracks: list[dict[str, Any]] = list(params.get("tracks") or [])
+            prefer = params.get("prefer_mode", "auto")
+            artist = str(params.get("artist") or "")
+            if not artist_tracks:
+                await self._set_state("IDLE")
+                return {"route": "fast", "action": kind, "count": 0}
+            recent_ids = set(self._recent_played_track_ids)
+            unplayed = [t for t in artist_tracks if int(t.get("id") or 0) not in recent_ids]
+            ordered = unplayed + [t for t in artist_tracks if t not in unplayed]
+            self.memory.clear_pending_action()
+            await self._clear_suspended_memory()
+            await self._set_duck_level(1.0, "play_media")
+            self._remember_played_track(ordered[0])
+            await self.player.play_queue(ordered, start_index=0, prefer_mode=prefer)
+            await self._set_state("PLAYING_MEDIA")
+            await self._emit("working_memory", self.memory.to_public_dict())
+            return {
+                "route": "fast",
+                "action": kind,
+                "artist": artist,
+                "count": len(ordered),
+                "track_id": ordered[0].get("id"),
+                "title": ordered[0].get("title", ""),
+            }
 
         if kind == "search_online":
             query = params["query"]
