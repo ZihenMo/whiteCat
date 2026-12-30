@@ -179,3 +179,20 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 - `GET /api/dialogues?limit=30&speaker=adult&route=llm&q=天气`：查看最近问答记录，支持按说话人（`adult` / `toddler` / `unknown`）、路由（`llm` / `fast:datetime` 等）和关键词筛选；每条包含模型、兜底标记、工具结果与耗时
 - `GET /api/audio/devices`：列出 Windows 全部音频输入/输出设备及 HFP 降级告警标记
 - `data/logs/baimao.log`：连续对话会话生命周期查看 `[CONV]` 日志（开始/续期/超时/退下/媒体结束）；全双工排队与抢占查看 `[TURN]` 日志（排队序号、优先级、P0 抢占、后台任务完成）
+
+---
+
+## 近期核心功能实现方案
+
+1. **深度思考隐藏与长度限制**（`app/ai/llm.py`、`app/web/js/views/settings.js`）
+   - 开启深度思考时向本地 Strata/OpenAI 兼容接口传入 `thinking_budget`（支持设置页 64 / 128 / 192 / 256 token 切换），并将 `max_tokens` 自动上浮 `min(1024, max_tokens + budget)` 避免思考挤占正文。
+   - 严格剥离 `reasoning_content`、`<think>/<thinking>` 及异常泄露的推理前缀；思考耗尽或无有效正文时自动关闭思考直出重试一次，前端全程只展示「正在思考」。
+2. **方案 B 跨平台解耦与独立 Qwen3-TTS API**（`app/ai/tts/server.py`、`app/ai/tts/qwen3_api.py`、`app/config.py`）
+   - GPU 主机（Windows PC）独立运行 `python -m app.ai.tts.server --host 0.0.0.0 --port 50080`，暴露 `/health`、`/v1/tts/synthesize`、`/v1/tts/stream`（流式 PCM16）与 `/v1/tts/cancel`（毫秒打断）。
+   - Mac 主服务配置 `tts_engine: "qwen3_api"` 与局域网 `llm.base_url`（全部 `trust_env=False` 绕过代理），并通过 `config.resolve_data_file(...)` 自动兼容 Windows ↔ macOS 迁移后的数据库路径。
+3. **音乐搜索防 412 与跨平台兜底**（`app/media/fetcher.py`）
+   - B 站检索前自动拉取 `api.bilibili.com/x/frontend/finger/spi` 访客 `buvid3/buvid4` Cookie 防 `412`；B 站与 `bilisearch` 均失败时自动切 `yt-dlp ytsearch`（YouTube）检索，统一经儿童关键词过滤与 `ffmpeg loudnorm` 缓存到本地。
+
+## 项目规范与 Bug 追踪
+- 项目开发与部署总则：[AGENTS.md](AGENTS.md)
+- Bug 修复记录单：[BUGS.md](BUGS.md)
