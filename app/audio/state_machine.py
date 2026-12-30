@@ -307,16 +307,31 @@ class InteractionStateMachine:
 
     @staticmethod
     def _split_poem_couplets(intro: str, lyrics: str) -> list[str]:
-        """Split uncached poem into couplet-level sentences so first line plays in ~4s without chopping commas."""
+        """Keep short poems (<= 80 chars) as ONE continuous synthesis pass so speaking pace stays uniform.
+
+        Splitting a 4-line poem across multiple autoregressive TTS calls causes Qwen3-TTS to re-sample
+        rhythm/speed mid-poem (e.g. slow first couplet, suddenly fast second couplet). Only split genuinely
+        long poems (> 80 chars) at sentence boundaries.
+        """
         if not lyrics:
             return [intro]
+        combined = f"{intro}{lyrics}"
+        if len(combined) <= 80:
+            return [combined]
         parts = [p.strip() for p in re.split(r"(?<=[。！？!?])", lyrics) if p.strip()]
         if len(parts) <= 1:
-            return [f"{intro}{lyrics}"]
-        # Attach title+author intro to the first couplet so Stage 1 speaks intro + couplet 1 immediately
-        out = [f"{intro}{parts[0]}"]
-        out.extend(parts[1:])
-        return out
+            return [combined]
+        out: list[str] = []
+        buf = intro
+        for part in parts:
+            if len(buf) + len(part) > 72 and buf != intro:
+                out.append(buf)
+                buf = part
+            else:
+                buf += part
+        if buf:
+            out.append(buf)
+        return out or [combined]
 
     async def recite_track_via_tts(self, track: dict[str, Any]) -> float:
         """Recite a poem seamlessly: 0ms from disk cache, or pipelined couplet-by-couplet on new voice!
@@ -344,7 +359,7 @@ class InteractionStateMachine:
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
         voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
-        sig_src = f"v4_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
+        sig_src = f"v5_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
