@@ -15,7 +15,7 @@ import numpy as np
 
 # Adult explanatory / conversational cues that a ~2-year-old does not produce
 _ADULT_PHRASING_RE = re.compile(
-    r"(?:怎么办|为什么|怎么引导|台词是|就是.*那首|那首歌|请问|帮我|告诉我|推荐|解释|不乖|发脾气|应该|怎么教|如何|播放|搜索|单曲循环|列表循环|关闭循环|音量|录音)"
+    r"(?:怎么办|为什么|怎么引导|台词是|就是.*那首|那首歌|请问|帮我|告诉我|推荐|解释|不乖|发脾气|应该|怎么教|如何|播放|搜索|单曲循环|列表循环|关闭循环|音量|录音|随便|都可以|都行|哪首|一首|下一首|上一首|换一首|换个|刚才|刚刚|继续|暂停|停止|重播|版本|歌手|歌词|不是|不对|错了|我说的是)"
 )
 
 
@@ -134,7 +134,7 @@ def classify_speaker(
                 voiced_frames=voiced_frames,
                 reason=sub,
             )
-        if median_f0 >= 310.0 and cleaned_len <= 10:
+        if median_f0 >= 320.0 and cleaned_len <= 8:
             return SpeakerProfile(
                 kind="toddler",
                 median_f0_hz=median_f0,

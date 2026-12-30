@@ -263,3 +263,46 @@ def test_fast_router_artist_works_never_hijacked_by_homonymous_track():
     # '其他/别的' goes to LLM for discovery
     assert route_fast_path("继续播放五月天的其他歌", tracks, speaker_kind="adult") is None
 
+
+def test_adult_selection_followup_not_misclassified_as_toddler():
+    """Follow-ups like '随便这一首随便一首吧' must stay adult even when mic F0 spikes > 350Hz."""
+    from app.ai.speaker_age import classify_speaker
+
+    sr = 16000
+    t = np.linspace(0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+    high_pitch = (0.25 * np.sin(2 * np.pi * 400.0 * t)).astype(np.float32)
+    prof = classify_speaker(high_pitch, sr, "随便这一首随便一首吧。")
+    assert prof.kind == "adult"
+
+
+@pytest.mark.asyncio
+async def test_room_dialogue_history_not_wiped_by_speaker_kind_flip(tmp_path: Path):
+    """Even if speaker_kind changes between turns, LLM must still receive recent room history."""
+    seen_histories: list[list[dict[str, Any]]] = []
+
+    async def _handler(text: str, **kwargs: Any) -> LLMResponse:
+        seen_histories.append(list(kwargs.get("history") or []))
+        if "周杰伦" in text:
+            return LLMResponse(
+                reply_text="给你推荐《晴天》《稻香》《告白气球》，你想听哪一首？",
+                model_id="test-model",
+            )
+        return LLMResponse(reply_text="好嘞，放《稻香》。", model_id="test-model")
+
+    _, repo, player, _, sm = await _make_sm(tmp_path, _ScriptedLLM(_handler))
+    await sm.handle_text_command("播放一首周杰伦的歌")
+    # Simulate a follow-up turn even if acoustic pitch were high
+    sr = 16000
+    t = np.linspace(0, 0.6, int(sr * 0.6), endpoint=False, dtype=np.float32)
+    high_pitch = (0.25 * np.sin(2 * np.pi * 390.0 * t)).astype(np.float32)
+    sm.asr = _StubASR("就放吧")  # type: ignore[assignment]
+    await sm.handle_audio_utterance(high_pitch, sample_rate=sr, source="ws_test")
+
+    assert len(seen_histories) == 2
+    assert any(
+        "周杰伦" in (str(m.get("transcript", "")) + str(m.get("reply_text", "")))
+        for m in seen_histories[1]
+    )
+    await player.interrupt()
+
+

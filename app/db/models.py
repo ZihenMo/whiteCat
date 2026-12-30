@@ -668,21 +668,23 @@ class Repository:
     async def list_dialogue_history(
         self,
         *,
-        speaker_kind: str,
+        speaker_kind: str | None = None,
         limit_turns: int = 3,
         max_age_hours: int = 24,
     ) -> list[dict[str, str]]:
-        """Return recent speaker-isolated LLM/date Q&A turns in chronological order."""
+        """Return recent LLM/date/play turns in chronological order (optionally filtered by speaker_kind)."""
         if limit_turns <= 0:
             return []
         clauses = [
-            "speaker_kind = ?",
             "transcript != ''",
             "reply_text != ''",
             "used_fallback = 0",
-            "(route = 'llm' OR route = 'fast:datetime')",
+            "route IN ('llm', 'fast:datetime', 'fast:play_track', 'fast:play_artist_queue')",
         ]
-        params: list[Any] = [speaker_kind]
+        params: list[Any] = []
+        if speaker_kind:
+            clauses.append("speaker_kind = ?")
+            params.append(speaker_kind)
         if max_age_hours > 0:
             clauses.append("created_at >= datetime('now', 'localtime', ?)")
             params.append(f"-{int(max_age_hours)} hours")

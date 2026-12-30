@@ -4,6 +4,7 @@
 
 | 日期 | 现象 | 简要原由 | 修复方案 | 提交 |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | 说“播放一首周杰伦的歌”后接“随便一首吧”，大模型完全失忆改成放儿歌《小兔子乖乖》 | 手机麦拾音谐波拉高基频，且“随便这一首随便一首吧”未命中成人短语规则被误判为 `toddler`；`list_dialogue_history` 按 `speaker_kind` 隔离查询，直接丢弃了 10 秒前 `adult` 轮次的周杰伦上下文 | `state_machine.py` 改为共享近期房间对话历史（`speaker_kind=None`），不再因声学分类抖动清空记忆；`speaker_age.py` 扩充成人选择/播控短语并收紧 `toddler` 长度阈值至 `<=8` 字 | 见本次提交 |
 | 2026-12-30 | 说“播放五月天的歌吧”被快车道误命中歌名《五月天》（歌手：火鸡） | `fast_router` 直接把“五月天的歌”当作单首歌名送入 `match_track_by_query`，未区分中文里“<人名>的歌/诗/故事”表示按作者点播 | 新增 `_ARTIST_WORKS_RE` 与 `_match_tracks_by_author`：明确按歌手/作者聚合本地多曲队列（`play_artist_queue`），本地无该作者曲目时放行交由 LLM 搜播，绝不当单首歌名误匹配；含“其他/别的”直接交由 LLM（`fast_router.py`、`state_machine.py`） | 见本次提交 |
 | 2026-12-30 | 正在播放歌曲时界面仍卡在「正在思考」，点击顶部状态胶囊无法停止；音乐播完状态未自动归位 | LLM 工具 `play_track`（命中本地）、`play_weekly_playlist` 与 `playback_control` 未调用 `_set_state("PLAYING_MEDIA")`，且前端 `getEffectiveState()` 与 `STOPPABLE_STATES` 未覆盖「正在思考」与播放中状态 | 补齐所有播放工具与 `_dispatch_plan` 的 `PLAYING_MEDIA`/`IDLE` 状态同步，新增 `on_playback_idle` 自然播完复位；前端将 `THINKING` 纳入可点击停止且 `playback.status === "playing"` 优先映射为「播放中」，`/api/playback/control(interrupt)` 同步取消进行中的思考任务（`state_machine.py`、`player.py`、`routes_playback.py`、`app.js`、`home.js`） | 见本次提交 |
 | 2026-12-30 | 播放单首五月天歌曲（如《倔强》）时说“下一首”反复重播同一首歌，且语音易被背景音乐拉高基频误判为幼儿导致丢失上下文 | 单曲队列 `next_track()` 取模 `(0+1)%1=0` 原地循环；音乐谐波导致短指令 F0 偏高被归类为 `toddler` 而隔离了成人对话历史 | 新增 `_smart_next_track()`：单曲队列优先切换同歌手/同分类未播本地曲目并组建多曲队列，无本地同歌手曲目时携带歌手上下文交由 LLM 续播；播放中短指令共享近期对话历史不按 `toddler` 隔离（`state_machine.py`、`routes_playback.py`） | 见本次提交 |

@@ -1305,20 +1305,13 @@ class InteractionStateMachine:
         else:
             speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
 
-        # Short commands during active music (e.g. "下一首") can have elevated F0 from music harmonics;
-        # keep shared room history so artist/playlist context isn't lost.
-        history_speaker: str | None = speaker.kind
-        if speaker.kind == "toddler" and (
-            len(clean_text(transcript)) <= 5
-            or extra_context_hint
-            or self.player.snapshot.status in ("playing", "paused")
-        ):
-            history_speaker = None
-
+        # Always share recent room dialogue history regardless of acoustic speaker_kind
+        # so F0 pitch jitter (e.g. adult follow-up "随便一首吧" misread as high pitch)
+        # NEVER wipes out the LLM's short-term conversation memory!
         history: list[dict[str, Any]] = []
         if self.config.llm.history_turns > 0:
             history = await self.repo.list_dialogue_history(
-                speaker_kind=history_speaker,
+                speaker_kind=None,
                 limit_turns=self.config.llm.history_turns,
                 max_age_hours=self.config.llm.history_max_age_hours,
             )
