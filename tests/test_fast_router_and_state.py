@@ -486,3 +486,46 @@ async def test_speak_streams_one_generation_to_single_output_stream(tmp_path: Pa
     assert streamed == [long_reply]
     assert sink.max_concurrent_streams == 1
     assert sink.total_chunks_written >= 2
+
+
+@pytest.mark.asyncio
+async def test_speak_and_playback_errors_emit_system_error_instead_of_failing_silently(tmp_path: Path):
+    """Per project rule: TTS/audio failures must emit visible system_error and reset IDLE."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(evt: str, data: dict) -> None:
+        events.append((evt, data))
+
+    class _DownRemoteTTS:
+        name = "qwen3_api"
+        is_ready = False
+        detail = "unreachable"
+
+        async def synthesize(self, text: str, *, speed=None, poetic=False):
+            raise ConnectionError("All connection attempts failed (192.168.1.10:50080)")
+
+    repo = Repository(cfg.db_path)
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink(), on_event=on_event),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=_DownRemoteTTS(),  # type: ignore[arg-type]
+        llm=_SpyLLM(),  # type: ignore[arg-type]
+        on_event=on_event,
+    )
+
+    dur = await sm.speak("测试一下")
+    assert dur == 0.0
+    assert sm.state == "IDLE"
+    err_events = [data for evt, data in events if evt == "system_error"]
+    assert len(err_events) == 1
+    assert err_events[0]["code"] == "tts_unreachable"
+    assert "语音合成服务未连接" in err_events[0]["message"]

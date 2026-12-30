@@ -298,12 +298,64 @@ class InteractionStateMachine:
                 logger.warning("Streaming TTS produced no audio; falling back to full synthesis")
             pcm, sr = await self.tts.synthesize(clean, speed=speed, poetic=poetic)
             return await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
+        except Exception as exc:
+            await self._report_playback_or_tts_error(exc, context="语音播报")
+            return 0.0
         finally:
             self._finish_tts_text(tts_entry)
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + (self.config.audio.echo_cooldown_ms / 1000.0)
             if self.state == "SPEAKING":
                 await self._set_state("IDLE")
+
+    async def _report_playback_or_tts_error(self, exc: Exception, *, context: str = "播报") -> None:
+        """Surface TTS / audio output failures visibly to the UI (and via local system TTS when possible)."""
+        err_text = str(exc)
+        err_low = err_text.lower()
+        is_audio_hw = (
+            "portaudio" in err_low
+            or "outputstream" in err_low
+            or "paerrorcode" in err_low
+            or "audio unit" in err_low
+        )
+        is_remote_tts = (
+            getattr(self.tts, "name", "") == "qwen3_api"
+            and (
+                "connect" in err_low
+                or "host is down" in err_low
+                or "timed out" in err_low
+                or "timeout" in err_low
+                or "50080" in err_low
+                or "unreachable" in err_low
+            )
+        )
+        if is_audio_hw:
+            user_msg = f"{context}失败：音频输出设备异常（请检查蓝牙/有线音箱连接或重新选择输出设备）。"
+            code = "audio_output_error"
+        elif is_remote_tts:
+            api_url = getattr(self.config.voice_models, "qwen3_tts_api_url", "")
+            user_msg = f"{context}失败：语音合成服务未连接（{api_url}），请检查 Windows 算力主机是否在线。"
+            code = "tts_unreachable"
+        else:
+            short_err = err_text[:120] if err_text else type(exc).__name__
+            user_msg = f"{context}失败：{short_err}"
+            code = "tts_or_playback_error"
+
+        logger.warning("[ERROR-FEEDBACK] code=%s context=%s err=%s", code, context, err_text)
+        await self._emit("system_error", {"code": code, "message": user_msg})
+
+        # If remote TTS failed but local speaker is healthy, speak a brief local OS voice alert so user hears it!
+        if is_remote_tts and not is_audio_hw:
+            try:
+                from app.ai.tts.system_tts import SystemTTSEngine
+
+                fallback = SystemTTSEngine(self.config)
+                if fallback.is_ready:
+                    pcm, sr = await fallback.synthesize("语音合成服务暂时未连接，请检查电脑是否在线。")
+                    if pcm.size > 0:
+                        await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
+            except Exception as fb_exc:
+                logger.debug("Local system TTS error alert failed: %s", fb_exc)
 
     @staticmethod
     def _split_poem_couplets(intro: str, lyrics: str) -> list[str]:
@@ -604,6 +656,11 @@ class InteractionStateMachine:
                         wf.writeframes(pcm_i16.tobytes())
 
             return total_dur
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._report_playback_or_tts_error(exc, context=f"朗诵《{title}》")
+            return 0.0
         finally:
             self._finish_tts_text(tts_entry)
             self.is_speaking = False

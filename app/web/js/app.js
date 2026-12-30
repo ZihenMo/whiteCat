@@ -459,6 +459,18 @@ export const socket = new BaiMaoSocket(
       showReplyDock(store.lastReply, store.settings.role_name || "白猫");
       updateHeader();
       syncHomeSafely();
+    } else if (event === "system_error") {
+      const msg = (data && data.message) || "系统处理遇到异常，请检查服务状态";
+      showToast(msg, 6000);
+      setSpeechDock({
+        mode: "heard",
+        tag: "异常提示",
+        text: msg,
+        status: "",
+        holdMs: 9000,
+      });
+      updateHeader();
+      syncHomeSafely();
     } else if (event === "moment_captured") {
       showToast(`已留存宝宝原声：${data.track_title || data.transcript || "成长片段"}`);
       refreshMoments();

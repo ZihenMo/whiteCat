@@ -953,6 +953,20 @@ class AudioPlayer:
             self._media_stop.set()
             self._active_stop.set()
             raise
+        except Exception as exc:
+            logger.error("Playback queue loop failed: %s", exc, exc_info=True)
+            err_text = str(exc)
+            if "portaudio" in err_text.lower() or "outputstream" in err_text.lower():
+                msg = "播放失败：音频输出设备异常，请检查音箱连接或重新选择输出设备。"
+                code = "audio_output_error"
+            else:
+                msg = f"播放失败：{err_text[:120] or type(exc).__name__}"
+                code = "playback_error"
+            if self.on_event:
+                try:
+                    await self.on_event("system_error", {"code": code, "message": msg})
+                except Exception:
+                    pass
         finally:
             if not self._suspending and self.snapshot.status in ("playing", "paused"):
                 self.snapshot.status = "idle"

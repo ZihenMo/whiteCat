@@ -194,6 +194,8 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
    - B 站检索前自动拉取 `api.bilibili.com/x/frontend/finger/spi` 访客 `buvid3/buvid4` Cookie 防 `412`；B 站与 `bilisearch` 均失败时自动切 `yt-dlp ytsearch`（YouTube）检索，统一经儿童关键词过滤与 `ffmpeg loudnorm` 缓存到本地。
 4. **古诗专属自适应平缓语速**（`app/ai/tts/qwen3_tts.py`、`app/audio/state_machine.py`、`app/web/js/views/settings.js`）
    - 仅对 `poetic=True` 的古诗朗诵生效（自然对话完全不启用）：80 字以内古诗整首单次连续合成，合成后按实测字速（前端「声音与护耳 → 古诗朗诵语速」支持 `1.7 / 1.85 / 2.0 字/秒` 三档切换）在 `[0.70, 1.0]` 安全区间用保音高 `ffmpeg atempo` 对齐，已舒缓的诗保持原声不变，偏快的诗自动拉齐且不变调；不同档位独立缓存。
+5. **异常显式反馈与本地语音兜底**（`app/audio/state_machine.py`、`app/audio/player.py`、`app/web/js/app.js`）
+   - 当远程 TTS 服务不可达、音频输出设备开流失败或后台播放队列抛异常时，统一推送 `system_error` 事件，前端通过 Toast + 顶部浮窗显示明确中文原因并复位状态；仅远程 TTS 不可达时自动尝试本机系统语音（macOS `say` / Windows SAPI）简短口头提示。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
