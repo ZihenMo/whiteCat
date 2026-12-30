@@ -4,6 +4,7 @@
 
 | 日期 | 现象 | 简要原由 | 修复方案 | 提交 |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | 方案 B 下首次点播未缓存古诗时无声音，点第二次才正常 | `play_single()` 先触发 `interrupt()` 调用 `Qwen3APITTSEngine.cancel_pending()`，原实现用后台线程异步发 `/v1/tts/cancel`，与紧接着发出的 `/v1/tts/synthesize` 同毫秒到达 `winpc` 产生竞态，把新合成请求误杀返回空 WAV | `Qwen3APITTSEngine` 追踪 `_in_flight` 计数：无在途请求时不发 `/v1/tts/cancel`，有在途请求时同步短超时完成取消后再发新请求，彻底消除竞态（`app/ai/tts/qwen3_api.py`） | 见本次提交 |
 | 2026-12-30 | TTS 服务离线或音频设备开流异常时前端无任何提示，只看到“有输出却没声音” | `speak()`、`recite_track_via_tts()` 与 `AudioPlayer._run_queue_loop()` 未捕获并向前端上报运行时异常，后台协程静默抛错 | 统一捕获 TTS/音频输出异常并推送 `system_error`（Toast + 顶部浮窗显示中文原因并复位 `IDLE`）；远程 TTS 离线时额外尝试本机系统语音播报提示（`state_machine.py`、`player.py`、`app.js`） | 见本次提交 |
 | 2026-12-30 | Mac 长时间待机或蓝牙音箱重连后“有输出没声音”，报 `PortAudioError -9986` (`!obj`) | `sounddevice`/PortAudio 启动时缓存了 Core Audio 设备句柄，蓝牙音箱休眠重连后底层 AudioObjectID 变化导致开流失败 | 打开 `OutputStream` 遇 `PortAudioError` 时自动 `sd._terminate() + sd._initialize()` 刷新音频后端并回退到当前默认输出重试一次（`app/audio/player.py`） | 见本次提交 |
 | 2026-12-30 | 不同古诗语速差异大（《春晓》平缓约 1.86 字/秒，《咏鹅》偏快约 2.43 字/秒） | Qwen3-TTS-0.6B 采样语速受文本节奏影响，旧逻辑对所有古诗固定乘 `0.92`，快的诗依然偏快 | 新增仅限 `poetic=True` 古诗的自适应语速对齐 `compute_poetic_atempo_ratio`（目标 1.90 字/秒，`atempo` 安全限幅 `0.76~1.0`），自然对话完全不启用（`app/ai/tts/qwen3_tts.py`） | 见下一次提交 |

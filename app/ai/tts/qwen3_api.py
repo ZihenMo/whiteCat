@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import logging
-import threading
 import wave
 from collections.abc import Iterator
 from typing import Any
@@ -45,6 +44,7 @@ class Qwen3APITTSEngine:
         self.api_key = (config.voice_models.qwen3_tts_api_key or "").strip()
         self.speaker = (config.voice_models.qwen3_tts_voice or "serena").strip()
         self._cancel_seq: int = 0
+        self._in_flight: int = 0
         self._remote_supports_stream: bool = True
         self.is_ready: bool = False
         self.detail: str = f"Qwen3-TTS API ({self.speaker} @ {self.base_url})"
@@ -86,17 +86,17 @@ class Qwen3APITTSEngine:
 
     def cancel_pending(self) -> None:
         self._cancel_seq += 1
+        # Only notify remote GPU when a synthesis/stream is actually in flight, and wait briefly (LAN ~2ms)
+        # so /v1/tts/cancel can NEVER race with and accidentally abort the next /v1/tts/synthesize call!
+        if self._in_flight <= 0:
+            return
         url = f"{self.base_url}/v1/tts/cancel"
         headers = self._headers()
-
-        def _notify() -> None:
-            try:
-                with httpx.Client(trust_env=False, timeout=1.0) as client:
-                    client.post(url, headers=headers)
-            except Exception:
-                pass
-
-        threading.Thread(target=_notify, daemon=True).start()
+        try:
+            with httpx.Client(trust_env=False, timeout=0.5) as client:
+                client.post(url, headers=headers)
+        except Exception:
+            pass
 
     def can_stream(self, *, poetic: bool = False, speed: float | None = None) -> bool:
         return self._remote_supports_stream and not poetic and speed is None
@@ -119,6 +119,7 @@ class Qwen3APITTSEngine:
             "poetic": poetic,
         }
         timeout = httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0)
+        self._in_flight += 1
         try:
             with httpx.Client(trust_env=False, timeout=timeout) as client:
                 with client.stream(
@@ -146,6 +147,8 @@ class Qwen3APITTSEngine:
                             yield pcm, sr
         except Exception as exc:
             logger.warning("Qwen3-TTS API stream failed (%s @ %s)", exc, self.base_url)
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
 
     async def synthesize(
         self,
@@ -164,12 +167,16 @@ class Qwen3APITTSEngine:
             "poetic": poetic,
         }
         timeout = httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0)
-        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
-            resp = await client.post(
-                f"{self.base_url}/v1/tts/synthesize",
-                json=payload,
-                headers=self._headers(),
-            )
-            resp.raise_for_status()
-            self.is_ready = True
-            return _decode_wav_bytes(resp.content)
+        self._in_flight += 1
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+                resp = await client.post(
+                    f"{self.base_url}/v1/tts/synthesize",
+                    json=payload,
+                    headers=self._headers(),
+                )
+                resp.raise_for_status()
+                self.is_ready = True
+                return _decode_wav_bytes(resp.content)
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
