@@ -156,6 +156,13 @@ def score_bilibili_candidate(
     for good in PREFERRED_CHILD_KEYWORDS:
         if good in lower_title:
             score += 0.35
+    # Prefer studio/original versions over Live / cover / instrumental unless explicitly requested
+    lower_q = query.strip().lower()
+    if any(k in lower_title for k in ("live", "现场", "演唱会", "翻唱", "伴奏", "cover", "纯享")):
+        if not any(k in lower_q for k in ("live", "现场", "演唱会", "翻唱", "伴奏", "cover")):
+            score -= 1.4
+    if any(k in lower_title for k in ("官方", "原唱", "mv", "高清", "无损", "hq")):
+        score += 0.6
     # Prefer concise 30s-240s toddler tracks over 10-minute videos
     if 30 <= duration <= 240:
         score += 0.4
@@ -211,23 +218,37 @@ class BilibiliFetcher:
         self,
         query: str,
         *,
+        author: str = "",
         category: str = "song",
         add_to_weekly: bool = False,
+        exclude_urls: set[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Search Bilibili for a child-safe match, download + normalize, and register in SQLite."""
+        """Search online for a clean match, skipping excluded URLs, download + normalize, and register in SQLite."""
         if not self.config.media.enable_bilibili_search:
             return None
 
         search_hint = "background" if category == "background" else category
         stored_category = "music" if category == "background" else category
-        candidates = await self.search_candidates(query, category_hint=search_hint, limit=6)
+        clean_author = (author or "").strip()
+        clean_query = query.strip()
+        search_text = (
+            f"{clean_author} {clean_query}".strip()
+            if clean_author and clean_author.lower() not in clean_query.lower()
+            else clean_query
+        )
+        candidates = await self.search_candidates(search_text, category_hint=search_hint, limit=8)
         if not candidates:
             return None
 
-        best = candidates[0]
+        blocked = {u.strip() for u in (exclude_urls or set()) if u and u.strip()}
+        chosen = next((c for c in candidates if c.url.strip() not in blocked), None)
+        if chosen is None:
+            return None
+
         return await self.import_url(
-            best.url,
-            title=query.strip() or best.title,
+            chosen.url,
+            title=clean_query or chosen.title,
+            author=clean_author,
             category=stored_category,
             add_to_weekly=add_to_weekly,
         )
@@ -370,6 +391,7 @@ class BilibiliFetcher:
         url: str,
         *,
         title: str | None = None,
+        author: str = "",
         category: str = "song",
         add_to_weekly: bool = False,
     ) -> dict[str, Any]:
@@ -410,6 +432,7 @@ class BilibiliFetcher:
             return await self.repo.create_track(
                 title=final_title,
                 category=category,
+                author=(author or "").strip(),
                 audio_path=str(out_path.resolve()),
                 duration_sec=duration,
                 source_type="bilibili_cache",

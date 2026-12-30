@@ -4,6 +4,7 @@
 
 | 日期 | 现象 | 简要原由 | 修复方案 | 提交 |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | 说“播放五月天的温柔”仍直接放成本地误存的《五月天》，且要求重搜/换版本时重复播同一首 Live 版 | `match_track_by_query` 子串匹配被仅含歌手名的本地曲目截胡；`search_and_cache` 永远取 `candidates[0]` 且无已否决 URL 排除与纠错工具 | 修复 `<歌手>的<歌名>` 匹配防歌手名截胡；搜歌默认对 Live/翻唱降权并支持 `exclude_urls` 跳过旧链接；新增 `manage_track`（`switch_version`/`rename`/`delete`）与当前曲目上下文，支持语音换版本与自我修正（`pinyin_utils.py`、`fetcher.py`、`llm.py`、`state_machine.py`） | 见本次提交 |
 | 2026-12-30 | 跨平台迁移后全部曲库出现带 8 位哈希后缀的同名重复歌曲（如 `小燕子_062f4bf1`） | `scan_local_assets()` 用 Mac 绝对路径去查库里从 Windows 迁来的 `C:\...` 路径未命中，把同一缓存文件按文件名 stem 重复入库 | `scan_local_assets()` 改为按规范解析路径与文件名 basename 双重去重，命中跨平台旧路径时就地更新路径且剥离 `_xxxxxxxx` 哈希后缀，并清理现有重复条目（`app/media/library.py`） | 见本次提交 |
 | 2026-12-30 | 方案 B 下首次点播未缓存古诗时无声音，点第二次才正常 | `play_single()` 先触发 `interrupt()` 调用 `Qwen3APITTSEngine.cancel_pending()`，原实现用后台线程异步发 `/v1/tts/cancel`，与紧接着发出的 `/v1/tts/synthesize` 同毫秒到达 `winpc` 产生竞态，把新合成请求误杀返回空 WAV | `Qwen3APITTSEngine` 追踪 `_in_flight` 计数：无在途请求时不发 `/v1/tts/cancel`，有在途请求时同步短超时完成取消后再发新请求，彻底消除竞态（`app/ai/tts/qwen3_api.py`） | 见本次提交 |
 | 2026-12-30 | TTS 服务离线或音频设备开流异常时前端无任何提示，只看到“有输出却没声音” | `speak()`、`recite_track_via_tts()` 与 `AudioPlayer._run_queue_loop()` 未捕获并向前端上报运行时异常，后台协程静默抛错 | 统一捕获 TTS/音频输出异常并推送 `system_error`（Toast + 顶部浮窗显示中文原因并复位 `IDLE`）；远程 TTS 离线时额外尝试本机系统语音播报提示（`state_machine.py`、`player.py`、`app.js`） | 见本次提交 |

@@ -203,6 +203,10 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 7. **LRC 实时同步歌词匹配与显示**（`app/media/lyrics.py`、`app/api/routes_library.py`、`app/audio/player.py`、`app/web/js/views/home.js`）
    - 优先查询网易云公开接口（`/api/search/get` + `/api/song/lyric`），失败自动回退 LRCLIB；综合 **歌名 + 歌手 + 时长差** 打分挑选最匹配版本（自动避开 Live/伴奏等异时长版本）并持久化缓存到 `tracks.lyrics_text`；
    - 播放音频时后台异步补齐歌词，首页按 `position_sec` 实时同步高亮当前句与下一句；曲库「改名」弹窗支持填写歌手并点击「匹配歌词」随时重配。
+8. **语音曲库自我修复与换版本重搜**（`app/media/pinyin_utils.py`、`app/media/fetcher.py`、`app/ai/llm.py`、`app/audio/state_machine.py`）
+   - 本地模糊匹配识别「歌手的歌名」结构（如“五月天的温柔”），拒绝仅命中歌手名的错曲截胡；
+   - 在线候选默认对 Live/现场/翻唱降权、官方原唱加权，并支持 `exclude_urls` 跳过已否决版本；
+   - 新增 `manage_track` 工具（`switch_version` / `rename` / `delete`），每轮对话自动注入当前/最近播放曲目上下文，支持语音直接纠正歌名、删错曲或拉黑旧链接换播下一候选版本。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

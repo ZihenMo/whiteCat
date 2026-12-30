@@ -11,6 +11,8 @@ from pypinyin import Style, lazy_pinyin
 
 _PUNCT_RE = re.compile(r"[\s，。！？、；：“”‘’《》【】（）()\[\]\-—·.,!?;:'\"~～]+")
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？；\n]+")
+_POSSESSIVE_SONG_RE = re.compile(r"^([\u4e00-\u9fffa-z0-9]{1,12})的([\u4e00-\u9fffa-z0-9]{1,20})$")
+_GENERIC_SONG_TAILS = {"歌", "歌曲", "儿歌", "诗", "古诗", "故事", "音乐", "轻音乐", "纯音乐", "钢琴曲"}
 
 
 def clean_text(text: str) -> str:
@@ -110,6 +112,15 @@ def match_track_by_query(
 
     best: MatchResult | None = None
 
+    # Detect "<artist>的<song>" queries (e.g. "五月天的温柔"):
+    # never let a track titled only "<artist>" (e.g. "五月天") hijack the match when "<song>" is unmatched.
+    poss_artist = ""
+    poss_song = ""
+    poss_m = _POSSESSIVE_SONG_RE.match(q_clean)
+    if poss_m and poss_m.group(2) not in _GENERIC_SONG_TAILS:
+        poss_artist = poss_m.group(1)
+        poss_song = poss_m.group(2)
+
     for track in tracks:
         if track.get("is_blacklisted"):
             continue
@@ -117,6 +128,19 @@ def match_track_by_query(
         t_clean = clean_text(title)
         if not t_clean:
             continue
+
+        if poss_artist and poss_song:
+            # Skip tracks that only match the artist part (e.g. "五月天") and miss the actual song ("温柔")
+            if (t_clean == poss_artist or t_clean in poss_artist) and poss_song not in t_clean:
+                continue
+            # If the track matches the song part ("温柔"), check artist alignment cleanly
+            if t_clean == poss_song:
+                t_author = clean_text(str(track.get("author") or ""))
+                bonus = 0.04 if (t_author and (poss_artist in t_author or t_author in poss_artist)) else 0.0
+                score = min(1.0, 0.96 + bonus)
+                if best is None or score > best.score:
+                    best = MatchResult(track=track, score=score, match_type="exact_title", matched_snippet=title)
+                continue
 
         # 1. Exact / containment on title
         if q_clean == t_clean:

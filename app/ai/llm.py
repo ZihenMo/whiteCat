@@ -23,6 +23,7 @@ ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 ACTION_TOOL_NAMES = {
     "play_track",
+    "manage_track",
     "play_weekly_playlist",
     "play_background_music",
     "playback_control",
@@ -135,7 +136,11 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "纠正错别字并去掉口语指令词后的正式歌名或诗名（如“小兔子乖乖”“家族歌”“冰雨”），严禁填入“小兔子 儿歌”或单填歌手名",
+                        "description": "纠正错别字并去掉口语指令词后的正式歌名或诗名（不含歌手名，如“温柔”“小兔子乖乖”“冰雨”），严禁填入“小兔子 儿歌”或单填歌手名",
+                    },
+                    "author": {
+                        "type": "string",
+                        "description": "歌手或作者名（可选，如“五月天”“刘德华”“李白”），与歌名分开填写以便精准搜歌与匹配歌词",
                     },
                     "prefer_mode": {
                         "type": "string",
@@ -149,10 +154,57 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                     "force_online": {
                         "type": "boolean",
-                        "description": "当用户在纠正之前放错的歌、或明确指定具体歌词/版本时设为 true，跳过错误本地缓存直接精准联网搜索",
+                        "description": "当用户在纠正之前放错的歌、或要求重搜时设为 true，跳过本地缓存直接联网搜索",
+                    },
+                    "try_another_version": {
+                        "type": "boolean",
+                        "description": "当用户嫌当前版本不对（如 Live 版、翻唱版）要求换个版本重搜时设为 true，系统会自动跳过已放过的链接并播下一个候选版本",
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_track",
+            "description": (
+                "曲库自我修复工具：当用户纠正当前或刚播过的歌曲时调用。"
+                "支持：1) switch_version（版本不对如 Live 版/放错了，自动拉黑跳过旧链接、清理错误缓存并换播下一个候选版本或正确歌名）；"
+                "2) rename（修正当前/指定曲目的歌名、歌手或分类）；"
+                "3) delete（删除放错的错误缓存曲目）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["switch_version", "rename", "delete"],
+                        "description": "switch_version=换下一个版本/纠正重搜并播放；rename=改歌名/歌手/分类；delete=删除错误曲目",
+                    },
+                    "track_id": {
+                        "type": "integer",
+                        "description": "目标曲目 ID（留空则默认操作当前或最近播放的曲目）",
+                    },
+                    "new_title": {
+                        "type": "string",
+                        "description": "新的正式歌名（rename 或纠错换歌时填写，如“温柔”“小白兔”）",
+                    },
+                    "new_author": {
+                        "type": "string",
+                        "description": "歌手或作者名（如“五月天”“刘德华”）",
+                    },
+                    "new_category": {
+                        "type": "string",
+                        "enum": ["song", "music", "poem", "story"],
+                    },
+                    "delete_old": {
+                        "type": "boolean",
+                        "description": "switch_version 时是否顺手删掉刚才放错的旧缓存曲目，默认 true",
+                    },
+                },
+                "required": ["action"],
             },
         },
     },
@@ -406,9 +458,10 @@ class LMStudioClient:
             "1. 当说话人是大人（或提出育儿建议、生活常识、百科问答、点歌/纠错指令）："
             "以自然、真诚、专业、简洁的成年人口语直接作答（约80到220字，适合语音播报），严禁把大人当宝宝哄，也绝对不要调用 record_toddler_utterance！\n"
             "2. 当说话人是约2岁宝宝：用温和亲切、有画面感的1到2句简短口语回应。\n"
-            "3. 主动修正正式歌名与模糊找歌先确认（非常重要！）：用户输入来自语音识别（ASR），常有同音错别字或口语废话。"
-            "当用户明确点了某首歌（如“放小兔子儿歌”“放一首亲气歌”），调用 `play_track` 前必须先还原成干净准确的正式歌名（如“小兔子乖乖”“家族歌”），去掉“儿歌/那首/播放”等指令词，并正确区分 `song`（儿歌）与 `music`（普通流行歌曲/纯音乐）。"
-            "如果用户**只说了歌手名**（如“听五月天”）或**只说了模糊歌词片段**、还不确定具体歌名，**不要直接调用 `play_track` 缓存播放**，先用简短口语给出你猜到的歌名或 1～2 首推荐曲目向用户确认，等用户确认歌名后再调用 `play_track` 播放！\n"
+            "3. 主动修正歌名、模糊找歌先确认、听懂纠错自我修复（非常重要！）：用户输入来自语音识别（ASR），常有同音错别字或口语废话。"
+            "当用户明确点了某首歌（如“放五月天的温柔”“放小兔子儿歌”），调用 `play_track` 时必须把歌名和歌手分开填（如 `query='温柔', author='五月天', category='music'`，绝不要把歌手名和指令词混进歌名），并准确区分 `song`（儿歌）与 `music`（普通流行歌曲/纯音乐）。"
+            "如果用户**只说了歌手名**（如“听五月天”）或**只说了模糊歌词片段**、还不确定具体歌名，**不要直接调用 `play_track` 缓存播放**，先用简短口语给出你猜到的歌名或 1～2 首推荐曲目向用户确认，等用户确认歌名后再调用 `play_track` 播放！"
+            "如果用户明确纠错（如“放错了，五月天是歌手我要听温柔”“这个是 Live 版，换一个版本”“把刚才那首删掉/改成小白兔”），结合系统消息里的“当前/最近播放曲目”立即调用 `manage_track`（`switch_version` / `rename` / `delete`）自行修正、跳过已放过的错链接并换播新版本。\n"
             "3.1 背景音乐与古诗严格分开：用户说“学习用的背景音乐/背景音乐/轻音乐/纯音乐”时必须调用 `play_background_music`，绝不能调用 `play_weekly_playlist` 或 `play_track(category=poem)` 用古诗充当背景音乐；`play_weekly_playlist` 只用于“本周磨耳朵/主听清单/听古诗”。\n"
             "4. 当前日期、星期、时间以系统消息中的“当前本地时间”“日期参照”和“农历”为准，不要凭记忆猜测；"
             "凡是明天、后天、星期几、几号、跨年、农历、生肖、干支等问题，必须按系统给出的日期逐日核对后再回答；"

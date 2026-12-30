@@ -92,3 +92,34 @@ async def test_fetch_best_lyrics_picks_duration_matched_netease_version():
     assert res["matched_artist"] == "刘德华"
     assert res["duration_diff_sec"] == 0.5
     assert "我是在等待一个女孩" in res["lyrics"]
+
+
+def test_possessive_artist_song_query_never_hijacked_by_singer_named_track():
+    """'五月天的温柔' must NOT match a local track titled only '五月天'; it should match '温柔' if present."""
+    from app.media.fetcher import score_bilibili_candidate
+    from app.media.pinyin_utils import match_track_by_query
+
+    tracks_only_singer = [
+        {"id": 97, "title": "五月天", "category": "music", "author": "", "lyrics_text": "", "is_blacklisted": False},
+    ]
+    assert match_track_by_query("五月天的温柔", tracks_only_singer) is None
+
+    tracks_with_song = [
+        *tracks_only_singer,
+        {"id": 98, "title": "温柔", "category": "music", "author": "五月天", "lyrics_text": "", "is_blacklisted": False},
+    ]
+    hit = match_track_by_query("五月天的温柔", tracks_with_song)
+    assert hit is not None
+    assert hit.track["id"] == 98
+
+    # Studio/official candidate must outrank Live version when user did not ask for Live
+    studio = score_bilibili_candidate(
+        {"id": "BV1", "title": "五月天 温柔 官方MV", "duration": "4:30"},
+        query="五月天 温柔",
+    )
+    live = score_bilibili_candidate(
+        {"id": "BV2", "title": "五月天 温柔 演唱会Live现场", "duration": "5:30"},
+        query="五月天 温柔",
+    )
+    assert studio is not None and live is not None
+    assert studio.score > live.score

@@ -135,6 +135,7 @@ class InteractionStateMachine:
         self.player.on_interrupt = self._on_player_interrupt
         self.player.on_ensure_lyrics = self._ensure_track_lyrics
         self._lyrics_attempted_ids: set[int] = set()
+        self._rejected_source_urls: set[str] = set()
 
     async def _ensure_track_lyrics(self, track: dict[str, Any]) -> dict[str, Any] | None:
         tid = int(track.get("id") or 0)
@@ -1195,13 +1196,30 @@ class InteractionStateMachine:
                 speaker=speaker,
             )
 
-        llm_resp = await self.llm.chat_with_tools(
-            transcript,
-            speaker_hint=speaker_hint,
-            speaker_kind=speaker.kind,
-            history=history,
-            tool_executor=_tool_executor,
-        )
+        context_parts: list[str] = []
+        cur_track = getattr(self.player.snapshot, "current_track", None)
+        if not cur_track:
+            susp = self.memory.get_suspended_media() or self._player_suspended_media()
+            if isinstance(susp, dict):
+                cur_track = susp.get("current_track")
+        if isinstance(cur_track, dict) and cur_track.get("id"):
+            context_parts.append(
+                f"当前/最近播放曲目：id={cur_track['id']} 歌名=《{cur_track.get('title', '')}》 "
+                f"歌手={cur_track.get('author') or '未知'} 分类={cur_track.get('category', '')} "
+                f"来源={cur_track.get('source_type', '')}"
+            )
+        context_hint = "；".join(context_parts)
+
+        llm_call_kwargs: dict[str, Any] = {
+            "speaker_hint": speaker_hint,
+            "speaker_kind": speaker.kind,
+            "history": history,
+            "tool_executor": _tool_executor,
+        }
+        if context_hint:
+            llm_call_kwargs["context_hint"] = context_hint
+
+        llm_resp = await self.llm.chat_with_tools(transcript, **llm_call_kwargs)
         latency_ms = int((time.monotonic() - started_at) * 1000)
         tool_calls_log = [
             {
@@ -1226,7 +1244,10 @@ class InteractionStateMachine:
         )
 
         playback_started = any(
-            c.name in {"play_track", "play_weekly_playlist", "play_background_music"}
+            (
+                c.name in {"play_track", "play_weekly_playlist", "play_background_music"}
+                or (c.name == "manage_track" and str(c.arguments.get("action") or "") == "switch_version")
+            )
             and isinstance(c.result, dict)
             and bool(c.result.get("ok"))
             for c in llm_resp.tool_calls
@@ -1608,28 +1629,35 @@ class InteractionStateMachine:
         self,
         query: str,
         *,
+        author: str = "",
         category: str = "song",
         announce: bool = True,
+        exclude_urls: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Search Bilibili and play immediately; only explicit search orders reach this path."""
+        """Search online and play immediately, skipping any rejected URLs."""
         if not self.config.media.enable_bilibili_search:
             await self.speak(f"本地曲库还没有{query}，可以先上传进来哦。")
-            return {"route": "fast", "action": "search_disabled", "query": query}
+            return {"ok": False, "route": "fast", "action": "search_disabled", "query": query}
 
         if announce:
             await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
         try:
-            track = await self.fetcher.search_and_cache(query, category=category)
+            track = await self.fetcher.search_and_cache(
+                query,
+                author=author,
+                category=category,
+                exclude_urls=exclude_urls,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Online fetch failed for '%s': %s", query, exc)
             await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
-            return {"route": "fast", "action": "search_error", "query": query, "error": str(exc)}
+            return {"ok": False, "route": "fast", "action": "search_error", "query": query, "error": str(exc)}
 
         if track is None:
-            await self.speak(f"没有找到适合播放的{query}，我们换一首试试吧。")
-            return {"route": "fast", "action": "search_not_found", "query": query}
+            await self.speak(f"没有找到其他合适版本的{query}，我们换一首试试吧。")
+            return {"ok": False, "route": "fast", "action": "search_not_found", "query": query}
 
         self.memory.clear_pending_action()
         await self._clear_suspended_memory()
@@ -1639,6 +1667,7 @@ class InteractionStateMachine:
         await self._emit("working_memory", self.memory.to_public_dict())
         title = str(track.get("title") or query)
         return {
+            "ok": True,
             "route": "fast",
             "action": "search_cached_and_played",
             "query": query,
@@ -1786,20 +1815,37 @@ class InteractionStateMachine:
 
         if name == "play_track":
             query = str(args.get("query") or "").strip()
+            author = str(args.get("author") or "").strip()
             prefer = str(args.get("prefer_mode") or "auto")
             category = str(args.get("category") or "song")
             force_online = bool(args.get("force_online", False))
+            try_another = bool(args.get("try_another_version", False))
+            if try_another:
+                force_online = True
+                cur_t = getattr(self.player.snapshot, "current_track", None)
+                if isinstance(cur_t, dict) and cur_t.get("source_url"):
+                    self._rejected_source_urls.add(str(cur_t["source_url"]).strip())
             if not force_online and query:
                 matched = await self.library.find_best_match(query, min_score=0.82)
                 if matched:
-                    self.memory.clear_pending_action()
-                    await self._clear_suspended_memory()
-                    await self._set_duck_level(1.0, "play_media")
-                    await self.player.play_single(matched.track, prefer_mode=prefer)
-                    return {"ok": True, "source": "local", "title": matched.track["title"]}
+                    # If user specified an author and local track has a different author, prefer online search
+                    t_author = str(matched.track.get("author") or "").strip().lower()
+                    if not author or not t_author or author.lower() in t_author or t_author in author.lower():
+                        self.memory.clear_pending_action()
+                        await self._clear_suspended_memory()
+                        await self._set_duck_level(1.0, "play_media")
+                        await self.player.play_single(matched.track, prefer_mode=prefer)
+                        return {"ok": True, "source": "local", "title": matched.track["title"]}
             return await self._search_and_play_online(
-                query, category=category, announce=False
+                query,
+                author=author,
+                category=category,
+                announce=False,
+                exclude_urls=self._rejected_source_urls if (try_another or force_online) else None,
             )
+
+        if name == "manage_track":
+            return await self._handle_manage_track_tool(args)
 
         if name == "record_toddler_utterance":
             if speaker and speaker.is_adult:
@@ -1886,3 +1932,92 @@ class InteractionStateMachine:
             }
 
         return {"ok": False, "reason": f"unknown_tool:{name}"}
+
+    async def _handle_manage_track_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Self-healing track management: switch_version (skip bad URL & replay), rename, or delete."""
+        action = str(args.get("action") or "").strip().lower()
+        track_id = args.get("track_id")
+        target: dict[str, Any] | None = None
+        if track_id is not None:
+            try:
+                target = await self.repo.get_track(int(track_id))
+            except (TypeError, ValueError):
+                target = None
+        if target is None:
+            cur = getattr(self.player.snapshot, "current_track", None)
+            if not cur:
+                susp = self.memory.get_suspended_media() or self._player_suspended_media()
+                if isinstance(susp, dict):
+                    cur = susp.get("current_track")
+            if isinstance(cur, dict) and cur.get("id"):
+                target = await self.repo.get_track(int(cur["id"]))
+
+        if action == "rename":
+            if not target:
+                return {"ok": False, "reason": "no_target_track"}
+            updates: dict[str, Any] = {}
+            if args.get("new_title"):
+                updates["title"] = str(args["new_title"]).strip()
+            if args.get("new_author") is not None and str(args["new_author"]).strip():
+                updates["author"] = str(args["new_author"]).strip()
+            if args.get("new_category") in ("song", "music", "poem", "story"):
+                updates["category"] = str(args["new_category"])
+            if not updates:
+                return {"ok": False, "reason": "no_updates"}
+            updated = await self.repo.update_track(int(target["id"]), updates)
+            if updated and self.player.snapshot.current_track and int(self.player.snapshot.current_track.get("id") or -1) == int(target["id"]):
+                self.player.snapshot.current_track = updated
+                await self.player._emit_state()
+            return {"ok": True, "action": "rename", "track": updated}
+
+        if action == "delete":
+            if not target:
+                return {"ok": False, "reason": "no_target_track"}
+            if target.get("source_type") == "tts_only":
+                return {"ok": False, "reason": "cannot_delete_seeded_poem"}
+            if target.get("source_url"):
+                self._rejected_source_urls.add(str(target["source_url"]).strip())
+            await self.player.interrupt()
+            await self.repo.delete_track(int(target["id"]))
+            if target.get("audio_path"):
+                p = self.config.resolve_data_file(target["audio_path"])
+                try:
+                    if p is not None and p.exists() and self.config.assets_dir in p.resolve().parents:
+                        p.unlink()
+                except Exception:
+                    pass
+            return {"ok": True, "action": "delete", "deleted_title": target.get("title", "")}
+
+        if action == "switch_version":
+            new_title = str(args.get("new_title") or (target.get("title") if target else "") or "").strip()
+            new_author = str(args.get("new_author") or (target.get("author") if target else "") or "").strip()
+            new_category = str(args.get("new_category") or (target.get("category") if target else "music") or "music")
+            if new_category not in ("song", "music", "poem", "story"):
+                new_category = "music"
+            delete_old = bool(args.get("delete_old", True))
+
+            if target:
+                if target.get("source_url"):
+                    self._rejected_source_urls.add(str(target["source_url"]).strip())
+                if delete_old and target.get("source_type") == "bilibili_cache":
+                    await self.player.interrupt()
+                    await self.repo.delete_track(int(target["id"]))
+                    if target.get("audio_path"):
+                        p = self.config.resolve_data_file(target["audio_path"])
+                        try:
+                            if p is not None and p.exists() and self.config.assets_dir in p.resolve().parents:
+                                p.unlink()
+                        except Exception:
+                            pass
+
+            if not new_title:
+                return {"ok": False, "reason": "missing_title"}
+            return await self._search_and_play_online(
+                new_title,
+                author=new_author,
+                category=new_category,
+                announce=False,
+                exclude_urls=self._rejected_source_urls,
+            )
+
+        return {"ok": False, "reason": f"unknown_manage_action:{action}"}
