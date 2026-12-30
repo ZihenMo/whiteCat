@@ -330,6 +330,7 @@ class AudioPlayer:
         self.on_event = on_event
         self.on_recite_track = on_recite_track
         self.on_interrupt = on_interrupt
+        self.on_ensure_lyrics: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
 
         self._max_volume_cap = config.audio.max_volume_cap
         self._volume = min(config.audio.default_volume, self._max_volume_cap)
@@ -909,6 +910,12 @@ class AudioPlayer:
                 listened_sec = 0.0
                 resolved_audio = self.config.resolve_data_file(track.get("audio_path"))
                 if mode == "audio" and resolved_audio is not None and resolved_audio.exists():
+                    if (
+                        self.on_ensure_lyrics is not None
+                        and not (track.get("lyrics_text") or "").strip()
+                        and track.get("category") in ("song", "music")
+                    ):
+                        asyncio.create_task(self._maybe_attach_lyrics_bg(dict(track)))
                     listened_sec = await self._play_audio_file(
                         resolved_audio, start_position_sec=item_resume
                     )
@@ -972,6 +979,20 @@ class AudioPlayer:
                 self.snapshot.status = "idle"
                 self.snapshot.position_sec = 0.0
                 await self._emit_state()
+
+    async def _maybe_attach_lyrics_bg(self, track: dict[str, Any]) -> None:
+        if self.on_ensure_lyrics is None:
+            return
+        try:
+            updated = await self.on_ensure_lyrics(track)
+            if not updated or not (updated.get("lyrics_text") or "").strip():
+                return
+            cur = self.snapshot.current_track
+            if cur and int(cur.get("id") or -1) == int(updated.get("id") or -2):
+                self.snapshot.current_track = updated
+                await self._emit_state()
+        except Exception as exc:
+            logger.debug("Background lyrics attach skipped: %s", exc)
 
     def _resolve_mode(self, track: dict[str, Any], prefer_mode: str) -> str:
         resolved = self.config.resolve_data_file(track.get("audio_path"))

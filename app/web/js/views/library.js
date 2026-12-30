@@ -261,6 +261,10 @@ export function renderLibraryView(container, ctx) {
             <input type="text" id="track-edit-title" value="${escapeHtml(track.title || "")}" />
           </div>
           <div class="setting-field">
+            <label for="track-edit-author">歌手 / 作者（用于精准匹配歌词版本）</label>
+            <input type="text" id="track-edit-author" value="${escapeHtml(track.author || "")}" placeholder="例如：刘德华 / 五月天 / 骆宾王" />
+          </div>
+          <div class="setting-field">
             <label for="track-edit-category">所属分类</label>
             <select id="track-edit-category">
               <option value="song" ${track.category === "song" ? "selected" : ""}>儿歌</option>
@@ -270,6 +274,7 @@ export function renderLibraryView(container, ctx) {
             </select>
           </div>
           <div class="modal-actions">
+            <button class="btn" id="track-edit-lyrics" type="button">匹配歌词</button>
             <button class="btn" id="track-edit-cancel" type="button">取消</button>
             <button class="btn primary" id="track-edit-save" type="button">保存</button>
           </div>
@@ -287,15 +292,49 @@ export function renderLibraryView(container, ctx) {
     if (cancelBtn) cancelBtn.addEventListener("click", close);
 
     const titleInput = overlay.querySelector("#track-edit-title");
+    const authorInput = overlay.querySelector("#track-edit-author");
     const catSelect = overlay.querySelector("#track-edit-category");
+    const lyricsBtn = overlay.querySelector("#track-edit-lyrics");
     const saveBtn = overlay.querySelector("#track-edit-save");
     if (titleInput) {
       titleInput.focus();
       titleInput.select();
     }
+    if (lyricsBtn) {
+      lyricsBtn.addEventListener("click", async () => {
+        const nextTitle = titleInput ? titleInput.value.trim() : (track.title || "");
+        const nextAuthor = authorInput ? authorInput.value.trim() : (track.author || "");
+        lyricsBtn.disabled = true;
+        lyricsBtn.textContent = "匹配中...";
+        try {
+          const res = await apiFetch(`/api/tracks/${track.id}/lyrics/fetch`, {
+            method: "POST",
+            body: { title: nextTitle, author: nextAuthor, force: true },
+          });
+          if (res && res.ok) {
+            const diffText = res.duration_diff_sec !== null && res.duration_diff_sec !== undefined
+              ? `（时长差 ${res.duration_diff_sec}s）`
+              : "";
+            if (authorInput && !authorInput.value.trim() && res.matched_artist) {
+              authorInput.value = res.matched_artist;
+            }
+            showToast(`已匹配歌词：${res.matched_title || nextTitle}${diffText}`, 3600);
+            await refreshLibrary();
+          } else {
+            showToast((res && res.detail) || "未找到匹配歌词", 3600);
+          }
+        } catch (err) {
+          showToast(err.message || "匹配歌词失败", 3500);
+        } finally {
+          lyricsBtn.disabled = false;
+          lyricsBtn.textContent = "匹配歌词";
+        }
+      });
+    }
     if (saveBtn) {
       saveBtn.addEventListener("click", async () => {
         const nextTitle = titleInput ? titleInput.value.trim() : "";
+        const nextAuthor = authorInput ? authorInput.value.trim() : "";
         const nextCat = catSelect ? catSelect.value : track.category;
         if (!nextTitle) {
           showToast("歌名不能为空");
@@ -305,10 +344,10 @@ export function renderLibraryView(container, ctx) {
         try {
           await apiFetch(`/api/tracks/${track.id}`, {
             method: "PATCH",
-            body: { title: nextTitle, category: nextCat },
+            body: { title: nextTitle, author: nextAuthor, category: nextCat },
           });
           close();
-          showToast(`已改为《${nextTitle}》`);
+          showToast(`已更新《${nextTitle}》`);
           await refreshLibrary();
         } catch (err) {
           saveBtn.disabled = false;

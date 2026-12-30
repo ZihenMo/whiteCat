@@ -35,6 +35,7 @@ from app.config import AppConfig
 from app.db.models import Repository
 from app.media.fetcher import BilibiliFetcher
 from app.media.library import MediaLibrary
+from app.media.lyrics import fetch_best_lyrics
 from app.media.pinyin_utils import clean_text
 from app.media.sfx import SfxLibrary
 
@@ -132,6 +133,25 @@ class InteractionStateMachine:
         self.player.on_listen_finished = self._on_listen_finished
         self.player.on_recite_track = self.recite_track_via_tts
         self.player.on_interrupt = self._on_player_interrupt
+        self.player.on_ensure_lyrics = self._ensure_track_lyrics
+        self._lyrics_attempted_ids: set[int] = set()
+
+    async def _ensure_track_lyrics(self, track: dict[str, Any]) -> dict[str, Any] | None:
+        tid = int(track.get("id") or 0)
+        if tid <= 0 or tid in self._lyrics_attempted_ids:
+            return None
+        self._lyrics_attempted_ids.add(tid)
+        matched = await fetch_best_lyrics(
+            str(track.get("title") or ""),
+            author=str(track.get("author") or ""),
+            duration_sec=float(track.get("duration_sec") or 0.0),
+        )
+        if not matched:
+            return None
+        updates: dict[str, Any] = {"lyrics_text": matched["lyrics"]}
+        if not (track.get("author") or "").strip() and matched.get("matched_artist"):
+            updates["author"] = matched["matched_artist"]
+        return await self.repo.update_track(tid, updates)
 
     def _on_player_interrupt(self) -> None:
         if hasattr(self.tts, "cancel_pending"):

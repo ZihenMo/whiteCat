@@ -7,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
+from app.media.lyrics import fetch_best_lyrics
+
 router = APIRouter(prefix="/api", tags=["library"])
 
 
@@ -52,6 +54,12 @@ class WeeklyPlaylistUpdateRequest(BaseModel):
 
 class WeeklyToggleRequest(BaseModel):
     in_weekly: bool
+
+
+class FetchLyricsRequest(BaseModel):
+    title: str | None = None
+    author: str | None = None
+    force: bool = True
 
 
 @router.get("/tracks")
@@ -193,6 +201,51 @@ async def patch_track(track_id: int, body: UpdateTrackRequest, request: Request)
     if not updated:
         raise HTTPException(status_code=404, detail="曲目不存在")
     return {"track": updated}
+
+
+@router.post("/tracks/{track_id}/lyrics/fetch")
+async def fetch_track_lyrics(
+    track_id: int,
+    request: Request,
+    body: FetchLyricsRequest | None = None,
+) -> dict[str, Any]:
+    """Search and persist matched synced LRC lyrics using title, author, and track duration."""
+    rt = request.app.state.runtime
+    track = await rt.repo.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="曲目不存在")
+    req = body or FetchLyricsRequest()
+    if not req.force and (track.get("lyrics_text") or "").strip():
+        return {"ok": True, "cached": True, "track": track}
+
+    search_title = (req.title if req.title is not None else track.get("title") or "").strip()
+    search_author = (req.author if req.author is not None else track.get("author") or "").strip()
+    dur = float(track.get("duration_sec") or 0.0)
+    matched = await fetch_best_lyrics(search_title, author=search_author, duration_sec=dur)
+    if not matched:
+        return {"ok": False, "detail": "未找到匹配的歌词（纯音乐或冷门版本可能无歌词）", "track": track}
+
+    updates: dict[str, Any] = {"lyrics_text": matched["lyrics"]}
+    if not (track.get("author") or "").strip() and matched.get("matched_artist"):
+        updates["author"] = matched["matched_artist"]
+    updated = await rt.repo.update_track(track_id, updates)
+    assert updated is not None
+
+    # Update active playback snapshot immediately if this track is playing right now
+    cur_track = rt.player.snapshot.current_track
+    if cur_track and int(cur_track.get("id") or -1) == track_id:
+        rt.player.snapshot.current_track = updated
+        await rt.player._emit_state()
+
+    return {
+        "ok": True,
+        "cached": False,
+        "source": matched["source"],
+        "matched_title": matched["matched_title"],
+        "matched_artist": matched["matched_artist"],
+        "duration_diff_sec": matched["duration_diff_sec"],
+        "track": updated,
+    }
 
 
 @router.delete("/tracks/{track_id}")

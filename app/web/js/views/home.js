@@ -1,6 +1,6 @@
 /** Tab 1: Bottom-docked thumb-reach voice panel with giant orb and swipe-anywhere volume HUD. */
 
-import { apiFetch } from "/static/js/api.js?v=20261229d";
+import { apiFetch, escapeHtml } from "/static/js/api.js?v=20261230c";
 import { MicStreamer } from "/static/js/audio_capture.js?v=20261229f";
 
 const HAS_POINTER_EVENTS = typeof window !== "undefined" && typeof window.PointerEvent !== "undefined";
@@ -13,6 +13,63 @@ let _windowReleaseBound = false;
 let _homeCleanup = null;
 let _volumeGesture = null;
 let _volumeHideTimer = null;
+
+let _lrcCacheKey = "";
+let _lrcParsedLines = [];
+
+function parseLrcLines(raw) {
+  if (!raw) return [];
+  const lines = String(raw).split(/\r?\n/);
+  const out = [];
+  const timeRe = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const times = [];
+    let m = null;
+    timeRe.lastIndex = 0;
+    while ((m = timeRe.exec(line)) !== null) {
+      const mins = parseInt(m[1], 10) || 0;
+      const secs = parseInt(m[2], 10) || 0;
+      const frac = String(m[3] || "0");
+      const ms = parseInt((frac + "000").slice(0, 3), 10) || 0;
+      times.push(mins * 60 + secs + ms / 1000);
+    }
+    if (!times.length) continue;
+    const text = line.replace(timeRe, "").trim();
+    if (!text) continue;
+    for (let j = 0; j < times.length; j += 1) {
+      out.push({ time: times[j], text });
+    }
+  }
+  out.sort((a, b) => a.time - b.time);
+  return out;
+}
+
+function getSyncedLyricView(track, posSec) {
+  if (!track || !track.lyrics_text) return null;
+  const raw = String(track.lyrics_text).trim();
+  if (!raw) return null;
+  const key = `${track.id || ""}|${raw.length}|${raw.slice(0, 32)}`;
+  if (key !== _lrcCacheKey) {
+    _lrcCacheKey = key;
+    _lrcParsedLines = parseLrcLines(raw);
+  }
+  const title = track.title || "";
+  const author = track.author ? ` · ${track.author}` : "";
+  if (_lrcParsedLines.length > 0) {
+    const pos = Number(posSec || 0) + 0.25;
+    let activeIdx = 0;
+    for (let i = 0; i < _lrcParsedLines.length; i += 1) {
+      if (_lrcParsedLines[i].time <= pos) activeIdx = i;
+      else break;
+    }
+    const cur = _lrcParsedLines[activeIdx] ? _lrcParsedLines[activeIdx].text : "";
+    const next = _lrcParsedLines[activeIdx + 1] ? _lrcParsedLines[activeIdx + 1].text : "";
+    return { header: `${title}${author}`, current: cur, next };
+  }
+  // Plain text lyrics (e.g. poems without timestamps)
+  return { header: `${title}${author}`, current: raw.slice(0, 72), next: "" };
+}
 
 function readNumber(value, fallback) {
   return value === null || value === undefined ? fallback : value;
@@ -133,6 +190,7 @@ export function mountHomeView(container, ctx) {
         </div>
       </div>
 
+      <div id="lyrics-strip" class="lyrics-strip" hidden></div>
       <div id="memory-strip" class="memory-strip" hidden></div>
 
       ${
@@ -447,6 +505,25 @@ export function updateHomeViewInPlace(store) {
     if (orbIcon) orbIcon.textContent = "🎙️";
     if (orbLabel) orbLabel.textContent = "按住说话";
     if (orbSub) orbSub.textContent = "按住说话，松开发送";
+  }
+
+  const lyricsStrip = document.getElementById("lyrics-strip");
+  if (lyricsStrip) {
+    const pb = store.playback || {};
+    const playing = pb.status === "playing" || pb.status === "paused";
+    const view = playing ? getSyncedLyricView(pb.current_track, pb.position_sec) : null;
+    if (!view || !view.current) {
+      lyricsStrip.hidden = true;
+    } else {
+      lyricsStrip.hidden = false;
+      const html = `<div class="lyrics-meta">🎵 ${escapeHtml(view.header)}</div>`
+        + `<div class="lyrics-current">${escapeHtml(view.current)}</div>`
+        + (view.next ? `<div class="lyrics-next">${escapeHtml(view.next)}</div>` : "");
+      if (lyricsStrip.dataset.lastHtml !== html) {
+        lyricsStrip.dataset.lastHtml = html;
+        lyricsStrip.innerHTML = html;
+      }
+    }
   }
 
   const strip = document.getElementById("memory-strip");

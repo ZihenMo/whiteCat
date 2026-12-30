@@ -200,6 +200,9 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
    - 曲库与「最近主听清单」均支持 **儿歌（`song`）/ 诗词（`poem`）/ 故事（`story`）/ 歌曲（`music`）** 四分类筛选，普通歌曲联网检索不再强行追加“儿歌”关键词；
    - 每条曲目支持在页面点击「改名」修改名称与分类（后端自动重算拼音索引）；
    - LLM 调 `play_track` 前主动去除口语指令词还原正式歌名；遇到只说歌手名或模糊歌词片段时先口头回复确认歌名，不直接下载缓存。
+7. **LRC 实时同步歌词匹配与显示**（`app/media/lyrics.py`、`app/api/routes_library.py`、`app/audio/player.py`、`app/web/js/views/home.js`）
+   - 优先查询网易云公开接口（`/api/search/get` + `/api/song/lyric`），失败自动回退 LRCLIB；综合 **歌名 + 歌手 + 时长差** 打分挑选最匹配版本（自动避开 Live/伴奏等异时长版本）并持久化缓存到 `tracks.lyrics_text`；
+   - 播放音频时后台异步补齐歌词，首页按 `position_sec` 实时同步高亮当前句与下一句；曲库「改名」弹窗支持填写歌手并点击「匹配歌词」随时重配。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
