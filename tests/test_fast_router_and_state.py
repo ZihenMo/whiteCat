@@ -252,10 +252,11 @@ def test_qwen3_tts_sanitization_and_legacy_engine_migration():
     assert "".join(chunks) == "白日依山尽，黄河入海流。欲穷千里目，更上一层楼。"
 
     # Adaptive poetic pace: calm poem (~1.86 chars/s) untouched; fast poem (~2.43 chars/s) slowed cleanly
-    assert compute_poetic_atempo_ratio("春晓，孟浩然。春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。", 13.46) == 1.0
-    fast_ratio = compute_poetic_atempo_ratio("咏鹅，骆宾王。鹅鹅鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", 9.47)
-    assert 0.76 <= fast_ratio <= 0.82
-    assert compute_poetic_atempo_ratio("咏鹅，骆宾王。鹅鹅鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", 4.0) == 0.76
+    assert compute_poetic_atempo_ratio("春晓，孟浩然。春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。", 13.46, target_chars_per_sec=1.85) == 1.0
+    fast_ratio = compute_poetic_atempo_ratio("咏鹅，骆宾王。鹅鹅鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", 9.47, target_chars_per_sec=1.85)
+    assert 0.70 <= fast_ratio <= 0.80
+    assert compute_poetic_atempo_ratio("咏鹅，骆宾王。鹅鹅鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", 9.47, target_chars_per_sec=1.7) == 0.7
+    assert compute_poetic_atempo_ratio("咏鹅，骆宾王。鹅鹅鹅，曲项向天歌。白毛浮绿水，红掌拨清波。", 4.0) == 0.70
 
 
 @pytest.mark.asyncio

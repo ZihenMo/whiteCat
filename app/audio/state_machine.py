@@ -348,7 +348,10 @@ class InteractionStateMachine:
         lyrics = (track.get("lyrics_text") or "").strip()
         imagery = (track.get("imagery_note") or "").strip()
 
-        poem_speed = round(max(0.55, float(self.config.voice_models.poem_speed_ratio)), 3)
+        poem_target_cps = round(
+            max(1.40, min(2.50, float(getattr(self.config.voice_models, "poem_target_chars_per_sec", 1.85)))),
+            2,
+        )
 
         intro = f"{title}，{author}。" if author else f"{title}。"
         verse_text = f"{intro}{lyrics}" if lyrics else intro
@@ -359,7 +362,7 @@ class InteractionStateMachine:
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
         voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
-        sig_src = f"v6_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
+        sig_src = f"v6_qwen3|{self.tts.name}|{voice_key}|{poem_target_cps}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
@@ -397,7 +400,7 @@ class InteractionStateMachine:
 
             # 2. Cache miss (e.g. newly switched voice): play start chime immediately & pipeline couplets!
             couplets = self._split_poem_couplets(intro, lyrics)
-            stages: list[tuple[str, float, bool]] = [(c, poem_speed, True) for c in couplets]
+            stages: list[tuple[str, float, bool]] = [(c, poem_target_cps, True) for c in couplets]
             stages.append((outro_text, 1.0, False))
 
             if resume_sec > 0.05:

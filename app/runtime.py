@@ -146,6 +146,7 @@ class AppRuntime:
             "tts_engine",
             "qwen3_tts_voice",
             "qwen3_tts_api_url",
+            "poem_target_chars_per_sec",
             "enable_bilibili_search",
         }
         cleaned = {k: v for k, v in patch.items() if k in valid_keys}
@@ -220,6 +221,12 @@ class AppRuntime:
             self.config.voice_models.qwen3_tts_api_url = url
             if self.tts.name == "qwen3_api" and hasattr(self.tts, "refresh_config"):
                 self.tts.refresh_config()
+        if "poem_target_chars_per_sec" in cleaned:
+            try:
+                cps = float(cleaned["poem_target_chars_per_sec"])
+            except (TypeError, ValueError):
+                cps = self.config.voice_models.poem_target_chars_per_sec
+            self.config.voice_models.poem_target_chars_per_sec = round(max(1.40, min(2.50, cps)), 2)
 
         new_engine = normalize_tts_engine_name(self.config.voice_models.tts_engine)
         self.config.voice_models.tts_engine = new_engine
@@ -265,6 +272,7 @@ class AppRuntime:
             "tts_engine": normalize_tts_engine_name(self.config.voice_models.tts_engine),
             "qwen3_tts_voice": self.config.voice_models.qwen3_tts_voice,
             "qwen3_tts_api_url": self.config.voice_models.qwen3_tts_api_url,
+            "poem_target_chars_per_sec": self.config.voice_models.poem_target_chars_per_sec,
             "active_tts_engine": self.tts.name,
             "active_tts_detail": self.tts.detail,
             "enable_bilibili_search": self.config.media.enable_bilibili_search,

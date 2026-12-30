@@ -136,31 +136,50 @@ class SoundDeviceSink:
 
         out_sr = sample_rate
         out_ch = channels
-        if device_index is not None:
+
+        def _open_stream(dev_idx: int | None) -> Any:
+            nonlocal out_sr, out_ch
+            out_sr = sample_rate
+            out_ch = channels
+            if dev_idx is not None:
+                try:
+                    info = sd.query_devices(dev_idx)
+                    dev_sr = int(info.get("default_samplerate") or 0)
+                    dev_max_ch = int(info.get("max_output_channels") or 0)
+                    if dev_sr > 0:
+                        out_sr = dev_sr
+                    if dev_max_ch >= 2:
+                        out_ch = 2
+                    elif dev_max_ch == 1:
+                        out_ch = 1
+                except Exception:
+                    pass
+            kwargs: dict[str, Any] = {
+                "samplerate": out_sr,
+                "channels": out_ch,
+                "dtype": "float32",
+            }
+            if dev_idx is not None:
+                kwargs["device"] = dev_idx
+            return sd.OutputStream(**kwargs)
+
+        try:
+            stream_ctx = _open_stream(device_index)
+        except sd.PortAudioError as exc:
+            # Bluetooth sleep/reconnect invalidates cached Core Audio / WASAPI device IDs (-9986 / -9992).
+            # Re-initialize PortAudio once and fall back to current default output so audio recovers automatically.
+            logger.warning("PortAudio OutputStream failed (%s); re-initializing audio backend", exc)
             try:
-                info = sd.query_devices(device_index)
-                dev_sr = int(info.get("default_samplerate") or 0)
-                dev_max_ch = int(info.get("max_output_channels") or 0)
-                if dev_sr > 0:
-                    out_sr = dev_sr
-                if dev_max_ch >= 2:
-                    out_ch = 2
-                elif dev_max_ch == 1:
-                    out_ch = 1
-            except Exception:
-                pass
+                sd._terminate()
+                sd._initialize()
+            except Exception as reinit_exc:
+                logger.warning("PortAudio re-init failed: %s", reinit_exc)
+            stream_ctx = _open_stream(None)
 
         played_out_frames = 0
         fade_in_frames = int(out_sr * 0.06)
-        stream_kwargs: dict[str, Any] = {
-            "samplerate": out_sr,
-            "channels": out_ch,
-            "dtype": "float32",
-        }
-        if device_index is not None:
-            stream_kwargs["device"] = device_index
 
-        with sd.OutputStream(**stream_kwargs) as stream:
+        with stream_ctx as stream:
             for chunk in chunks:
                 if stop_event.is_set():
                     break

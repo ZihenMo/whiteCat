@@ -72,8 +72,8 @@ def compute_poetic_atempo_ratio(
     text: str,
     duration_sec: float,
     *,
-    target_chars_per_sec: float = 1.90,
-    min_tempo: float = 0.76,
+    target_chars_per_sec: float = 1.85,
+    min_tempo: float = 0.70,
 ) -> float:
     """Compute pitch-safe WSOLA atempo ratio for poetic recitation ONLY (never used for chat).
 
@@ -502,11 +502,19 @@ class Qwen3TTSEngine:
             full = np.concatenate(pieces)
             if poetic:
                 raw_dur = full.size / float(sr)
-                tempo = compute_poetic_atempo_ratio(cleaned, raw_dur)
+                target_cps = (
+                    float(speed)
+                    if (speed is not None and 1.3 <= float(speed) <= 3.0)
+                    else float(getattr(self.config.voice_models, "poem_target_chars_per_sec", 1.85))
+                )
+                tempo = compute_poetic_atempo_ratio(
+                    cleaned, raw_dur, target_chars_per_sec=target_cps
+                )
                 if tempo < 0.98:
                     logger.info(
-                        "[TTS-POEM] adaptive atempo=%.3f (raw_dur=%.2fs, text_len=%d)",
+                        "[TTS-POEM] adaptive atempo=%.3f (target=%.2f cps, raw_dur=%.2fs, text_len=%d)",
                         tempo,
+                        target_cps,
                         raw_dur,
                         len(cleaned),
                     )

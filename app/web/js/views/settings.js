@@ -23,6 +23,12 @@ const THINKING_BUDGET_OPTIONS = [
   { value: 256, label: "充分（约 256 token）" },
 ];
 
+const POEM_PACE_OPTIONS = [
+  { value: 1.7, label: "慢读启蒙（1.7 字/秒）" },
+  { value: 1.85, label: "舒缓适中（1.85 字/秒）" },
+  { value: 2.0, label: "偏快自然（2.0 字/秒）" },
+];
+
 function switchHtml(id, checked, label) {
   return `
     <label class="ui-switch" aria-label="${escapeHtml(label)}">
@@ -90,6 +96,10 @@ export async function renderSettingsView(container, ctx) {
   const thinkingBudgetOptions = THINKING_BUDGET_OPTIONS.some((o) => o.value === thinkingBudgetValue)
     ? THINKING_BUDGET_OPTIONS
     : [...THINKING_BUDGET_OPTIONS, { value: thinkingBudgetValue, label: `约 ${thinkingBudgetValue} token` }].sort((a, b) => a.value - b.value);
+  const poemPaceValue = Number(orDefault(s.poem_target_chars_per_sec, 1.85));
+  const poemPaceOptions = POEM_PACE_OPTIONS.some((o) => Math.abs(o.value - poemPaceValue) < 0.005)
+    ? POEM_PACE_OPTIONS
+    : [...POEM_PACE_OPTIONS, { value: poemPaceValue, label: `${poemPaceValue} 字/秒` }].sort((a, b) => a.value - b.value);
   const ttsEngine = s.tts_engine || "qwen3";
   const llmModel = (engines.llm && engines.llm.available_models) || [];
   const resolvedModel = s.llm_model && s.llm_model !== "auto"
@@ -305,6 +315,15 @@ export async function renderSettingsView(container, ctx) {
       </div>
       <div class="setting-row">
         <div class="setting-row-main">
+          <div class="setting-row-title">古诗朗诵语速</div>
+          <div class="setting-row-desc">仅对古诗正文生效，自然对话保持原声不减速</div>
+        </div>
+        <select class="settings-select" id="set-poem-pace" data-saved-value="${poemPaceValue}">
+          ${poemPaceOptions.map((o) => `<option value="${o.value}" ${Math.abs(o.value - poemPaceValue) < 0.005 ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="setting-row">
+        <div class="setting-row-main">
           <div class="setting-row-title">PC 本地无线麦常驻监听</div>
           <div class="setting-row-desc">启用本地独立 2.4G 无线麦</div>
         </div>
@@ -433,6 +452,21 @@ export async function renderSettingsView(container, ctx) {
   });
   bindAutoText(container.querySelector("#set-input-device"), "input_device_name");
   bindAutoSelect(container.querySelector("#set-output-device"), "output_device_name");
+
+  const poemPaceSelect = container.querySelector("#set-poem-pace");
+  if (poemPaceSelect) {
+    poemPaceSelect.addEventListener("change", async () => {
+      const prev = poemPaceSelect.dataset.savedValue || "1.85";
+      const next = poemPaceSelect.value;
+      poemPaceSelect.dataset.savedValue = next;
+      await patchSettings({ poem_target_chars_per_sec: Number(next) }, {
+        onError: () => {
+          poemPaceSelect.value = prev;
+          poemPaceSelect.dataset.savedValue = prev;
+        },
+      });
+    });
+  }
 
   bindAutoSwitch(container.querySelector("#set-local-mic"), "enable_local_mic");
   bindAutoSwitch(container.querySelector("#set-auto-clips"), "auto_save_utterance_clips");

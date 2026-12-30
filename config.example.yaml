@@ -97,7 +97,8 @@ voice_models:
   qwen3_tts_device: "auto"
   qwen3_poem_instruct: "用温柔舒缓、语速较慢、富有诗意韵律的语气朗诵古诗，咬字清晰，停顿自然"
   qwen3_chat_instruct: ""
-  # 古诗朗诵附加语速微调系数（配合上方自然语言慢读指令，0.92 温婉从容且不变调）
+  # 古诗朗诵自适应目标语速（字/秒，仅对古诗生效，自然对话不减速；前端支持 1.7 / 1.85 / 2.0 三档切换）
+  poem_target_chars_per_sec: 1.85
   poem_speed_ratio: 0.92
   # 可选：CosyVoice2 本地流式服务地址（需克隆家长声线时启用）
   cosyvoice_base_url: "http://127.0.0.1:50000"

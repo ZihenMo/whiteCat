@@ -84,6 +84,7 @@ class VoiceModelsConfig(BaseModel):
     qwen3_poem_instruct: str = "用温柔舒缓、语速较慢、富有诗意韵律的语气朗诵古诗，咬字清晰，停顿自然"
     qwen3_chat_instruct: str = ""
     poem_speed_ratio: float = Field(default=0.92, ge=0.50, le=1.0)
+    poem_target_chars_per_sec: float = Field(default=1.85, ge=1.40, le=2.50)
     cosyvoice_base_url: str = "http://127.0.0.1:50000"
     cosyvoice_ref_audio: str = "data/assets/voice_ref/parent_ref.wav"
     cosyvoice_ref_text: str = ""

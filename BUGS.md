@@ -4,6 +4,7 @@
 
 | 日期 | 现象 | 简要原由 | 修复方案 | 提交 |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | Mac 长时间待机或蓝牙音箱重连后“有输出没声音”，报 `PortAudioError -9986` (`!obj`) | `sounddevice`/PortAudio 启动时缓存了 Core Audio 设备句柄，蓝牙音箱休眠重连后底层 AudioObjectID 变化导致开流失败 | 打开 `OutputStream` 遇 `PortAudioError` 时自动 `sd._terminate() + sd._initialize()` 刷新音频后端并回退到当前默认输出重试一次（`app/audio/player.py`） | 见本次提交 |
 | 2026-12-30 | 不同古诗语速差异大（《春晓》平缓约 1.86 字/秒，《咏鹅》偏快约 2.43 字/秒） | Qwen3-TTS-0.6B 采样语速受文本节奏影响，旧逻辑对所有古诗固定乘 `0.92`，快的诗依然偏快 | 新增仅限 `poetic=True` 古诗的自适应语速对齐 `compute_poetic_atempo_ratio`（目标 1.90 字/秒，`atempo` 安全限幅 `0.76~1.0`），自然对话完全不启用（`app/ai/tts/qwen3_tts.py`） | 见下一次提交 |
 | 2026-12-30 | 古诗朗诵前两句慢、后两句突然变快 | `_split_poem_couplets` 将四句古诗拆成两次独立 Qwen3-TTS 请求，自回归模型缺少上下文衔接导致后半段重新采样语速 | 80 字以内古诗改为单次连续合成，保持整首统一慢读节奏，缓存版本升至 `v5_qwen3`（`app/audio/state_machine.py`） | `6e5b096` |
 | 2026-12-30 | 《咏鹅》的“鹅，鹅，鹅”被念成“呃，呃，呃”且出现串音 | 单字被逗号隔开时 Qwen3-TTS 容易丢掉二声声调上下文，且坏音频被缓存到 `tts_poems/` 反复复用 | `sanitize_tts_text` 自动将三连单字逗号叠词合并为连续叠词（如 `鹅，鹅，鹅` → `鹅鹅鹅`），界面仍保留原文，并清理旧缓存（`app/ai/tts/qwen3_tts.py`） | `bc4c565` |
