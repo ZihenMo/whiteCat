@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -43,6 +44,24 @@ logger = logging.getLogger(__name__)
 
 # Single-character breath/echo filler sounds that should be silently ignored by hands-free ASR
 _FILLER_NOISE_SET = {"嗯", "啊", "呃", "哦", "唔", "唉", "额", "呵", "哼", "嘿", "喂"}
+
+# Adaptive intermediate spoken filler heuristics for longer LLM / online search turns
+_FILLER_SEARCH_RE = re.compile(
+    r"(?:播放|放一|来一|听一|找一|帮我找|搜|换一首|下一首|换个版本|重新搜|换版本|天气|查一下|查一查|新闻|推荐)"
+)
+_FILLER_THINK_RE = re.compile(
+    r"(?:为什么|怎么|如何|解释|区别|故事|介绍|原理|什么意思|帮我|能不能|可以吗|怎么办|推荐)"
+)
+_FILLER_SEARCH_PHRASES = (
+    "我马上找，等等哦。",
+    "稍等一下，我这就帮你找。",
+    "好嘞，我先找找看，等等哦。",
+)
+_FILLER_THINK_PHRASES = (
+    "嗯，我想想哦。",
+    "让我想一下哈。",
+    "稍等哦，我想想怎么说。",
+)
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -134,12 +153,34 @@ class InteractionStateMachine:
         self.player.on_recite_track = self.recite_track_via_tts
         self.player.on_interrupt = self._on_player_interrupt
         self.player.on_ensure_lyrics = self._ensure_track_lyrics
+        self.player.on_playback_idle = self._on_playback_idle
         self._lyrics_attempted_ids: set[int] = set()
         self._rejected_source_urls: set[str] = set()
+        self._recent_played_track_ids: deque[int] = deque(maxlen=12)
+
+    async def _on_playback_idle(self) -> None:
+        if self.state == "PLAYING_MEDIA":
+            await self._set_state("IDLE")
+
+    def _remember_played_track(self, track: dict[str, Any] | None) -> None:
+        if not isinstance(track, dict):
+            return
+        try:
+            tid = int(track.get("id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        if tid > 0:
+            self._recent_played_track_ids.append(tid)
 
     async def _ensure_track_lyrics(self, track: dict[str, Any]) -> dict[str, Any] | None:
         tid = int(track.get("id") or 0)
-        if tid <= 0 or tid in self._lyrics_attempted_ids:
+        if tid <= 0:
+            return None
+        # Always check DB first so replaying/switching a track whose queue copy lacked lyrics still restores them!
+        existing = await self.repo.get_track(tid)
+        if existing and (existing.get("lyrics_text") or "").strip():
+            return existing
+        if tid in self._lyrics_attempted_ids:
             return None
         self._lyrics_attempted_ids.add(tid)
         matched = await fetch_best_lyrics(
@@ -153,6 +194,89 @@ class InteractionStateMachine:
         if not (track.get("author") or "").strip() and matched.get("matched_artist"):
             updates["author"] = matched["matched_artist"]
         return await self.repo.update_track(tid, updates)
+
+    @staticmethod
+    def _estimate_filler_plan(transcript: str) -> tuple[str | None, float]:
+        """Estimate whether a turn is likely slow enough to warrant a short spoken filler.
+
+        Short casual inputs return (None, 0.0) so BaiMao stays crisp with zero filler.
+        Online search / music lookup returns ('search', 0.45); longer Q&A returns ('think', 0.90).
+        """
+        cleaned = clean_text(transcript)
+        if not cleaned:
+            return None, 0.0
+        if _FILLER_SEARCH_RE.search(transcript):
+            return "search", 0.45
+        if len(cleaned) >= 12 or _FILLER_THINK_RE.search(transcript):
+            return "think", 0.90
+        return None, 0.0
+
+    def _start_thinking_filler(
+        self, kind: str, delay_sec: float
+    ) -> tuple[asyncio.Task[None], threading.Event, threading.Event]:
+        fade_ev = threading.Event()
+        stop_ev = threading.Event()
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                if fade_ev.is_set() or stop_ev.is_set():
+                    return
+                # Skip filler if music or another utterance is actively occupying the speaker
+                snap_status = str(getattr(self.player.snapshot, "status", "") or "")
+                if snap_status in ("playing", "speaking") or self.is_speaking:
+                    return
+                phrases = _FILLER_SEARCH_PHRASES if kind == "search" else _FILLER_THINK_PHRASES
+                phrase = random.choice(phrases)
+                if not getattr(self.tts, "is_ready", True):
+                    return
+                stream_fn = getattr(self.tts, "stream_synthesize", None)
+                checker = getattr(self.tts, "can_stream", None)
+                can_stream = callable(stream_fn)
+                if can_stream and callable(checker):
+                    can_stream = bool(checker(poetic=False, speed=None))
+                play_stream = getattr(self.player, "play_filler_stream", None)
+                play_pcm = getattr(self.player, "play_filler_pcm", None)
+                if can_stream and callable(play_stream):
+                    await play_stream(
+                        stream_fn(phrase, speed=None, poetic=False),
+                        fade_event=fade_ev,
+                        stop_event=stop_ev,
+                    )
+                elif callable(play_pcm):
+                    pcm, sr = await self.tts.synthesize(phrase, speed=None, poetic=False)
+                    if not fade_ev.is_set() and not stop_ev.is_set() and pcm.size > 0:
+                        await play_pcm(pcm, sr, fade_event=fade_ev, stop_event=stop_ev)
+            except asyncio.CancelledError:
+                stop_ev.set()
+            except Exception as exc:
+                logger.debug("Intermediate filler skipped: %s", exc)
+
+        task = asyncio.create_task(_run(), name="baimao-thinking-filler")
+        return task, fade_ev, stop_ev
+
+    @staticmethod
+    async def _fade_out_filler(
+        task: asyncio.Task[None] | None,
+        fade_ev: threading.Event | None,
+        stop_ev: threading.Event | None,
+    ) -> None:
+        if task is None:
+            return
+        if fade_ev is not None:
+            fade_ev.set()
+        if task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.22)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if stop_ev is not None:
+                stop_ev.set()
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
 
     def _on_player_interrupt(self) -> None:
         if hasattr(self.tts, "cancel_pending"):
@@ -1140,32 +1264,36 @@ class InteractionStateMachine:
         speaker: SpeakerProfile = plan["speaker"]
         fast: FastAction | None = plan["fast"]
 
+        extra_context_hint = ""
         if fast is not None:
             res = await self._execute_fast_action(
                 fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
             )
-            res.setdefault("conversation_continue", self._should_continue_conversation(res))
-            latency_ms = int((time.monotonic() - started_at) * 1000)
-            logger.info(
-                "[ROUTE=fast] action=%s speaker=%s latency=%dms",
-                fast.kind,
-                speaker.kind,
-                latency_ms,
-            )
-            reply_text = str(
-                res.get("reply") or res.get("title") or res.get("action") or ""
-            )
-            await self.repo.log_dialogue(
-                source=f"{source}:{speaker.kind}",
-                speaker_kind=speaker.kind,
-                transcript=transcript,
-                route=f"fast:{fast.kind}",
-                reply_text=reply_text,
-                latency_ms=latency_ms,
-                meta={"action": fast.kind},
-            )
-            self.memory.remember_turn(transcript, reply_text, source=source)
-            return res
+            if res.get("handoff_to_llm"):
+                extra_context_hint = str(res.get("context_hint") or "")
+            else:
+                res.setdefault("conversation_continue", self._should_continue_conversation(res))
+                latency_ms = int((time.monotonic() - started_at) * 1000)
+                logger.info(
+                    "[ROUTE=fast] action=%s speaker=%s latency=%dms",
+                    fast.kind,
+                    speaker.kind,
+                    latency_ms,
+                )
+                reply_text = str(
+                    res.get("reply") or res.get("title") or res.get("action") or ""
+                )
+                await self.repo.log_dialogue(
+                    source=f"{source}:{speaker.kind}",
+                    speaker_kind=speaker.kind,
+                    transcript=transcript,
+                    route=f"fast:{fast.kind}",
+                    reply_text=reply_text,
+                    latency_ms=latency_ms,
+                    meta={"action": fast.kind},
+                )
+                self.memory.remember_turn(transcript, reply_text, source=source)
+                return res
 
         self._active_turn_has_tool_calls = False
         await self._set_state("THINKING", "正在思考...")
@@ -1177,26 +1305,71 @@ class InteractionStateMachine:
         else:
             speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
 
+        # Short commands during active music (e.g. "下一首") can have elevated F0 from music harmonics;
+        # keep shared room history so artist/playlist context isn't lost.
+        history_speaker: str | None = speaker.kind
+        if speaker.kind == "toddler" and (
+            len(clean_text(transcript)) <= 5
+            or extra_context_hint
+            or self.player.snapshot.status in ("playing", "paused")
+        ):
+            history_speaker = None
+
         history: list[dict[str, Any]] = []
         if self.config.llm.history_turns > 0:
             history = await self.repo.list_dialogue_history(
-                speaker_kind=speaker.kind,
+                speaker_kind=history_speaker,
                 limit_turns=self.config.llm.history_turns,
                 max_age_hours=self.config.llm.history_max_age_hours,
             )
 
+        filler_task: asyncio.Task[None] | None = None
+        filler_fade_ev: threading.Event | None = None
+        filler_stop_ev: threading.Event | None = None
+        filler_kind, filler_delay = self._estimate_filler_plan(transcript)
+        if extra_context_hint and not filler_kind:
+            filler_kind, filler_delay = "search", 0.45
+        if filler_kind is not None:
+            filler_task, filler_fade_ev, filler_stop_ev = self._start_thinking_filler(
+                filler_kind, filler_delay
+            )
+
+        async def _stop_filler() -> None:
+            nonlocal filler_task, filler_fade_ev, filler_stop_ev
+            if filler_task is not None:
+                await self._fade_out_filler(filler_task, filler_fade_ev, filler_stop_ev)
+                filler_task = None
+                filler_fade_ev = None
+                filler_stop_ev = None
+
         async def _tool_executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
             self._active_turn_has_tool_calls = True
-            return await self._execute_llm_tool(
+            if name in {
+                "play_track",
+                "play_weekly_playlist",
+                "play_background_music",
+                "playback_control",
+                "play_animal_sfx",
+                "start_animal_game",
+                "start_recording_mode",
+            }:
+                # Keep filler running during online search; fade it out right before playback/control starts
+                if name != "play_track":
+                    await _stop_filler()
+            res = await self._execute_llm_tool(
                 name,
                 args,
                 transcript=transcript,
                 raw_pcm=raw_pcm,
                 sample_rate=sample_rate,
                 speaker=speaker,
+                before_play=_stop_filler,
             )
+            return res
 
         context_parts: list[str] = []
+        if extra_context_hint:
+            context_parts.append(extra_context_hint)
         cur_track = getattr(self.player.snapshot, "current_track", None)
         if not cur_track:
             susp = self.memory.get_suspended_media() or self._player_suspended_media()
@@ -1219,7 +1392,10 @@ class InteractionStateMachine:
         if context_hint:
             llm_call_kwargs["context_hint"] = context_hint
 
-        llm_resp = await self.llm.chat_with_tools(transcript, **llm_call_kwargs)
+        try:
+            llm_resp = await self.llm.chat_with_tools(transcript, **llm_call_kwargs)
+        finally:
+            await _stop_filler()
         latency_ms = int((time.monotonic() - started_at) * 1000)
         tool_calls_log = [
             {
@@ -1254,8 +1430,17 @@ class InteractionStateMachine:
         )
         final_reply_text = llm_resp.reply_text
         if playback_started:
-            # Tool already started playback; speaking here would suspend the new track.
-            pass
+            # Tool already started playback; ensure state is PLAYING_MEDIA (never stuck in THINKING!)
+            if self.state != "PLAYING_MEDIA":
+                await self._set_state("PLAYING_MEDIA")
+            # Do not pollute dialogue history with fallback text when playback already succeeded
+            if llm_resp.used_fallback:
+                played_title = ""
+                for c in reversed(llm_resp.tool_calls):
+                    if isinstance(c.result, dict) and c.result.get("title"):
+                        played_title = str(c.result["title"])
+                        break
+                final_reply_text = f"已为你播放《{played_title}》。" if played_title else ""
         elif final_reply_text:
             await self.speak(final_reply_text)
         else:
@@ -1275,7 +1460,11 @@ class InteractionStateMachine:
                 )
                 await self.speak(final_reply_text)
             elif self.state == "THINKING":
-                await self._set_state("IDLE")
+                await self._set_state(
+                    "PLAYING_MEDIA"
+                    if self.player.snapshot.status in ("playing", "paused")
+                    else "IDLE"
+                )
 
         await self.repo.log_dialogue(
             source=f"{source}:{speaker.kind}",
@@ -1461,7 +1650,16 @@ class InteractionStateMachine:
         if kind == "playback_control":
             act = params["action"]
             await self._set_duck_level(1.0, "playback_control")
-            await self._apply_playback_control(act)
+            ctrl_res = await self._apply_playback_control(act)
+            if act == "next" and isinstance(ctrl_res, dict) and ctrl_res.get("needs_llm_next"):
+                author = str(ctrl_res.get("current_author") or "").strip()
+                title = str(ctrl_res.get("current_title") or "").strip()
+                hint = (
+                    f"用户说“下一首”，但当前队列只有《{title}》一首（歌手：{author or '未知'}），"
+                    f"且本地曲库没有该歌手的其他未播歌曲。请勿调用 playback_control(next)，"
+                    f"请直接调用 play_track 搜索并播放{author + '的' if author else ''}另一首不同的歌。"
+                )
+                return {"handoff_to_llm": True, "context_hint": hint}
             await self._set_state(
                 "PLAYING_MEDIA"
                 if self.player.snapshot.status in ("playing", "paused")
@@ -1633,35 +1831,45 @@ class InteractionStateMachine:
         category: str = "song",
         announce: bool = True,
         exclude_urls: set[str] | None = None,
+        before_play: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Search online and play immediately, skipping any rejected URLs."""
         if not self.config.media.enable_bilibili_search:
+            if before_play is not None:
+                await before_play()
             await self.speak(f"本地曲库还没有{query}，可以先上传进来哦。")
             return {"ok": False, "route": "fast", "action": "search_disabled", "query": query}
 
         if announce:
             await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
         try:
-            track = await self.fetcher.search_and_cache(
-                query,
-                author=author,
-                category=category,
-                exclude_urls=exclude_urls,
-            )
+            search_kwargs: dict[str, Any] = {"category": category}
+            if author:
+                search_kwargs["author"] = author
+            if exclude_urls:
+                search_kwargs["exclude_urls"] = exclude_urls
+            track = await self.fetcher.search_and_cache(query, **search_kwargs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Online fetch failed for '%s': %s", query, exc)
+            if before_play is not None:
+                await before_play()
             await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
             return {"ok": False, "route": "fast", "action": "search_error", "query": query, "error": str(exc)}
 
         if track is None:
+            if before_play is not None:
+                await before_play()
             await self.speak(f"没有找到其他合适版本的{query}，我们换一首试试吧。")
             return {"ok": False, "route": "fast", "action": "search_not_found", "query": query}
 
+        if before_play is not None:
+            await before_play()
         self.memory.clear_pending_action()
         await self._clear_suspended_memory()
         await self._set_duck_level(1.0, "play_media")
+        self._remember_played_track(track)
         await self.player.play_single(track, prefer_mode="audio")
         await self._set_state("PLAYING_MEDIA")
         await self._emit("working_memory", self.memory.to_public_dict())
@@ -1705,7 +1913,116 @@ class InteractionStateMachine:
         self._notification_tasks.add(task)
         task.add_done_callback(self._notification_tasks.discard)
 
-    async def _apply_playback_control(self, action: str) -> None:
+    async def _smart_next_track(self) -> dict[str, Any]:
+        """Advance to next track without looping a 1-track queue onto itself.
+
+        If the queue has >1 track, advance normally. If it has <=1 track, look for other
+        local tracks by the same author (building a multi-track queue), or signal needs_llm_next
+        so the LLM can fetch another song by the same artist instead of replaying the same song.
+        """
+        snap = self.player.snapshot
+        if len(snap.queue) > 1:
+            nxt = await self.player.next_track()
+            self._remember_played_track(nxt)
+            return {
+                "ok": True,
+                "switched": True,
+                "title": str((nxt or {}).get("title") or ""),
+            }
+
+        cur_track = snap.current_track
+        if not cur_track:
+            susp = self.memory.get_suspended_media() or self._player_suspended_media()
+            if isinstance(susp, dict):
+                cur_track = susp.get("current_track")
+
+        if not isinstance(cur_track, dict):
+            return {"ok": False, "needs_llm_next": True, "current_title": "", "current_author": ""}
+
+        try:
+            cur_id = int(cur_track.get("id") or 0)
+        except (TypeError, ValueError):
+            cur_id = 0
+        cur_author = str(cur_track.get("author") or "").strip()
+        cur_title = str(cur_track.get("title") or "").strip()
+        cur_cat = str(cur_track.get("category") or "").strip()
+
+        all_tracks = await self.repo.list_tracks()
+        recent_ids = set(self._recent_played_track_ids)
+
+        def _is_playable_other(t: dict[str, Any]) -> bool:
+            try:
+                tid = int(t.get("id") or 0)
+            except (TypeError, ValueError):
+                return False
+            if tid <= 0 or tid == cur_id:
+                return False
+            if t.get("audio_path"):
+                p = self.config.resolve_data_file(t.get("audio_path"))
+                return p is not None and p.exists()
+            return t.get("category") == "poem" and bool(t.get("lyrics_text"))
+
+        # Priority 1: same author in local library
+        if cur_author:
+            author_low = cur_author.lower()
+            same_author = [
+                t
+                for t in all_tracks
+                if _is_playable_other(t)
+                and (
+                    author_low in str(t.get("author") or "").strip().lower()
+                    or str(t.get("author") or "").strip().lower() in author_low
+                )
+                and str(t.get("author") or "").strip() != ""
+            ]
+            if same_author:
+                unplayed = [t for t in same_author if int(t.get("id") or 0) not in recent_ids]
+                ordered = unplayed + [t for t in same_author if t not in unplayed]
+                queue_tracks = ordered + [cur_track]
+                nxt = await self.player.play_queue(queue_tracks, start_index=0, prefer_mode="auto")
+                self._remember_played_track(nxt)
+                return {
+                    "ok": True,
+                    "switched": True,
+                    "source": "same_author_local",
+                    "title": str((nxt or {}).get("title") or ""),
+                    "author": cur_author,
+                }
+            # Same author has no other local songs -> hand off to LLM to fetch another song by this author!
+            return {
+                "ok": False,
+                "needs_llm_next": True,
+                "current_title": cur_title,
+                "current_author": cur_author,
+            }
+
+        # Priority 2: no author specified -> another local track in the same category
+        same_cat = [
+            t
+            for t in all_tracks
+            if _is_playable_other(t) and (not cur_cat or t.get("category") == cur_cat)
+        ]
+        if same_cat:
+            unplayed = [t for t in same_cat if int(t.get("id") or 0) not in recent_ids]
+            ordered = unplayed + [t for t in same_cat if t not in unplayed]
+            queue_tracks = ordered + [cur_track]
+            nxt = await self.player.play_queue(queue_tracks, start_index=0, prefer_mode="auto")
+            self._remember_played_track(nxt)
+            return {
+                "ok": True,
+                "switched": True,
+                "source": "same_category_local",
+                "title": str((nxt or {}).get("title") or ""),
+            }
+
+        return {
+            "ok": False,
+            "needs_llm_next": True,
+            "current_title": cur_title,
+            "current_author": cur_author,
+        }
+
+    async def _apply_playback_control(self, action: str) -> dict[str, Any] | None:
         if action in ("stop", "next", "prev", "replay"):
             self.memory.clear_pending_action()
         if action == "pause":
@@ -1724,7 +2041,7 @@ class InteractionStateMachine:
             await self.player.interrupt()
         elif action == "next":
             await self._clear_suspended_memory()
-            await self.player.next_track()
+            return await self._smart_next_track()
         elif action == "prev":
             await self._clear_suspended_memory()
             await self.player.prev_track()
@@ -1744,6 +2061,7 @@ class InteractionStateMachine:
             self.player.adjust_volume(+0.10)
         elif action == "volume_down":
             self.player.adjust_volume(-0.10)
+        return None
 
     async def _execute_llm_tool(
         self,
@@ -1754,12 +2072,27 @@ class InteractionStateMachine:
         raw_pcm: np.ndarray | None,
         sample_rate: int,
         speaker: SpeakerProfile | None = None,
+        before_play: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         if name == "playback_control":
             act = str(args.get("action") or "pause")
             await self._set_duck_level(1.0, "playback_control")
-            await self._apply_playback_control(act)
-            return {"ok": True, "action": act}
+            ctrl_res = await self._apply_playback_control(act)
+            if act == "next" and isinstance(ctrl_res, dict) and ctrl_res.get("needs_llm_next"):
+                return {
+                    "ok": False,
+                    "action": "next",
+                    "reason": "single_track_queue_no_other_local",
+                    "current_title": ctrl_res.get("current_title", ""),
+                    "current_author": ctrl_res.get("current_author", ""),
+                    "hint": "当前队列只有这一首且本地没有该歌手的其他未播歌曲，请直接调用 play_track 播放另一首不同的歌。",
+                }
+            await self._set_state(
+                "PLAYING_MEDIA"
+                if self.player.snapshot.status in ("playing", "paused")
+                else "IDLE"
+            )
+            return {"ok": True, "action": act, **(ctrl_res if isinstance(ctrl_res, dict) else {})}
 
         if name == "play_background_music":
             query = str(args.get("query") or "").strip() or "轻柔学习背景音乐"
@@ -1767,9 +2100,12 @@ class InteractionStateMachine:
             if not matched:
                 matched = await self.library.find_best_match(query, category="song", min_score=0.82)
             if matched:
+                if before_play is not None:
+                    await before_play()
                 self.memory.clear_pending_action()
                 await self._clear_suspended_memory()
                 await self._set_duck_level(1.0, "play_media")
+                self._remember_played_track(matched.track)
                 await self.player.play_single(matched.track, prefer_mode="audio")
                 await self._set_state("PLAYING_MEDIA")
                 return {
@@ -1789,9 +2125,12 @@ class InteractionStateMachine:
                 return {"ok": False, "reason": "search_error", "error": str(exc)}
             if not track:
                 return {"ok": False, "reason": "not_found", "query": query}
+            if before_play is not None:
+                await before_play()
             self.memory.clear_pending_action()
             await self._clear_suspended_memory()
             await self._set_duck_level(1.0, "play_media")
+            self._remember_played_track(track)
             await self.player.play_single(track, prefer_mode="audio")
             await self._set_state("PLAYING_MEDIA")
             await self._emit("working_memory", self.memory.to_public_dict())
@@ -1806,10 +2145,14 @@ class InteractionStateMachine:
         if name == "play_weekly_playlist":
             weekly = await self.repo.get_weekly_playlist()
             if weekly:
+                if before_play is not None:
+                    await before_play()
                 self.memory.clear_pending_action()
                 await self._clear_suspended_memory()
                 await self._set_duck_level(1.0, "play_media")
+                self._remember_played_track(weekly[0])
                 await self.player.play_queue(weekly, start_index=0)
+                await self._set_state("PLAYING_MEDIA")
                 return {"ok": True, "count": len(weekly)}
             return {"ok": False, "reason": "empty_weekly"}
 
@@ -1831,10 +2174,14 @@ class InteractionStateMachine:
                     # If user specified an author and local track has a different author, prefer online search
                     t_author = str(matched.track.get("author") or "").strip().lower()
                     if not author or not t_author or author.lower() in t_author or t_author in author.lower():
+                        if before_play is not None:
+                            await before_play()
                         self.memory.clear_pending_action()
                         await self._clear_suspended_memory()
                         await self._set_duck_level(1.0, "play_media")
+                        self._remember_played_track(matched.track)
                         await self.player.play_single(matched.track, prefer_mode=prefer)
+                        await self._set_state("PLAYING_MEDIA")
                         return {"ok": True, "source": "local", "title": matched.track["title"]}
             return await self._search_and_play_online(
                 query,
@@ -1842,10 +2189,11 @@ class InteractionStateMachine:
                 category=category,
                 announce=False,
                 exclude_urls=self._rejected_source_urls if (try_another or force_online) else None,
+                before_play=before_play,
             )
 
         if name == "manage_track":
-            return await self._handle_manage_track_tool(args)
+            return await self._handle_manage_track_tool(args, before_play=before_play)
 
         if name == "record_toddler_utterance":
             if speaker and speaker.is_adult:
@@ -1933,7 +2281,12 @@ class InteractionStateMachine:
 
         return {"ok": False, "reason": f"unknown_tool:{name}"}
 
-    async def _handle_manage_track_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_manage_track_tool(
+        self,
+        args: dict[str, Any],
+        *,
+        before_play: Callable[[], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         """Self-healing track management: switch_version (skip bad URL & replay), rename, or delete."""
         action = str(args.get("action") or "").strip().lower()
         track_id = args.get("track_id")
@@ -1964,10 +2317,16 @@ class InteractionStateMachine:
                 updates["category"] = str(args["new_category"])
             if not updates:
                 return {"ok": False, "reason": "no_updates"}
-            updated = await self.repo.update_track(int(target["id"]), updates)
-            if updated and self.player.snapshot.current_track and int(self.player.snapshot.current_track.get("id") or -1) == int(target["id"]):
-                self.player.snapshot.current_track = updated
-                await self.player._emit_state()
+            tid = int(target["id"])
+            self._lyrics_attempted_ids.discard(tid)
+            updated = await self.repo.update_track(tid, updates)
+            if updated:
+                for idx, item in enumerate(self.player.snapshot.queue):
+                    if isinstance(item, dict) and int(item.get("id") or -1) == tid:
+                        self.player.snapshot.queue[idx] = dict(updated)
+                if self.player.snapshot.current_track and int(self.player.snapshot.current_track.get("id") or -1) == tid:
+                    self.player.snapshot.current_track = dict(updated)
+                    await self.player._emit_state()
             return {"ok": True, "action": "rename", "track": updated}
 
         if action == "delete":
@@ -2018,6 +2377,7 @@ class InteractionStateMachine:
                 category=new_category,
                 announce=False,
                 exclude_urls=self._rejected_source_urls,
+                before_play=before_play,
             )
 
         return {"ok": False, "reason": f"unknown_manage_action:{action}"}

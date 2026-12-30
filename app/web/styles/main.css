@@ -410,20 +410,17 @@ input[type="range"] {
   transition: transform 0.07s linear, opacity 0.14s ease, border-color 0.2s ease;
 }
 
-.orb-stage.listening .orb-ring.r1,
-.orb-stage.handsfree .orb-ring.r1 {
+.orb-stage.listening .orb-ring.r1 {
   opacity: calc(0.32 + var(--mic-level) * 0.68);
   transform: scale(calc(1.01 + var(--mic-level) * 0.32));
 }
 
-.orb-stage.listening .orb-ring.r2,
-.orb-stage.handsfree .orb-ring.r2 {
+.orb-stage.listening .orb-ring.r2 {
   opacity: calc(0.20 + var(--mic-level) * 0.60);
   transform: scale(calc(1.08 + var(--mic-level) * 0.50));
 }
 
-.orb-stage.listening .orb-ring.r3,
-.orb-stage.handsfree .orb-ring.r3 {
+.orb-stage.listening .orb-ring.r3 {
   opacity: calc(0.12 + var(--mic-level) * 0.50);
   transform: scale(calc(1.15 + var(--mic-level) * 0.68));
 }
@@ -431,11 +428,6 @@ input[type="range"] {
 .orb-stage.listening .orb-ring {
   border-color: rgba(217, 91, 91, 0.55);
   background: radial-gradient(circle, rgba(217, 91, 91, 0.14) 0%, transparent 72%);
-}
-
-.orb-stage.handsfree .orb-ring {
-  border-color: rgba(77, 139, 111, 0.48);
-  background: radial-gradient(circle, rgba(77, 139, 111, 0.10) 0%, transparent 72%);
 }
 
 .orb-stage.woken .orb-ring {

@@ -464,14 +464,18 @@ export function updateHomeViewInPlace(store) {
   const role = store.settings.role_name || "白猫";
   const ww = store.settings.wake_word || "白猫白猫";
 
-  const isListening = store.pttHolding || store.interactionState === "LISTENING";
-  const isThinking = store.interactionState === "THINKING";
+  const isListening = store.pttHolding || store.interactionState === "LISTENING" || store.conversationActive;
+  const isPlaying = Boolean(store.playback && store.playback.status === "playing");
+  const isThinking = store.interactionState === "THINKING" && !isPlaying;
   const isSpeaking = store.interactionState === "SPEAKING";
 
   stage.classList.toggle("listening", isListening);
   stage.classList.toggle("handsfree", store.handsFreeWake && !store.pttHolding);
   stage.classList.toggle("thinking", isThinking);
   stage.classList.toggle("speaking", isSpeaking);
+  if (!isListening) {
+    setOrbAudioLevel(0);
+  }
 
   const orbIcon = document.getElementById("orb-icon");
   const orbLabel = document.getElementById("orb-label");

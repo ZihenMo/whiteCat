@@ -3,7 +3,7 @@
 import { apiFetch, BaiMaoSocket, escapeHtml } from "/static/js/api.js?v=20261230c";
 import { renderMarkdown } from "/static/js/markdown.js?v=20261229d";
 import { MicStreamer } from "/static/js/audio_capture.js?v=20261229f";
-import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261230d";
+import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLevel } from "/static/js/views/home.js?v=20261230e";
 import { renderLibraryView } from "/static/js/views/library.js?v=20261230d";
 import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
 import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";
@@ -255,15 +255,21 @@ const STATE_MAP = {
   RECORDING_CLIP: { label: "录制宝宝中", cls: "recording" },
 };
 
-const STOPPABLE_STATES = new Set(["SPEAKING", "PLAYING_MEDIA"]);
+const STOPPABLE_STATES = new Set(["SPEAKING", "PLAYING_MEDIA", "THINKING"]);
 
 function getEffectiveState() {
+  if (
+    store.playback.status === "playing" &&
+    store.interactionState !== "LISTENING" &&
+    store.interactionState !== "SPEAKING" &&
+    store.interactionState !== "RECORDING_CLIP"
+  ) {
+    return "PLAYING_MEDIA";
+  }
   if (store.pendingListening > 0 && store.interactionState === "IDLE" && store.playback.status !== "playing") {
     return "THINKING";
   }
-  return store.interactionState === "IDLE" && store.playback.status === "playing"
-    ? "PLAYING_MEDIA"
-    : store.interactionState;
+  return store.interactionState;
 }
 
 async function withListeningPending(task) {
@@ -502,12 +508,17 @@ export const socket = new BaiMaoSocket(
 );
 
 export const micStreamer = new MicStreamer(socket, (level) => {
-  setOrbAudioLevel(level);
+  // Only animate orb sound ripples after wake / during active listening or PTT — never on idle ambient noise.
+  const shouldAnimateOrb = Boolean(
+    store.pttHolding || store.interactionState === "LISTENING" || store.conversationActive
+  );
+  setOrbAudioLevel(shouldAnimateOrb ? level : 0);
   if (store.dockActive) {
     const pulse = document.getElementById("dock-pulse");
     if (pulse) {
-      pulse.style.transform = `scale(${(0.95 + level * 0.9).toFixed(2)})`;
-      pulse.style.opacity = String(Math.min(1, 0.3 + level * 0.7).toFixed(2));
+      const dockLevel = shouldAnimateOrb ? level : 0;
+      pulse.style.transform = `scale(${(0.95 + dockLevel * 0.9).toFixed(2)})`;
+      pulse.style.opacity = String(Math.min(1, 0.3 + dockLevel * 0.7).toFixed(2));
     }
   }
 });
@@ -694,7 +705,8 @@ function bindNavigation() {
   const statePill = document.getElementById("state-pill");
   if (statePill) {
     statePill.addEventListener("click", async () => {
-      if (!STOPPABLE_STATES.has(getEffectiveState())) return;
+      const eff = getEffectiveState();
+      if (!STOPPABLE_STATES.has(eff) && store.playback.status !== "playing") return;
       try {
         const res = await apiFetch("/api/playback/control", { method: "POST", body: { action: "interrupt" } });
         if (res && res.interaction_state) store.interactionState = res.interaction_state;

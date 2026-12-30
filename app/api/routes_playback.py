@@ -55,12 +55,16 @@ async def control_playback(body: PlaybackControlRequest, request: Request) -> di
         await rt.state_machine._resume_suspended_media_action()
     elif act in ("stop", "interrupt"):
         rt.state_machine.memory.clear_suspended_media()
-        await rt.player.interrupt()
+        await rt.state_machine.interrupt_all()
         if rt.state_machine.state != "RECORDING_CLIP":
             await rt.state_machine._set_state("IDLE")
     elif act == "next":
         rt.state_machine.memory.clear_suspended_media()
-        await rt.player.next_track()
+        res = await rt.state_machine._smart_next_track()
+        if isinstance(res, dict) and res.get("switched"):
+            await rt.state_machine._set_state("PLAYING_MEDIA")
+        elif rt.player.snapshot.queue:
+            await rt.player.next_track()
     elif act == "prev":
         rt.state_machine.memory.clear_suspended_media()
         await rt.player.prev_track()

@@ -331,6 +331,7 @@ class AudioPlayer:
         self.on_recite_track = on_recite_track
         self.on_interrupt = on_interrupt
         self.on_ensure_lyrics: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
+        self.on_playback_idle: Callable[[], Awaitable[None]] | None = None
 
         self._max_volume_cap = config.audio.max_volume_cap
         self._volume = min(config.audio.default_volume, self._max_volume_cap)
@@ -886,6 +887,201 @@ class AudioPlayer:
                 )
                 await self._emit_state()
 
+    async def play_filler_stream(
+        self,
+        chunks: Iterator[tuple[np.ndarray, int]],
+        *,
+        fade_event: threading.Event,
+        stop_event: threading.Event,
+        lead_in_ms: float = 220.0,
+        fade_out_ms: float = 110.0,
+    ) -> float:
+        """Play a short intermediate filler phrase that fades out smoothly the instant fade_event is set."""
+        q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=6)
+        producer_done = threading.Event()
+
+        def _put(kind: str, payload: Any) -> None:
+            while not stop_event.is_set() and not fade_event.is_set():
+                try:
+                    q.put((kind, payload), timeout=0.04)
+                    return
+                except queue.Full:
+                    continue
+
+        def _producer() -> None:
+            try:
+                for pcm, sr in chunks:
+                    if stop_event.is_set() or fade_event.is_set():
+                        break
+                    arr = np.asarray(pcm, dtype=np.float32)
+                    if arr.size == 0:
+                        continue
+                    _put("chunk", (arr, int(sr)))
+            except Exception as exc:
+                logger.debug("Filler TTS stream failed: %s", exc)
+                _put("error", exc)
+            finally:
+                try:
+                    close = getattr(chunks, "close", None)
+                    if callable(close):
+                        close()
+                except Exception:
+                    pass
+                try:
+                    q.put_nowait(("done", None))
+                except queue.Full:
+                    pass
+                producer_done.set()
+
+        loop = asyncio.get_running_loop()
+        producer_future = loop.run_in_executor(None, _producer)
+
+        kind, payload = await asyncio.to_thread(q.get)
+        if kind != "chunk" or fade_event.is_set() or stop_event.is_set():
+            stop_event.set()
+            await producer_future
+            return 0.0
+
+        first_pcm, sample_rate = payload
+        first_pcm = np.asarray(first_pcm, dtype=np.float32)
+        sub_len = max(256, int(sample_rate * 0.04))
+        fade_total = max(sub_len, int(sample_rate * fade_out_ms / 1000.0))
+
+        def _filler_chunks() -> Any:
+            fading = False
+            fade_pos = 0
+
+            def _emit_slice(arr: np.ndarray) -> Any:
+                nonlocal fading, fade_pos
+                for offset in range(0, len(arr), sub_len):
+                    if stop_event.is_set():
+                        return True
+                    part = arr[offset : offset + sub_len]
+                    if not fading and fade_event.is_set():
+                        fading = True
+                        fade_pos = 0
+                    if fading:
+                        rem = fade_total - fade_pos
+                        if rem <= 0:
+                            return True
+                        take = min(len(part), rem)
+                        seg = part[:take].copy()
+                        ramp = np.linspace(
+                            1.0 - (fade_pos / float(fade_total)),
+                            1.0 - ((fade_pos + take) / float(fade_total)),
+                            take,
+                            dtype=np.float32,
+                        )
+                        seg *= ramp
+                        fade_pos += take
+                        yield seg
+                        if fade_pos >= fade_total:
+                            return True
+                    else:
+                        yield part
+                return False
+
+            if lead_in_ms > 0 and not fade_event.is_set() and not stop_event.is_set():
+                yield np.zeros(int(sample_rate * lead_in_ms / 1000.0), dtype=np.float32)
+
+            done = yield from _emit_slice(first_pcm)
+            if done:
+                return
+
+            while not stop_event.is_set():
+                try:
+                    item_kind, item_payload = q.get(timeout=0.06)
+                except queue.Empty:
+                    if producer_done.is_set():
+                        try:
+                            item_kind, item_payload = q.get_nowait()
+                        except queue.Empty:
+                            break
+                    elif fade_event.is_set():
+                        break
+                    else:
+                        continue
+                if item_kind == "chunk":
+                    arr, chunk_sr = item_payload
+                    if chunk_sr != sample_rate:
+                        arr = _resample_linear(arr, chunk_sr, sample_rate)
+                    done = yield from _emit_slice(arr)
+                    if done:
+                        break
+                else:
+                    break
+
+        try:
+            return await asyncio.to_thread(
+                self._run_sink_exclusively,
+                _filler_chunks(),
+                sample_rate=sample_rate,
+                channels=1,
+                stop_event=stop_event,
+                pause_event=threading.Event(),
+            )
+        finally:
+            if not producer_done.is_set():
+                stop_event.set()
+            await producer_future
+
+    async def play_filler_pcm(
+        self,
+        pcm_float32: np.ndarray,
+        sample_rate: int,
+        *,
+        fade_event: threading.Event,
+        stop_event: threading.Event,
+        lead_in_ms: float = 220.0,
+        fade_out_ms: float = 110.0,
+    ) -> float:
+        """Play a pre-synthesized filler PCM buffer with immediate smooth fade-out on fade_event."""
+        if pcm_float32.size == 0 or fade_event.is_set() or stop_event.is_set():
+            return 0.0
+        sub_len = max(256, int(sample_rate * 0.04))
+        fade_total = max(sub_len, int(sample_rate * fade_out_ms / 1000.0))
+
+        def _chunks() -> Any:
+            if lead_in_ms > 0 and not fade_event.is_set() and not stop_event.is_set():
+                yield np.zeros(int(sample_rate * lead_in_ms / 1000.0), dtype=np.float32)
+            fading = False
+            fade_pos = 0
+            for offset in range(0, len(pcm_float32), sub_len):
+                if stop_event.is_set():
+                    break
+                part = pcm_float32[offset : offset + sub_len]
+                if not fading and fade_event.is_set():
+                    fading = True
+                    fade_pos = 0
+                if fading:
+                    rem = fade_total - fade_pos
+                    if rem <= 0:
+                        break
+                    take = min(len(part), rem)
+                    seg = part[:take].copy()
+                    ramp = np.linspace(
+                        1.0 - (fade_pos / float(fade_total)),
+                        1.0 - ((fade_pos + take) / float(fade_total)),
+                        take,
+                        dtype=np.float32,
+                    )
+                    seg *= ramp
+                    fade_pos += take
+                    yield seg
+                    if fade_pos >= fade_total:
+                        break
+                else:
+                    yield part
+
+        return await asyncio.to_thread(
+            self._run_sink_exclusively,
+            _chunks(),
+            sample_rate=sample_rate,
+            channels=1,
+            stop_event=stop_event,
+            pause_event=threading.Event(),
+        )
+
     async def _run_queue_loop(self, *, prefer_mode: str = "auto") -> None:
         first_item = True
         try:
@@ -979,6 +1175,11 @@ class AudioPlayer:
                 self.snapshot.status = "idle"
                 self.snapshot.position_sec = 0.0
                 await self._emit_state()
+                if self.on_playback_idle is not None:
+                    try:
+                        await self.on_playback_idle()
+                    except Exception:
+                        pass
 
     async def _maybe_attach_lyrics_bg(self, track: dict[str, Any]) -> None:
         if self.on_ensure_lyrics is None:
@@ -987,9 +1188,14 @@ class AudioPlayer:
             updated = await self.on_ensure_lyrics(track)
             if not updated or not (updated.get("lyrics_text") or "").strip():
                 return
+            updated_id = int(updated.get("id") or -2)
+            # Sync updated track into queue items too so next/prev/replay never reload stale empty lyrics!
+            for idx, item in enumerate(self.snapshot.queue):
+                if isinstance(item, dict) and int(item.get("id") or -1) == updated_id:
+                    self.snapshot.queue[idx] = dict(updated)
             cur = self.snapshot.current_track
-            if cur and int(cur.get("id") or -1) == int(updated.get("id") or -2):
-                self.snapshot.current_track = updated
+            if cur and int(cur.get("id") or -1) == updated_id:
+                self.snapshot.current_track = dict(updated)
                 await self._emit_state()
         except Exception as exc:
             logger.debug("Background lyrics attach skipped: %s", exc)
