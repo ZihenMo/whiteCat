@@ -32,6 +32,16 @@ def test_parse_lrc_and_duration_artist_version_scoring():
     )
     assert studio_score > live_score + 4.0
 
+    # Different song by the same artist must be rejected even if duration is close
+    wrong_song_score = score_lyric_candidate(
+        "一起走过的日子",
+        ["刘德华"],
+        274.0,
+        query_title="刘德华 冰雨",
+        target_duration_sec=274.0,
+    )
+    assert wrong_song_score < 0.0
+
 
 @pytest.mark.asyncio
 async def test_fetch_best_lyrics_picks_duration_matched_netease_version():

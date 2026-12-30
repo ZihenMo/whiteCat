@@ -81,14 +81,21 @@ def score_lyric_candidate(
     score = 0.0
 
     # 1. Title matching (handle both "冰雨" and combined "刘德华 冰雨")
+    title_score = 0.0
     if q_norm and cand_t_norm == q_norm:
-        score += 5.0
+        title_score = 5.0
     elif q_norm and (cand_t_norm in q_norm or q_norm in cand_t_norm):
-        score += 3.2
+        title_score = 3.5
     else:
-        matched_tokens = sum(1 for tok in tokens if _norm(tok) and _norm(tok) in cand_t_norm)
+        non_artist_tokens = [tok for tok in tokens if _norm(tok) and _norm(tok) not in cand_a_norm]
+        check_tokens = non_artist_tokens or tokens
+        matched_tokens = sum(1 for tok in check_tokens if _norm(tok) and _norm(tok) in cand_t_norm)
         if matched_tokens:
-            score += 2.0 * (matched_tokens / max(1, len(tokens)))
+            title_score = 3.0 * (matched_tokens / max(1, len(check_tokens)))
+    # Never accept a candidate whose title doesn't match the requested song name at all!
+    if title_score <= 0.0:
+        return -10.0
+    score += title_score
 
     # 2. Artist matching (explicit author or embedded artist token in query title)
     if a_norm:
