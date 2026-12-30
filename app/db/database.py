@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     pinyin TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT 'song' CHECK(category IN ('poem', 'song', 'story')),
+    category TEXT NOT NULL DEFAULT 'song' CHECK(category IN ('poem', 'song', 'music', 'story')),
     author TEXT NOT NULL DEFAULT '',
     lyrics_text TEXT NOT NULL DEFAULT '',
     imagery_note TEXT NOT NULL DEFAULT '',
@@ -131,11 +131,52 @@ async def _ensure_dialogue_log_columns(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _ensure_tracks_music_category(db: aiosqlite.Connection) -> None:
+    """Idempotently widen legacy tracks.category CHECK constraint to include 'music'."""
+    cur = await db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tracks'")
+    row = await cur.fetchone()
+    ddl = str(row[0] or "") if row else ""
+    if "'music'" in ddl:
+        return
+    await db.execute("PRAGMA foreign_keys = OFF")
+    await db.executescript(
+        """
+        BEGIN;
+        CREATE TABLE tracks_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            pinyin TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'song' CHECK(category IN ('poem', 'song', 'music', 'story')),
+            author TEXT NOT NULL DEFAULT '',
+            lyrics_text TEXT NOT NULL DEFAULT '',
+            imagery_note TEXT NOT NULL DEFAULT '',
+            audio_path TEXT,
+            duration_sec REAL NOT NULL DEFAULT 0.0,
+            source_type TEXT NOT NULL DEFAULT 'local' CHECK(source_type IN ('local', 'bilibili_cache', 'tts_only')),
+            source_url TEXT NOT NULL DEFAULT '',
+            is_blacklisted INTEGER NOT NULL DEFAULT 0,
+            play_count INTEGER NOT NULL DEFAULT 0,
+            utterance_count INTEGER NOT NULL DEFAULT 0,
+            last_played_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        INSERT INTO tracks_new SELECT * FROM tracks;
+        DROP TABLE tracks;
+        ALTER TABLE tracks_new RENAME TO tracks;
+        CREATE INDEX IF NOT EXISTS idx_tracks_category ON tracks(category);
+        CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
+        COMMIT;
+        """
+    )
+    await db.execute("PRAGMA foreign_keys = ON")
+
+
 async def init_database(db_path: Path, seed_poems: bool = True) -> None:
     """Create schema, default weekly playlist, and initial 20 toddler poems if absent."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(db_path) as db:
         await db.executescript(SCHEMA_SQL)
+        await _ensure_tracks_music_category(db)
         await _ensure_dialogue_log_columns(db)
         # Ensure default weekly rotation playlist exists
         await db.execute(

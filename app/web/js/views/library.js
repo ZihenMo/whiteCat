@@ -1,11 +1,25 @@
 /** Tab 2: Weekly Ear-Training Rotation, Track Library, Bulk MP3 Upload, and Bilibili Search/Import. */
 
-import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261229d";
+import { apiFetch, categoryLabel, escapeHtml, formatSeconds } from "/static/js/api.js?v=20261230c";
+
+const CATEGORY_TABS = [
+  ["all", "全部"],
+  ["song", "儿歌"],
+  ["poem", "诗词"],
+  ["story", "故事"],
+  ["music", "歌曲"],
+];
 
 export function renderLibraryView(container, ctx) {
   const { store, showToast, refreshLibrary, renderActiveTab } = ctx;
   const runListening = ctx.withListeningPending || ((task) => task());
   const role = store.settings.role_name || "白猫";
+  const weeklyFilter = store.weeklyFilter || "all";
+
+  const filteredWeekly = (store.weekly || []).filter((t) => {
+    if (weeklyFilter !== "all" && t.category !== weeklyFilter) return false;
+    return true;
+  });
 
   const filtered = (store.tracks || []).filter((t) => {
     if (store.libraryFilter !== "all" && t.category !== store.libraryFilter) return false;
@@ -23,15 +37,21 @@ export function renderLibraryView(container, ctx) {
   container.innerHTML = `
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">🌟 本周主听清单（${store.weekly.length} 首）</h2>
-        <button class="btn sage sm" id="btn-lib-play-weekly">▶️ 顺序循环播</button>
+        <h2 class="card-title">🌟 最近主听清单（${store.weekly.length} 首）</h2>
+        <button class="btn sage sm" id="btn-lib-play-weekly">▶️ 顺序播放</button>
       </div>
-      <div class="muted" style="margin-bottom:10px;">建议保持 5～8 首核心古诗与儿歌反复磨耳朵，建立熟悉感。</div>
+      <div class="muted" style="margin-bottom:10px;">建议保持 5～8 首核心曲目反复听，支持按儿歌、诗词、故事、歌曲分类查看。</div>
+      <div class="pill-tabs" style="margin-bottom:10px;">
+        ${CATEGORY_TABS.map(
+          ([k, label]) =>
+            `<button class="pill-tab ${weeklyFilter === k ? "active" : ""}" data-weekly-filter="${k}">${label}</button>`
+        ).join("")}
+      </div>
       <div class="list">
         ${
-          store.weekly.length === 0
-            ? `<div class="muted">清单为空，从下方曲库点“+ 本周”加入即可。</div>`
-            : store.weekly
+          filteredWeekly.length === 0
+            ? `<div class="muted">${store.weekly.length === 0 ? "清单为空，从下方曲库点“+ 清单”加入即可。" : "当前分类下暂无曲目。"}</div>`
+            : filteredWeekly
                 .map(
                   (t, idx) => `
                   <div class="list-item">
@@ -45,8 +65,13 @@ export function renderLibraryView(container, ctx) {
                     </div>
                     <div class="list-item-actions">
                       <button class="btn sm primary" data-play="${t.id}" data-mode="auto">播</button>
-                      <button class="btn sm" data-move-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
-                      <button class="btn sm" data-move-down="${idx}" ${idx === store.weekly.length - 1 ? "disabled" : ""}>↓</button>
+                      <button class="btn sm" data-edit-track="${t.id}">改名</button>
+                      ${
+                        weeklyFilter === "all"
+                          ? `<button class="btn sm" data-move-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                             <button class="btn sm" data-move-down="${idx}" ${idx === store.weekly.length - 1 ? "disabled" : ""}>↓</button>`
+                          : ""
+                      }
                       <button class="btn sm danger" data-toggle-weekly="${t.id}" data-val="false">移出</button>
                     </div>
                   </div>
@@ -59,15 +84,16 @@ export function renderLibraryView(container, ctx) {
 
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">🌐 搜 B站儿童音频 / 粘贴链接入库</h2>
+        <h2 class="card-title">🌐 搜在线音频 / 粘贴链接入库</h2>
       </div>
       <div class="form-grid">
         <div class="input-row">
-          <input type="text" id="bili-query" placeholder="搜儿歌/古诗/故事（如：小燕子、两只老虎）" />
+          <input type="text" id="bili-query" placeholder="搜儿歌/诗词/故事/歌曲（如：小燕子、卡农）" />
           <select id="bili-cat" style="width:92px;">
             <option value="song">儿歌</option>
-            <option value="poem">古诗</option>
+            <option value="poem">诗词</option>
             <option value="story">故事</option>
+            <option value="music">歌曲</option>
           </select>
           <button class="btn primary" id="btn-bili-search">搜索</button>
         </div>
@@ -90,7 +116,7 @@ export function renderLibraryView(container, ctx) {
             : ""
         }
         <div class="input-row">
-          <input type="url" id="import-url-input" placeholder="或直接粘贴 B站视频/音频链接一键响度标准化入库" />
+          <input type="url" id="import-url-input" placeholder="或直接粘贴 B站/YouTube 链接一键响度标准化入库" />
           <button class="btn" id="btn-import-url">导入</button>
         </div>
       </div>
@@ -107,11 +133,12 @@ export function renderLibraryView(container, ctx) {
         <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;">
           <select id="upload-cat" style="width:96px;">
             <option value="song">儿歌</option>
-            <option value="poem">古诗</option>
+            <option value="poem">诗词</option>
             <option value="story">故事</option>
+            <option value="music">歌曲</option>
           </select>
           <label style="font-size:13px;display:flex;align-items:center;gap:4px;">
-            <input type="checkbox" id="upload-weekly" checked /> 加入本周清单
+            <input type="checkbox" id="upload-weekly" checked /> 加入最近清单
           </label>
           <input type="file" id="upload-file-input" multiple accept=".mp3,.m4a,.wav,.flac,.ogg,.opus,.aac" class="hidden" />
           <button class="btn primary sm" id="btn-pick-files">选择音频文件</button>
@@ -121,21 +148,14 @@ export function renderLibraryView(container, ctx) {
 
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">📚 全部曲库与启蒙古诗（${filtered.length}）</h2>
+        <h2 class="card-title">📚 全部曲库（${filtered.length}）</h2>
       </div>
       <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px;">
         <div class="pill-tabs">
-          ${[
-            ["all", "全部"],
-            ["poem", "古诗"],
-            ["song", "儿歌"],
-            ["story", "故事"],
-          ]
-            .map(
-              ([k, label]) =>
-                `<button class="pill-tab ${store.libraryFilter === k ? "active" : ""}" data-filter="${k}">${label}</button>`
-            )
-            .join("")}
+          ${CATEGORY_TABS.map(
+            ([k, label]) =>
+              `<button class="pill-tab ${store.libraryFilter === k ? "active" : ""}" data-filter="${k}">${label}</button>`
+          ).join("")}
         </div>
         <input type="text" id="lib-search-input" value="${escapeHtml(store.librarySearch)}" placeholder="按歌名、拼音或诗句搜索（如：鹅鹅鹅 / yong e）" />
       </div>
@@ -149,8 +169,8 @@ export function renderLibraryView(container, ctx) {
               <div class="list-item-title">
                 <span>${escapeHtml(t.title)}</span>
                 <span class="badge ${t.category}">${categoryLabel(t.category)}</span>
-                ${t.in_weekly ? `<span class="badge weekly">本周</span>` : ""}
-                ${t.source_type === "bilibili_cache" ? `<span class="badge">B站缓存</span>` : ""}
+                ${t.in_weekly ? `<span class="badge weekly">主听</span>` : ""}
+                ${t.source_type === "bilibili_cache" ? `<span class="badge">已缓存</span>` : ""}
               </div>
               <div class="list-item-sub">
                 ${t.author ? `${escapeHtml(t.author)} · ` : ""}听过 ${t.play_count} 遍 · 开口 ${t.utterance_count} 次
@@ -160,8 +180,9 @@ export function renderLibraryView(container, ctx) {
             <div class="list-item-actions">
               <button class="btn sm primary" data-play="${t.id}" data-mode="auto">播</button>
               ${t.lyrics_text ? `<button class="btn sm" data-play="${t.id}" data-mode="tts">念</button>` : ""}
+              <button class="btn sm" data-edit-track="${t.id}">改名</button>
               <button class="btn sm" data-toggle-weekly="${t.id}" data-val="${t.in_weekly ? "false" : "true"}">
-                ${t.in_weekly ? "移出本周" : "+ 本周"}
+                ${t.in_weekly ? "移出清单" : "+ 清单"}
               </button>
               ${
                 t.source_type !== "tts_only"
@@ -202,14 +223,107 @@ export function renderLibraryView(container, ctx) {
     });
   });
 
-  // Toggle weekly
+  // Toggle weekly (最近主听清单)
   container.querySelectorAll("[data-toggle-weekly]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = Number(btn.dataset.toggleWeekly);
       const inWeekly = btn.dataset.val === "true";
       await apiFetch(`/api/playlists/weekly/${id}`, { method: "POST", body: { in_weekly: inWeekly } });
-      showToast(inWeekly ? "已加入本周主听清单" : "已移出本周主听清单");
+      showToast(inWeekly ? "已加入最近主听清单" : "已移出最近主听清单");
       await refreshLibrary();
+    });
+  });
+
+  // Weekly category filter
+  container.querySelectorAll("[data-weekly-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.weeklyFilter = btn.dataset.weeklyFilter;
+      renderActiveTab();
+    });
+  });
+
+  // Rename & recategorize track modal
+  function openEditTrackModal(track) {
+    const existing = document.getElementById("track-edit-modal");
+    if (existing) existing.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "track-edit-modal";
+    overlay.className = "modal-backdrop";
+    overlay.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="编辑曲目">
+        <div class="modal-head">
+          <h2 class="modal-title">修改歌名与分类</h2>
+          <button class="modal-close" id="track-edit-close" type="button" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-field">
+            <label for="track-edit-title">曲目名称</label>
+            <input type="text" id="track-edit-title" value="${escapeHtml(track.title || "")}" />
+          </div>
+          <div class="setting-field">
+            <label for="track-edit-category">所属分类</label>
+            <select id="track-edit-category">
+              <option value="song" ${track.category === "song" ? "selected" : ""}>儿歌</option>
+              <option value="poem" ${track.category === "poem" ? "selected" : ""}>诗词</option>
+              <option value="story" ${track.category === "story" ? "selected" : ""}>故事</option>
+              <option value="music" ${track.category === "music" ? "selected" : ""}>歌曲</option>
+            </select>
+          </div>
+          <div class="modal-actions">
+            <button class="btn" id="track-edit-cancel" type="button">取消</button>
+            <button class="btn primary" id="track-edit-save" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) close();
+    });
+    const closeBtn = overlay.querySelector("#track-edit-close");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    const cancelBtn = overlay.querySelector("#track-edit-cancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", close);
+
+    const titleInput = overlay.querySelector("#track-edit-title");
+    const catSelect = overlay.querySelector("#track-edit-category");
+    const saveBtn = overlay.querySelector("#track-edit-save");
+    if (titleInput) {
+      titleInput.focus();
+      titleInput.select();
+    }
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async () => {
+        const nextTitle = titleInput ? titleInput.value.trim() : "";
+        const nextCat = catSelect ? catSelect.value : track.category;
+        if (!nextTitle) {
+          showToast("歌名不能为空");
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          await apiFetch(`/api/tracks/${track.id}`, {
+            method: "PATCH",
+            body: { title: nextTitle, category: nextCat },
+          });
+          close();
+          showToast(`已改为《${nextTitle}》`);
+          await refreshLibrary();
+        } catch (err) {
+          saveBtn.disabled = false;
+          showToast(err.message || "保存失败", 3500);
+        }
+      });
+    }
+  }
+
+  container.querySelectorAll("[data-edit-track]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.editTrack);
+      const track = (store.tracks || []).find((item) => item.id === id)
+        || (store.weekly || []).find((item) => item.id === id);
+      if (track) openEditTrackModal(track);
     });
   });
 

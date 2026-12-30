@@ -1714,7 +1714,9 @@ class InteractionStateMachine:
 
         if name == "play_background_music":
             query = str(args.get("query") or "").strip() or "轻柔学习背景音乐"
-            matched = await self.library.find_best_match(query, category="song", min_score=0.82)
+            matched = await self.library.find_best_match(query, category="music", min_score=0.82)
+            if not matched:
+                matched = await self.library.find_best_match(query, category="song", min_score=0.82)
             if matched:
                 self.memory.clear_pending_action()
                 await self._clear_suspended_memory()

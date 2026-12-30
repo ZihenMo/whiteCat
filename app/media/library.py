@@ -19,6 +19,12 @@ logger = logging.getLogger(__name__)
 SUPPORTED_AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".webm"}
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _SAFE_FILENAME_RE = re.compile(r"[^\w\u4e00-\u9fff\-_. ]+")
+_CACHE_HASH_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{8}$")
+
+
+def strip_cache_hash_suffix(title: str) -> str:
+    """Remove trailing 8-hex cache hash suffix (e.g. '小燕子_062f4bf1' -> '小燕子')."""
+    return _CACHE_HASH_SUFFIX_RE.sub("", (title or "").strip()).strip()
 
 
 def get_ffmpeg_exe() -> str | None:
@@ -79,7 +85,7 @@ class MediaLibrary:
         self.repo = repo
 
     async def scan_local_assets(self) -> int:
-        """Scan data/assets/{music,poems,cache} and register any unregistered audio files."""
+        """Scan data/assets/{music,poems,cache} and register any unregistered audio files without duplicating."""
         self.config.ensure_directories()
         added = 0
         folder_map = [
@@ -89,6 +95,18 @@ class MediaLibrary:
         ]
         all_tracks = await self.repo.list_tracks(include_blacklisted=True)
         tracks_by_clean_title = {clean_text(t["title"]): t for t in all_tracks}
+        known_resolved_paths: dict[str, dict[str, Any]] = {}
+        known_basenames: dict[str, dict[str, Any]] = {}
+        for t in all_tracks:
+            raw_ap = t.get("audio_path")
+            if not raw_ap:
+                continue
+            resolved = self.config.resolve_data_file(raw_ap)
+            if resolved is not None:
+                known_resolved_paths[str(resolved.resolve())] = t
+            base = Path(str(raw_ap).replace("\\", "/")).name.lower()
+            if base:
+                known_basenames[base] = t
 
         for entry in folder_map:
             folder, category, source_type = entry[:3]
@@ -101,24 +119,33 @@ class MediaLibrary:
                 if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_AUDIO_EXTS:
                     continue
                 abs_str = str(file_path.resolve())
+                base_lower = file_path.name.lower()
+                existing_by_path = known_resolved_paths.get(abs_str) or known_basenames.get(base_lower)
+                if existing_by_path is not None:
+                    if str(existing_by_path.get("audio_path") or "") != abs_str:
+                        await self.repo.update_track(existing_by_path["id"], {"audio_path": abs_str})
+                        existing_by_path["audio_path"] = abs_str
+                    known_resolved_paths[abs_str] = existing_by_path
+                    continue
                 if await self.repo.find_track_by_audio_path(abs_str):
                     continue
 
-                title = file_path.stem.strip()
+                title = strip_cache_hash_suffix(file_path.stem) or file_path.stem.strip()
                 duration = probe_audio_duration(file_path)
 
-                # If uploading/dropping a poem audio matching an existing seeded poem, attach to it!
                 existing = tracks_by_clean_title.get(clean_text(title))
-                if existing and existing["category"] == "poem" and not existing.get("audio_path"):
-                    await self.repo.update_track(
-                        existing["id"],
-                        {
-                            "audio_path": abs_str,
-                            "duration_sec": duration,
-                            "source_type": source_type,
-                        },
-                    )
-                    added += 1
+                if existing:
+                    if existing["category"] == "poem" and not existing.get("audio_path"):
+                        await self.repo.update_track(
+                            existing["id"],
+                            {
+                                "audio_path": abs_str,
+                                "duration_sec": duration,
+                                "source_type": source_type,
+                            },
+                        )
+                        known_resolved_paths[abs_str] = existing
+                        added += 1
                     continue
 
                 created = await self.repo.create_track(
@@ -129,6 +156,8 @@ class MediaLibrary:
                     source_type=source_type,
                 )
                 tracks_by_clean_title[clean_text(created["title"])] = created
+                known_resolved_paths[abs_str] = created
+                known_basenames[base_lower] = created
                 added += 1
 
         return added

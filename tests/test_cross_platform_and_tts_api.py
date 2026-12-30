@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.ai.tts.base import normalize_tts_engine_name
@@ -115,3 +116,41 @@ def test_tts_api_server_health_synthesize_stream_cancel_and_auth():
         cancel = client.post("/v1/tts/cancel", headers=headers)
         assert cancel.status_code == 200
         assert engine.cancelled == 1
+
+
+@pytest.mark.asyncio
+async def test_scan_local_assets_does_not_duplicate_migrated_windows_cache_files(tmp_path: Path):
+    """Prevents Mac scan_local_assets() from duplicating Windows-cached tracks with _hash suffixes."""
+    from app.db.database import init_database
+    from app.db.models import Repository
+    from app.media.fetcher import build_child_search_query
+    from app.media.library import MediaLibrary
+
+    assert build_child_search_query("刘德华 冰雨", category_hint="music") == "刘德华 冰雨"
+    assert "儿歌" in build_child_search_query("小燕子", category_hint="song")
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path / "data")
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+
+    cached_mp3 = cfg.cache_dir / "小燕子_062f4bf1.mp3"
+    cached_mp3.write_bytes(b"fake-mp3-data")
+
+    # Simulate a track row migrated from Windows SQLite
+    await repo.create_track(
+        title="小燕子",
+        category="song",
+        audio_path=r"C:\Users\Mozihen\AiBot\data\assets\cache\小燕子_062f4bf1.mp3",
+        source_type="bilibili_cache",
+    )
+
+    lib = MediaLibrary(cfg, repo)
+    added = await lib.scan_local_assets()
+    assert added == 0
+
+    tracks = await repo.list_tracks(include_blacklisted=True)
+    assert len(tracks) == 1
+    assert tracks[0]["title"] == "小燕子"
+    assert tracks[0]["audio_path"] == str(cached_mp3.resolve())

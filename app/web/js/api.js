@@ -84,8 +84,9 @@ export function formatSeconds(sec) {
 }
 
 export function categoryLabel(cat) {
-  if (cat === "poem") return "古诗";
+  if (cat === "poem") return "诗词";
   if (cat === "story") return "故事";
+  if (cat === "music") return "歌曲";
   return "儿歌";
 }
 

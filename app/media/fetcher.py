@@ -106,17 +106,19 @@ class CandidateMedia:
 
 
 def build_child_search_query(raw_query: str, category_hint: str | None = None) -> str:
-    """Enhance bare queries with child-friendly terms so Bilibili surfaces toddler versions."""
+    """Enhance bare queries with category-appropriate terms while keeping adult music queries clean."""
     q = raw_query.strip()
     lower = q.lower()
+    if category_hint == "music":
+        return q
+    if category_hint == "background":
+        return q if ("轻音乐" in lower or "纯音乐" in lower) else f"{q} 轻音乐 纯音乐"
     if any(k in lower for k in PREFERRED_CHILD_KEYWORDS):
         return q
     if category_hint == "poem":
         return f"{q} 古诗 儿歌 朗诵"
     if category_hint == "story":
         return f"{q} 儿童故事"
-    if category_hint == "background":
-        return f"{q} 轻音乐 纯音乐"
     return f"{q} 儿歌"
 
 
@@ -217,7 +219,7 @@ class BilibiliFetcher:
             return None
 
         search_hint = "background" if category == "background" else category
-        stored_category = "song" if category == "background" else category
+        stored_category = "music" if category == "background" else category
         candidates = await self.search_candidates(query, category_hint=search_hint, limit=6)
         if not candidates:
             return None
