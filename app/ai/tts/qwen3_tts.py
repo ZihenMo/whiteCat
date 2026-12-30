@@ -59,6 +59,9 @@ _SENTENCE_SPLIT_RE = re.compile(r"([。！？；\n]+)")
 def sanitize_tts_text(text: str) -> str:
     """Clean markdown, emojis, and brackets while preserving natural Chinese punctuation for Qwen3-TTS prosody."""
     cleaned = (text or "").translate(_REPLACE_PUNCT_MAP)
+    # Collapse isolated single-char comma repetitions (e.g. '鹅，鹅，鹅' -> '鹅鹅鹅') so Qwen3-TTS
+    # keeps accurate tone instead of drifting into filler-like '呃，呃，呃'.
+    cleaned = re.sub(r"([\u4e00-\u9fff])[，、]\s*\1[，、]\s*\1", r"\1\1\1", cleaned)
     cleaned = re.sub(r"[*_`#<>|/\\^]+", " ", cleaned)
     cleaned = re.sub(r"[\U00010000-\U0010FFFF]", "", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ，、")
