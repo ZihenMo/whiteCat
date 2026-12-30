@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -205,9 +204,9 @@ async def remove_track(track_id: int, request: Request) -> dict[str, Any]:
     await rt.repo.delete_track(track_id)
     # Remove cached audio file only if it lives under data/assets/cache or uploads
     if existing.get("audio_path"):
-        p = Path(existing["audio_path"])
+        p = rt.config.resolve_data_file(existing["audio_path"])
         try:
-            if p.exists() and rt.config.assets_dir in p.resolve().parents:
+            if p is not None and p.exists() and rt.config.assets_dir in p.resolve().parents:
                 p.unlink()
         except Exception:
             pass

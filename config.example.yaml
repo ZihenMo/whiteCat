@@ -83,11 +83,14 @@ voice_models:
   # Smart Turn v3.2 语义端点 ONNX 模型（约 8.7MB，纯 CPU）
   turn_model_path: "models/smart-turn-v3.2-cpu.onnx"
   asr_model_dir: "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-  # TTS 引擎选择:
-  #   "qwen3"    -> 阿里通义 Qwen3-TTS-12Hz-0.6B-CustomVoice 本地大模型语音（默认 Serena 温婉女声，纯离线零超时）
-  #   "cosyvoice"-> 可选本地克隆家长声线
-  #   "system"   -> 操作系统自带兜底语音
+  # TTS 引擎选择（兼容 macOS 与 Windows 双平台）:
+  #   "qwen3"     -> 本机进程内 Qwen3-TTS-12Hz-0.6B-CustomVoice（Windows CUDA Graphs 推荐）
+  #   "qwen3_api" -> 独立本地/局域网 Qwen3-TTS HTTP API（Mac 主服务 + Win PC 算力节点方案 B 推荐）
+  #   "cosyvoice" -> 可选本地克隆家长声线
+  #   "system"    -> 操作系统自带兜底语音
   tts_engine: "qwen3"
+  qwen3_tts_api_url: "http://127.0.0.1:50080"
+  qwen3_tts_api_key: ""
   qwen3_tts_repo_id: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
   qwen3_tts_model_dir: "models/Qwen3-TTS-12Hz-0.6B-CustomVoice"
   qwen3_tts_voice: "serena"

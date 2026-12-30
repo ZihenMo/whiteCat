@@ -74,7 +74,9 @@ class VoiceModelsConfig(BaseModel):
     vad_model_path: str = "models/silero_vad.onnx"
     turn_model_path: str = "models/smart-turn-v3.2-cpu.onnx"
     asr_model_dir: str = "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-    tts_engine: str = "qwen3"  # "qwen3" (Qwen3-TTS-12Hz-0.6B-CustomVoice local) | "cosyvoice" | "system"
+    tts_engine: str = "qwen3"  # "qwen3" (local in-process) | "qwen3_api" (local/LAN HTTP API) | "cosyvoice" | "system"
+    qwen3_tts_api_url: str = "http://127.0.0.1:50080"
+    qwen3_tts_api_key: str = ""
     qwen3_tts_repo_id: str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     qwen3_tts_model_dir: str = "models/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     qwen3_tts_voice: str = "serena"  # serena (温柔舒缓女声) | vivian | sohee | uncle_fu | dylan | eric
@@ -111,6 +113,51 @@ class AppConfig(BaseModel):
         if p.is_absolute():
             return p
         return (self.project_root / p).resolve()
+
+    def resolve_data_file(self, raw_path: str | Path | None) -> Path | None:
+        """Resolve a stored media/clip path across macOS <-> Windows migrations.
+
+        If the stored path exists directly, returns it as-is. Otherwise extracts the
+        relative subpath under 'data/' (or 'assets/' / 'recordings/') and resolves it
+        against this machine's `config.data_path` so copying `baimao.db` + `data/` works
+        without rewriting SQL rows.
+        """
+        if not raw_path:
+            return None
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            return None
+        direct = Path(raw_str)
+        if direct.exists():
+            return direct
+        if not direct.is_absolute():
+            rel_project = (self.project_root / direct).resolve()
+            if rel_project.exists():
+                return rel_project
+            rel_data = (self.data_path / direct).resolve()
+            if rel_data.exists():
+                return rel_data
+
+        # Normalize Windows/POSIX separators to locate portable subpath after /data/
+        norm = raw_str.replace("\\", "/")
+        lower = norm.lower()
+        for marker in ("/data/", "data/"):
+            idx = lower.rfind(marker)
+            if idx != -1:
+                sub = norm[idx + len(marker) :].lstrip("/")
+                if sub:
+                    candidate = (self.data_path / sub).resolve()
+                    if candidate.exists():
+                        return candidate
+        for anchor in ("assets/", "recordings/"):
+            idx = lower.rfind(anchor)
+            if idx != -1:
+                sub = norm[idx:].lstrip("/")
+                if sub:
+                    candidate = (self.data_path / sub).resolve()
+                    if candidate.exists():
+                        return candidate
+        return direct
 
     @property
     def data_path(self) -> Path:

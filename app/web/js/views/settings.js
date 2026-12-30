@@ -485,12 +485,18 @@ export async function renderSettingsView(container, ctx) {
           <div class="setting-field">
             <label for="adv-tts-engine">TTS 语音引擎</label>
             <select id="adv-tts-engine" data-saved-value="${escapeHtml(curTtsEngine)}">
-              <option value="qwen3" ${curTtsEngine === "qwen3" ? "selected" : ""}>Qwen3-TTS-0.6B 本地语音大模型（推荐）</option>
+              <option value="qwen3" ${curTtsEngine === "qwen3" ? "selected" : ""}>Qwen3-TTS-0.6B 本机进程内（Windows GPU）</option>
+              <option value="qwen3_api" ${curTtsEngine === "qwen3_api" ? "selected" : ""}>Qwen3-TTS 局域网/本地 API（Mac 推荐）</option>
               <option value="cosyvoice" ${curTtsEngine === "cosyvoice" ? "selected" : ""}>CosyVoice2 本地服务（克隆家长声线）</option>
               <option value="system" ${curTtsEngine === "system" ? "selected" : ""}>系统自带语音（兜底）</option>
             </select>
           </div>
-          <div class="setting-field" id="adv-qwen3-voice-field" style="${curTtsEngine === "qwen3" ? "" : "display:none;"}">
+          <div class="setting-field" id="adv-qwen3-api-field" style="${curTtsEngine === "qwen3_api" ? "" : "display:none;"}">
+            <label for="adv-qwen3-api-url">Qwen3-TTS API 地址</label>
+            <input type="url" id="adv-qwen3-api-url" value="${escapeHtml(cur.qwen3_tts_api_url || "http://127.0.0.1:50080")}" placeholder="例如：http://192.168.1.10:50080" />
+            <div class="field-hint">在 GPU 机器运行 python -m app.ai.tts.server --host 0.0.0.0 --port 50080</div>
+          </div>
+          <div class="setting-field" id="adv-qwen3-voice-field" style="${curTtsEngine === "qwen3" || curTtsEngine === "qwen3_api" ? "" : "display:none;"}">
             <label for="adv-qwen3-voice">Qwen3-TTS 音色</label>
             <div class="input-row">
               <select id="adv-qwen3-voice" data-saved-value="${escapeHtml(cur.qwen3_tts_voice || "serena")}">
@@ -526,12 +532,19 @@ export async function renderSettingsView(container, ctx) {
     bindAutoText(overlay.querySelector("#adv-llm-model"), "llm_model");
 
     const engineEl = overlay.querySelector("#adv-tts-engine");
+    const apiUrlEl = overlay.querySelector("#adv-qwen3-api-url");
+    const apiField = overlay.querySelector("#adv-qwen3-api-field");
     const voiceEl = overlay.querySelector("#adv-qwen3-voice");
     const voiceField = overlay.querySelector("#adv-qwen3-voice-field");
     bindAutoSelect(engineEl, "tts_engine");
+    bindAutoText(apiUrlEl, "qwen3_tts_api_url");
     if (engineEl) {
       engineEl.addEventListener("change", () => {
-        if (voiceField) voiceField.style.display = engineEl.value === "qwen3" ? "" : "none";
+        if (apiField) apiField.style.display = engineEl.value === "qwen3_api" ? "" : "none";
+        if (voiceField) {
+          voiceField.style.display =
+            engineEl.value === "qwen3" || engineEl.value === "qwen3_api" ? "" : "none";
+        }
       });
     }
     bindAutoSelect(voiceEl, "qwen3_tts_voice");

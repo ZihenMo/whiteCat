@@ -29,6 +29,8 @@ class TTSEngine(Protocol):
 def normalize_tts_engine_name(raw: str | None) -> str:
     """Normalize legacy TTS engine identifiers ('sherpa'/'kokoro'/'edge') to 'qwen3'."""
     val = (raw or "qwen3").strip().lower()
+    if val in ("qwen3_api", "qwen3-api", "remote_qwen3", "tts_api"):
+        return "qwen3_api"
     if val in ("qwen3", "qwen3_tts", "edge", "edge_tts", "sherpa", "kokoro", "matcha", ""):
         return "qwen3"
     if val in ("cosyvoice", "system"):
@@ -37,8 +39,13 @@ def normalize_tts_engine_name(raw: str | None) -> str:
 
 
 def create_tts_engine(config: AppConfig) -> TTSEngine:
-    """Instantiate configured local TTS engine (Qwen3-TTS-0.6B primary -> OS fallback if not downloaded)."""
+    """Instantiate configured TTS engine (in-process Qwen3, local/LAN Qwen3 API, CosyVoice, or OS fallback)."""
     choice = normalize_tts_engine_name(config.voice_models.tts_engine)
+
+    if choice == "qwen3_api":
+        from app.ai.tts.qwen3_api import Qwen3APITTSEngine
+
+        return Qwen3APITTSEngine(config)
 
     if choice == "cosyvoice":
         from app.ai.tts.cosyvoice import CosyVoiceTTSEngine

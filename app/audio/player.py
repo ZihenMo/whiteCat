@@ -888,9 +888,10 @@ class AudioPlayer:
                 await self._emit_state()
 
                 listened_sec = 0.0
-                if mode == "audio" and track.get("audio_path") and Path(track["audio_path"]).exists():
+                resolved_audio = self.config.resolve_data_file(track.get("audio_path"))
+                if mode == "audio" and resolved_audio is not None and resolved_audio.exists():
                     listened_sec = await self._play_audio_file(
-                        Path(track["audio_path"]), start_position_sec=item_resume
+                        resolved_audio, start_position_sec=item_resume
                     )
                 elif self.on_recite_track and (track.get("lyrics_text") or track.get("title")):
                     mode = "tts_recite"
@@ -939,9 +940,9 @@ class AudioPlayer:
                 self.snapshot.position_sec = 0.0
                 await self._emit_state()
 
-    @staticmethod
-    def _resolve_mode(track: dict[str, Any], prefer_mode: str) -> str:
-        has_audio = bool(track.get("audio_path")) and Path(str(track["audio_path"])).exists()
+    def _resolve_mode(self, track: dict[str, Any], prefer_mode: str) -> str:
+        resolved = self.config.resolve_data_file(track.get("audio_path"))
+        has_audio = resolved is not None and resolved.exists()
         if prefer_mode in ("tts", "tts_recite"):
             return "tts_recite"
         if prefer_mode == "audio" and has_audio:

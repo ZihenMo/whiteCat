@@ -7,7 +7,7 @@ import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLe
 import { renderLibraryView } from "/static/js/views/library.js?v=20261229d";
 import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
 import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";
-import { renderSettingsView } from "/static/js/views/settings.js?v=20261229e";
+import { renderSettingsView } from "/static/js/views/settings.js?v=20261230a";
 
 export const store = {
   tab: "home",

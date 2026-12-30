@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -46,8 +45,8 @@ async def stream_moment_audio(moment_id: int, request: Request) -> FileResponse:
     moment = await rt.repo.get_moment(moment_id)
     if not moment or not moment.get("audio_clip_path"):
         raise HTTPException(status_code=404, detail="未找到对应原声录音")
-    clip_path = Path(moment["audio_clip_path"])
-    if not clip_path.exists():
+    clip_path = rt.config.resolve_data_file(moment["audio_clip_path"])
+    if clip_path is None or not clip_path.exists():
         raise HTTPException(status_code=404, detail="录音文件不存在")
     return FileResponse(str(clip_path), media_type="audio/wav", filename=clip_path.name)
 
@@ -98,9 +97,9 @@ async def delete_moment(moment_id: int, request: Request) -> dict[str, Any]:
     if not deleted:
         raise HTTPException(status_code=404, detail="记录不存在")
     if deleted.get("audio_clip_path"):
-        p = Path(deleted["audio_clip_path"])
+        p = rt.config.resolve_data_file(deleted["audio_clip_path"])
         try:
-            if p.exists() and rt.config.recordings_dir in p.resolve().parents:
+            if p is not None and p.exists() and rt.config.recordings_dir in p.resolve().parents:
                 p.unlink()
         except Exception:
             pass

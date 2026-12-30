@@ -145,6 +145,7 @@ class AppRuntime:
             "llm_timeout_sec",
             "tts_engine",
             "qwen3_tts_voice",
+            "qwen3_tts_api_url",
             "enable_bilibili_search",
         }
         cleaned = {k: v for k, v in patch.items() if k in valid_keys}
@@ -212,8 +213,13 @@ class AppRuntime:
             self.config.voice_models.qwen3_tts_voice = voice
             if self._qwen3_tts_cache is not None and hasattr(self._qwen3_tts_cache, "set_speaker"):
                 self._qwen3_tts_cache.set_speaker(voice)
-            elif self.tts.name == "qwen3_tts" and hasattr(self.tts, "set_speaker"):
+            if self.tts.name in ("qwen3_tts", "qwen3_api") and hasattr(self.tts, "set_speaker"):
                 self.tts.set_speaker(voice)
+        if "qwen3_tts_api_url" in cleaned:
+            url = str(cleaned["qwen3_tts_api_url"]).strip() or "http://127.0.0.1:50080"
+            self.config.voice_models.qwen3_tts_api_url = url
+            if self.tts.name == "qwen3_api" and hasattr(self.tts, "refresh_config"):
+                self.tts.refresh_config()
 
         new_engine = normalize_tts_engine_name(self.config.voice_models.tts_engine)
         self.config.voice_models.tts_engine = new_engine
@@ -258,6 +264,7 @@ class AppRuntime:
             "llm_timeout_sec": self.config.llm.timeout_sec,
             "tts_engine": normalize_tts_engine_name(self.config.voice_models.tts_engine),
             "qwen3_tts_voice": self.config.voice_models.qwen3_tts_voice,
+            "qwen3_tts_api_url": self.config.voice_models.qwen3_tts_api_url,
             "active_tts_engine": self.tts.name,
             "active_tts_detail": self.tts.detail,
             "enable_bilibili_search": self.config.media.enable_bilibili_search,

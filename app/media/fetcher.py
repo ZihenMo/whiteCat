@@ -377,7 +377,8 @@ class BilibiliFetcher:
             raise ValueError("URL cannot be empty")
 
         existing = await self.repo.find_track_by_source_url(clean_url)
-        if existing and existing.get("audio_path") and Path(existing["audio_path"]).exists():
+        existing_audio = self.config.resolve_data_file(existing.get("audio_path")) if existing else None
+        if existing and existing_audio is not None and existing_audio.exists():
             if add_to_weekly:
                 await self.repo.toggle_weekly_track(existing["id"], True)
             refreshed = await self.repo.get_track(existing["id"])
