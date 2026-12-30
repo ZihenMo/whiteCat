@@ -192,6 +192,8 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
    - Mac 主服务配置 `tts_engine: "qwen3_api"` 与局域网 `llm.base_url`（全部 `trust_env=False` 绕过代理），并通过 `config.resolve_data_file(...)` 自动兼容 Windows ↔ macOS 迁移后的数据库路径。
 3. **音乐搜索防 412 与跨平台兜底**（`app/media/fetcher.py`）
    - B 站检索前自动拉取 `api.bilibili.com/x/frontend/finger/spi` 访客 `buvid3/buvid4` Cookie 防 `412`；B 站与 `bilisearch` 均失败时自动切 `yt-dlp ytsearch`（YouTube）检索，统一经儿童关键词过滤与 `ffmpeg loudnorm` 缓存到本地。
+4. **古诗专属自适应平缓语速**（`app/ai/tts/qwen3_tts.py`、`app/audio/state_machine.py`）
+   - 仅对 `poetic=True` 的古诗朗诵生效（自然对话完全不启用）：80 字以内古诗整首单次连续合成，合成后按实测字速（目标约 `1.90 字/秒`）在 `[0.76, 1.0]` 安全区间用保音高 `ffmpeg atempo` 对齐，已舒缓的诗保持原声不变，偏快的诗自动拉齐且不变调。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

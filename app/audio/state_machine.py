@@ -359,7 +359,7 @@ class InteractionStateMachine:
         cache_dir = self.config.cache_dir / "tts_poems"
         cache_dir.mkdir(parents=True, exist_ok=True)
         voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
-        sig_src = f"v5_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
+        sig_src = f"v6_qwen3|{self.tts.name}|{voice_key}|{poem_speed}|{verse_text}|{outro_text}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 

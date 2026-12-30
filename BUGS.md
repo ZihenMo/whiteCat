@@ -4,6 +4,7 @@
 
 | 日期 | 现象 | 简要原由 | 修复方案 | 提交 |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | 不同古诗语速差异大（《春晓》平缓约 1.86 字/秒，《咏鹅》偏快约 2.43 字/秒） | Qwen3-TTS-0.6B 采样语速受文本节奏影响，旧逻辑对所有古诗固定乘 `0.92`，快的诗依然偏快 | 新增仅限 `poetic=True` 古诗的自适应语速对齐 `compute_poetic_atempo_ratio`（目标 1.90 字/秒，`atempo` 安全限幅 `0.76~1.0`），自然对话完全不启用（`app/ai/tts/qwen3_tts.py`） | 见下一次提交 |
 | 2026-12-30 | 古诗朗诵前两句慢、后两句突然变快 | `_split_poem_couplets` 将四句古诗拆成两次独立 Qwen3-TTS 请求，自回归模型缺少上下文衔接导致后半段重新采样语速 | 80 字以内古诗改为单次连续合成，保持整首统一慢读节奏，缓存版本升至 `v5_qwen3`（`app/audio/state_machine.py`） | `6e5b096` |
 | 2026-12-30 | 《咏鹅》的“鹅，鹅，鹅”被念成“呃，呃，呃”且出现串音 | 单字被逗号隔开时 Qwen3-TTS 容易丢掉二声声调上下文，且坏音频被缓存到 `tts_poems/` 反复复用 | `sanitize_tts_text` 自动将三连单字逗号叠词合并为连续叠词（如 `鹅，鹅，鹅` → `鹅鹅鹅`），界面仍保留原文，并清理旧缓存（`app/ai/tts/qwen3_tts.py`） | `bc4c565` |
 | 2026-12-29 | 搜背景音乐（如“温馨钢琴曲”）报 B 站 `412 Precondition Failed` 失败 | 无访客指纹 Cookie 与浏览器 `Origin/Referer` 触发 B 站搜索反爬，且旧兜底仍走 B 站 | 搜索前请求 `api.bilibili.com/x/frontend/finger/spi` 获取免登录 `buvid3/buvid4` 并补齐浏览器头；B 站失败后自动切 `yt-dlp ytsearch`（YouTube）兜底（`app/media/fetcher.py`） | `989a70b` |

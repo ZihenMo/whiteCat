@@ -68,6 +68,27 @@ def sanitize_tts_text(text: str) -> str:
     return cleaned
 
 
+def compute_poetic_atempo_ratio(
+    text: str,
+    duration_sec: float,
+    *,
+    target_chars_per_sec: float = 1.90,
+    min_tempo: float = 0.76,
+) -> float:
+    """Compute pitch-safe WSOLA atempo ratio for poetic recitation ONLY (never used for chat).
+
+    Already-calm poems (<= ~2.0 chars/sec, e.g. 春晓) return 1.0 (untouched).
+    Faster poems (e.g. 咏鹅 at 2.4+ chars/sec) are gently slowed into [min_tempo, 1.0].
+    """
+    han_count = sum(1 for ch in (text or "") if "\u4e00" <= ch <= "\u9fff")
+    if han_count < 6 or duration_sec <= 0.5:
+        return 1.0
+    actual_rate = han_count / duration_sec
+    if actual_rate <= target_chars_per_sec * 1.05:
+        return 1.0
+    return max(min_tempo, min(1.0, round(target_chars_per_sec / actual_rate, 3)))
+
+
 class Qwen3TTSEngine:
     """Runs local Qwen3-TTS-12Hz-0.6B-CustomVoice in-process (CUDA bfloat16 SDPA / CPU fallback)."""
 
@@ -479,8 +500,17 @@ class Qwen3TTSEngine:
             if not pieces:
                 return np.zeros(0, dtype=np.float32), sr
             full = np.concatenate(pieces)
-            if poetic and self.config.voice_models.poem_speed_ratio < 0.96:
-                full = self._atempo_stretch(full, sr, float(self.config.voice_models.poem_speed_ratio))
+            if poetic:
+                raw_dur = full.size / float(sr)
+                tempo = compute_poetic_atempo_ratio(cleaned, raw_dur)
+                if tempo < 0.98:
+                    logger.info(
+                        "[TTS-POEM] adaptive atempo=%.3f (raw_dur=%.2fs, text_len=%d)",
+                        tempo,
+                        raw_dur,
+                        len(cleaned),
+                    )
+                    full = self._atempo_stretch(full, sr, tempo)
             elif speed is not None and abs(float(speed) - 1.0) >= 0.05:
                 full = self._atempo_stretch(full, sr, float(speed))
             return apply_cosine_fades(full, sr, fade_in_ms=25.0, fade_out_ms=240.0), sr
