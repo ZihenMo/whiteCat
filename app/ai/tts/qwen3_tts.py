@@ -55,6 +55,57 @@ _REPLACE_PUNCT_MAP = str.maketrans(
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"([。！？；\n]+)")
 
+# Qwen3-TTS 12Hz codec needs ~2.6-3.5 tokens per Chinese character; keep a ~2x safety margin so a
+# missed EOS token cannot run away into repeating or language-drifted audio.
+_TTS_TOKENS_PER_CHAR = 6
+_TTS_MAX_NEW_TOKENS_SYNTH = 1024
+_TTS_MAX_NEW_TOKENS_STREAM = 1536
+_TTS_REPETITION_PENALTY = 1.1
+
+
+def estimate_max_new_tokens(text: str, *, cap: int = _TTS_MAX_NEW_TOKENS_SYNTH) -> int:
+    """Bound codec generation tokens to a plausible speech length for the given text."""
+    return max(48, min(cap, len(text or "") * _TTS_TOKENS_PER_CHAR + 16))
+
+
+def max_audio_seconds_for_text(text: str, *, poetic: bool = False) -> float:
+    """Plausible upper bound of speech duration (guards runaway codec loops / language drift)."""
+    chars = len(text or "")
+    if poetic:
+        return max(6.0, chars / 1.1 + 4.0)
+    return max(4.0, chars / 2.2 + 3.0)
+
+
+def trim_runaway_audio(pcm: np.ndarray, sr: int, text: str, *, poetic: bool = False) -> np.ndarray:
+    """Cut audio that far exceeds plausible speech duration for text, with a short fade-out."""
+    if pcm.size == 0 or sr <= 0:
+        return pcm
+    limit = max_audio_seconds_for_text(text, poetic=poetic)
+    max_samples = int(limit * sr)
+    if pcm.size <= max_samples:
+        return pcm
+    logger.warning(
+        "[TTS-GUARD] truncated runaway audio: %.1fs > %.1fs (text_len=%d, poetic=%s)",
+        pcm.size / float(sr),
+        limit,
+        len(text or ""),
+        poetic,
+    )
+    trimmed = pcm[:max_samples].copy()
+    return apply_cosine_fades(trimmed, sr, fade_in_ms=0.0, fade_out_ms=200.0)
+
+
+def _signature_accepts(fn: Any, param: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except Exception:
+        return False
+    if param in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
 
 def sanitize_tts_text(text: str) -> str:
     """Clean markdown, emojis, and brackets while preserving natural Chinese punctuation for Qwen3-TTS prosody."""
@@ -100,6 +151,8 @@ class Qwen3TTSEngine:
         self._device: str = "cpu"
         self._supported_speakers: dict[str, str] = {}
         self._supports_instruct: bool = True
+        self._supports_repetition_penalty: bool = False
+        self._supports_stream_repetition_penalty: bool = False
         self._infer_lock = threading.Lock()
         self._cancel_seq: int = 0
         self.speaker = (config.voice_models.qwen3_tts_voice or "serena").strip()
@@ -109,15 +162,16 @@ class Qwen3TTSEngine:
 
     def _resolve_speaker_name(self, requested: str) -> str:
         key = (requested or "serena").strip()
-        if not self._supported_speakers:
+        supported = getattr(self, "_supported_speakers", {})
+        if not supported:
             return key
         low = key.lower()
-        if low in self._supported_speakers:
-            return self._supported_speakers[low]
+        if low in supported:
+            return supported[low]
         # Fallback to Serena or first available speaker
-        if "serena" in self._supported_speakers:
-            return self._supported_speakers["serena"]
-        return next(iter(self._supported_speakers.values()))
+        if "serena" in supported:
+            return supported["serena"]
+        return next(iter(supported.values()))
 
     def cancel_pending(self) -> None:
         """Abort any queued or in-flight GPU token generation immediately (<25ms)."""
@@ -239,6 +293,13 @@ class Qwen3TTSEngine:
             self._supports_instruct = "instruct" in sig.parameters
         except Exception:
             self._supports_instruct = True
+        self._supports_repetition_penalty = _signature_accepts(
+            getattr(self._model, "generate_custom_voice", None), "repetition_penalty"
+        )
+        self._supports_stream_repetition_penalty = _signature_accepts(
+            getattr(self._model, "generate_custom_voice_streaming", None),
+            "repetition_penalty",
+        )
 
         self.speaker = self._resolve_speaker_name(self.speaker)
         self.is_ready = True
@@ -337,6 +398,7 @@ class Qwen3TTSEngine:
         *,
         speed: float | None = None,
         poetic: bool = False,
+        speaker: str | None = None,
     ) -> Iterator[tuple[np.ndarray, int]]:
         """Yield PCM chunks from a single Qwen3-TTS generation so prosody and loudness stay consistent."""
         cleaned = sanitize_tts_text(text)
@@ -344,18 +406,25 @@ class Qwen3TTSEngine:
             return
 
         my_seq = self._cancel_seq
-        max_new_tokens = max(64, min(2048, len(cleaned) * 16))
+        resolved_speaker = self._resolve_speaker_name(speaker) if speaker else self.speaker
+        gen_kwargs: dict[str, Any] = {
+            "text": cleaned,
+            "language": "Chinese",
+            "speaker": resolved_speaker,
+            "max_new_tokens": estimate_max_new_tokens(
+                cleaned, cap=_TTS_MAX_NEW_TOKENS_STREAM
+            ),
+        }
+        if getattr(self, "_supports_stream_repetition_penalty", False):
+            gen_kwargs["repetition_penalty"] = _TTS_REPETITION_PENALTY
 
         with self._infer_lock:
             if my_seq != self._cancel_seq:
                 return
-            stream = self._model.generate_custom_voice_streaming(
-                text=cleaned,
-                language="Chinese",
-                speaker=self.speaker,
-                max_new_tokens=max_new_tokens,
-            )
+            stream = self._model.generate_custom_voice_streaming(**gen_kwargs)
             first = True
+            played_sec = 0.0
+            max_sec = max_audio_seconds_for_text(cleaned, poetic=poetic)
             try:
                 for audio, sr, timing in stream:
                     if my_seq != self._cancel_seq:
@@ -365,15 +434,34 @@ class Qwen3TTSEngine:
                     samples = np.asarray(audio, dtype=np.float32).squeeze()
                     if samples.ndim == 0 or samples.size == 0:
                         continue
+                    sr_int = int(sr)
+                    chunk_sec = samples.size / float(max(1, sr_int))
+                    if played_sec + chunk_sec > max_sec:
+                        keep = max(0, int((max_sec - played_sec) * sr_int))
+                        if keep > 0:
+                            trimmed = apply_cosine_fades(
+                                samples[:keep],
+                                sr_int,
+                                fade_in_ms=25.0 if first else 0.0,
+                                fade_out_ms=160.0,
+                            )
+                            yield trimmed, sr_int
+                        logger.warning(
+                            "[TTS-GUARD] stream truncated at %.1fs (text_len=%d)",
+                            max_sec,
+                            len(cleaned),
+                        )
+                        break
+                    played_sec += chunk_sec
                     is_final = bool(timing.get("is_final")) if isinstance(timing, dict) else False
                     yield (
                         apply_cosine_fades(
                             samples,
-                            int(sr),
+                            sr_int,
                             fade_in_ms=25.0 if first else 0.0,
                             fade_out_ms=240.0 if is_final else 0.0,
                         ),
-                        int(sr),
+                        sr_int,
                     )
                     first = False
             except Exception as exc:
@@ -399,6 +487,7 @@ class Qwen3TTSEngine:
         *,
         speed: float | None = None,
         poetic: bool = False,
+        speaker: str | None = None,
     ) -> tuple[np.ndarray, int]:
         if not self._model or not text.strip():
             return np.zeros(0, dtype=np.float32), 24000
@@ -413,6 +502,7 @@ class Qwen3TTSEngine:
             if poetic
             else self.config.voice_models.qwen3_chat_instruct
         ).strip()
+        resolved_speaker = self._resolve_speaker_name(speaker) if speaker else self.speaker
 
         my_seq = self._cancel_seq
 
@@ -446,9 +536,13 @@ class Qwen3TTSEngine:
                     kwargs: dict[str, Any] = {
                         "text": chunk_text,
                         "language": "Chinese",
-                        "speaker": self.speaker,
-                        "max_new_tokens": max(64, min(1024, len(chunk_text) * 16)),
+                        "speaker": resolved_speaker,
+                        "max_new_tokens": estimate_max_new_tokens(
+                            chunk_text, cap=_TTS_MAX_NEW_TOKENS_SYNTH
+                        ),
                     }
+                    if getattr(self, "_supports_repetition_penalty", False):
+                        kwargs["repetition_penalty"] = _TTS_REPETITION_PENALTY
                     if instruct and self._supports_instruct:
                         kwargs["instruct"] = instruct
                     if stop_criteria is not None and "cuda-graphs" not in self._device:
@@ -499,7 +593,7 @@ class Qwen3TTSEngine:
 
             if not pieces:
                 return np.zeros(0, dtype=np.float32), sr
-            full = np.concatenate(pieces)
+            full = trim_runaway_audio(np.concatenate(pieces), sr, cleaned, poetic=poetic)
             if poetic:
                 raw_dur = full.size / float(sr)
                 target_cps = (

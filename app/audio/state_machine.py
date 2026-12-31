@@ -128,6 +128,7 @@ class InteractionStateMachine:
         self._gate = PriorityTurnGate()
         self._active_turn_task: asyncio.Task[Any] | None = None
         self._active_turn_has_tool_calls: bool = False
+        self._active_turn_reply_text: str | None = None
         self._pending_entries: list[dict[str, Any]] = []
         self._pending_seq: int = 0
         ttl = float(getattr(config.audio, "working_memory_ttl_sec", 900))
@@ -414,6 +415,8 @@ class InteractionStateMachine:
         clean = strip_thinking_tags(text).strip()
         if not clean:
             return 0.0
+        if self._active_turn_reply_text is not None:
+            self._active_turn_reply_text = clean
         if stop_existing_media:
             await self.player.interrupt()
         else:
@@ -1266,9 +1269,31 @@ class InteractionStateMachine:
 
         extra_context_hint = ""
         if fast is not None:
-            res = await self._execute_fast_action(
-                fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
-            )
+            self._active_turn_reply_text = ""
+            try:
+                res = await self._execute_fast_action(
+                    fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
+                )
+            except asyncio.CancelledError:
+                reply_text = str(self._active_turn_reply_text or fast.params.get("reply") or "")
+                if reply_text:
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    try:
+                        await self.repo.log_dialogue(
+                            source=f"{source}:{speaker.kind}",
+                            speaker_kind=speaker.kind,
+                            transcript=transcript,
+                            route=f"fast:{fast.kind}",
+                            reply_text=reply_text,
+                            latency_ms=latency_ms,
+                            meta={"action": fast.kind, "interrupted": True},
+                        )
+                        self.memory.remember_turn(transcript, reply_text, source=source)
+                    except Exception:
+                        logger.exception("Failed to persist interrupted fast turn")
+                raise
+            finally:
+                self._active_turn_reply_text = None
             if res.get("handoff_to_llm"):
                 extra_context_hint = str(res.get("context_hint") or "")
             else:
@@ -1422,21 +1447,15 @@ class InteractionStateMachine:
             for c in llm_resp.tool_calls
         )
         final_reply_text = llm_resp.reply_text
-        if playback_started:
-            # Tool already started playback; ensure state is PLAYING_MEDIA (never stuck in THINKING!)
-            if self.state != "PLAYING_MEDIA":
-                await self._set_state("PLAYING_MEDIA")
+        if playback_started and llm_resp.used_fallback:
             # Do not pollute dialogue history with fallback text when playback already succeeded
-            if llm_resp.used_fallback:
-                played_title = ""
-                for c in reversed(llm_resp.tool_calls):
-                    if isinstance(c.result, dict) and c.result.get("title"):
-                        played_title = str(c.result["title"])
-                        break
-                final_reply_text = f"已为你播放《{played_title}》。" if played_title else ""
-        elif final_reply_text:
-            await self.speak(final_reply_text)
-        else:
+            played_title = ""
+            for c in reversed(llm_resp.tool_calls):
+                if isinstance(c.result, dict) and c.result.get("title"):
+                    played_title = str(c.result["title"])
+                    break
+            final_reply_text = f"已为你播放《{played_title}》。" if played_title else ""
+        if not playback_started and not final_reply_text:
             failed_tool = next(
                 (
                     c
@@ -1451,14 +1470,9 @@ class InteractionStateMachine:
                     failed_tool.arguments,
                     failed_tool.result or {},
                 )
-                await self.speak(final_reply_text)
-            elif self.state == "THINKING":
-                await self._set_state(
-                    "PLAYING_MEDIA"
-                    if self.player.snapshot.status in ("playing", "paused")
-                    else "IDLE"
-                )
 
+        # Persist dialogue and working memory before any playback/speech await so a barge-in
+        # or interruption during TTS never drops the turn from short-term conversation history.
         await self.repo.log_dialogue(
             source=f"{source}:{speaker.kind}",
             speaker_kind=speaker.kind,
@@ -1477,6 +1491,20 @@ class InteractionStateMachine:
             },
         )
         self.memory.remember_turn(transcript, final_reply_text, source=source)
+
+        if playback_started:
+            # Tool already started playback; ensure state is PLAYING_MEDIA (never stuck in THINKING!)
+            if self.state != "PLAYING_MEDIA":
+                await self._set_state("PLAYING_MEDIA")
+        elif final_reply_text:
+            await self.speak(final_reply_text)
+        elif self.state == "THINKING":
+            await self._set_state(
+                "PLAYING_MEDIA"
+                if self.player.snapshot.status in ("playing", "paused")
+                else "IDLE"
+            )
+
         tool_results = [
             {"tool": c.name, "arguments": c.arguments, "result": c.result}
             for c in llm_resp.tool_calls

@@ -118,6 +118,56 @@ def test_tts_api_server_health_synthesize_stream_cancel_and_auth():
         assert engine.cancelled == 1
 
 
+class _PerRequestVoiceQwen3Engine(_FakeQwen3Engine):
+    """Engine accepting per-request speaker so concurrent streams never race a global speaker."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_speaker_calls = 0
+
+    def set_speaker(self, voice: str) -> None:
+        self.set_speaker_calls += 1
+        super().set_speaker(voice)
+
+    def stream_synthesize(
+        self, text: str, *, speed: float | None = None, poetic: bool = False, speaker: str | None = None
+    ):
+        self.last_request = {"text": text, "voice": speaker, "speed": speed, "poetic": poetic}
+        yield np.full(1200, 0.25, dtype=np.float32), 24000
+
+    async def synthesize(
+        self, text: str, *, speed: float | None = None, poetic: bool = False, speaker: str | None = None
+    ):
+        self.last_request = {"text": text, "voice": speaker, "speed": speed, "poetic": poetic}
+        return np.full(2400, 0.2, dtype=np.float32), 24000
+
+
+def test_tts_api_server_passes_voice_per_request_without_mutating_global_speaker():
+    cfg = AppConfig()
+    engine = _PerRequestVoiceQwen3Engine()
+    app = create_tts_api_app(cfg, engine=engine)
+
+    with TestClient(app) as client:
+        stream = client.post("/v1/tts/stream", json={"text": "你好呀", "voice": "sohee"})
+        assert stream.status_code == 200
+        assert engine.last_request == {
+            "text": "你好呀",
+            "voice": "sohee",
+            "speed": None,
+            "poetic": False,
+        }
+        synth = client.post("/v1/tts/synthesize", json={"text": "你好呀", "voice": "serena"})
+        assert synth.status_code == 200
+        assert engine.last_request == {
+            "text": "你好呀",
+            "voice": "serena",
+            "speed": None,
+            "poetic": False,
+        }
+        assert engine.speaker == "Serena"
+        assert engine.set_speaker_calls == 0
+
+
 @pytest.mark.asyncio
 async def test_scan_local_assets_does_not_duplicate_migrated_windows_cache_files(tmp_path: Path):
     """Prevents Mac scan_local_assets() from duplicating Windows-cached tracks with _hash suffixes."""

@@ -276,6 +276,51 @@ def test_adult_selection_followup_not_misclassified_as_toddler():
 
 
 @pytest.mark.asyncio
+async def test_interrupted_llm_turn_still_persists_dialogue_and_memory(tmp_path: Path, monkeypatch):
+    """Barge-in during TTS must not drop the LLM turn from dialogue history or working memory."""
+    async def _handler(text: str, **kwargs: Any) -> LLMResponse:
+        return LLMResponse(reply_text="周传雄的《青花》这就给你放。", model_id="test-model")
+
+    cfg, repo, player, _, sm = await _make_sm(tmp_path, _ScriptedLLM(_handler))
+
+    async def _cancel_pcm(*args: Any, **kwargs: Any):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(player, "play_tts_pcm", _cancel_pcm)
+    with pytest.raises(asyncio.CancelledError):
+        await sm.handle_text_command("播放周传雄的青花。")
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["transcript"] == "播放周传雄的青花。"
+    assert logs[0]["reply_text"] == "周传雄的《青花》这就给你放。"
+    assert logs[0]["route"] == "llm"
+    assert any("青花" in t["transcript"] for t in sm.memory.recent_turns)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_fast_turn_still_persists_dialogue_and_memory(tmp_path: Path, monkeypatch):
+    """Cancelling a fast-path reply mid-speech must still persist transcript and reply."""
+    cfg, repo, player, _, sm = await _make_sm(tmp_path, _ScriptedLLM(_unexpected_llm))
+
+    async def _cancel_pcm(*args: Any, **kwargs: Any):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(player, "play_tts_pcm", _cancel_pcm)
+    with pytest.raises(asyncio.CancelledError):
+        await sm.handle_text_command("今天星期几")
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["route"] == "fast:datetime"
+    assert logs[0]["transcript"] == "今天星期几"
+    assert "星期" in logs[0]["reply_text"]
+    assert any(t["transcript"] == "今天星期几" for t in sm.memory.recent_turns)
+
+
+async def _unexpected_llm(text: str, **kwargs: Any) -> LLMResponse:
+    raise AssertionError(f"LLM should not be called: {text}")
+
+
+@pytest.mark.asyncio
 async def test_room_dialogue_history_not_wiped_by_speaker_kind_flip(tmp_path: Path):
     """Even if speaker_kind changes between turns, LLM must still receive recent room history."""
     seen_histories: list[list[dict[str, Any]]] = []

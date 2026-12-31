@@ -7,6 +7,7 @@ Run on the GPU host (e.g. Windows PC with RTX 4080 Super):
 from __future__ import annotations
 
 import argparse
+import inspect
 import io
 import logging
 import wave
@@ -30,6 +31,19 @@ class TTSRequest(BaseModel):
     voice: str | None = None
     speed: float | None = None
     poetic: bool = False
+
+
+def _accepts_speaker(fn: Any) -> bool:
+    """True when the engine method can receive a per-request speaker without mutating global state."""
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except Exception:
+        return False
+    if "speaker" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def _pcm_to_wav_bytes(pcm: np.ndarray, sample_rate: int) -> bytes:
@@ -96,9 +110,15 @@ def create_tts_api_app(
         _check_auth(authorization)
         if not getattr(tts_engine, "is_ready", False):
             raise HTTPException(status_code=503, detail=f"TTS engine not ready: {tts_engine.detail}")
-        if req.voice and hasattr(tts_engine, "set_speaker"):
-            tts_engine.set_speaker(req.voice)
-        pcm, sr = await tts_engine.synthesize(req.text, speed=req.speed, poetic=req.poetic)
+        voice = (req.voice or "").strip() or None
+        if voice and hasattr(tts_engine, "set_speaker") and not _accepts_speaker(tts_engine.synthesize):
+            # Legacy engines only expose a global speaker; per-request engines receive speaker directly.
+            tts_engine.set_speaker(voice)
+            voice = None
+        kwargs: dict[str, Any] = {"speed": req.speed, "poetic": req.poetic}
+        if voice and _accepts_speaker(tts_engine.synthesize):
+            kwargs["speaker"] = voice
+        pcm, sr = await tts_engine.synthesize(req.text, **kwargs)
         wav_bytes = _pcm_to_wav_bytes(pcm, sr)
         return Response(
             content=wav_bytes,
@@ -114,14 +134,21 @@ def create_tts_api_app(
         _check_auth(authorization)
         if not getattr(tts_engine, "is_ready", False):
             raise HTTPException(status_code=503, detail=f"TTS engine not ready: {tts_engine.detail}")
-        if req.voice and hasattr(tts_engine, "set_speaker"):
-            tts_engine.set_speaker(req.voice)
 
         can_stream_fn = getattr(tts_engine, "can_stream", None)
         stream_fn = getattr(tts_engine, "stream_synthesize", None)
         if callable(stream_fn) and (not callable(can_stream_fn) or can_stream_fn(poetic=req.poetic, speed=req.speed)):
+            voice = (req.voice or "").strip() or None
+            if voice and hasattr(tts_engine, "set_speaker") and not _accepts_speaker(stream_fn):
+                # Legacy engines only expose a global speaker; per-request engines receive speaker directly.
+                tts_engine.set_speaker(voice)
+                voice = None
+            stream_kwargs: dict[str, Any] = {"speed": req.speed, "poetic": req.poetic}
+            if voice and _accepts_speaker(stream_fn):
+                stream_kwargs["speaker"] = voice
+
             def _iter_pcm16() -> Iterator[bytes]:
-                for chunk_pcm, _chunk_sr in stream_fn(req.text, speed=req.speed, poetic=req.poetic):
+                for chunk_pcm, _chunk_sr in stream_fn(req.text, **stream_kwargs):
                     arr = np.asarray(chunk_pcm, dtype=np.float32)
                     if arr.ndim > 1:
                         arr = arr.mean(axis=1)
@@ -139,7 +166,14 @@ def create_tts_api_app(
                 },
             )
 
-        pcm, sr = await tts_engine.synthesize(req.text, speed=req.speed, poetic=req.poetic)
+        voice = (req.voice or "").strip() or None
+        if voice and hasattr(tts_engine, "set_speaker") and not _accepts_speaker(tts_engine.synthesize):
+            tts_engine.set_speaker(voice)
+            voice = None
+        kwargs: dict[str, Any] = {"speed": req.speed, "poetic": req.poetic}
+        if voice and _accepts_speaker(tts_engine.synthesize):
+            kwargs["speaker"] = voice
+        pcm, sr = await tts_engine.synthesize(req.text, **kwargs)
         arr = np.asarray(pcm, dtype=np.float32)
         if arr.ndim > 1:
             arr = arr.mean(axis=1)

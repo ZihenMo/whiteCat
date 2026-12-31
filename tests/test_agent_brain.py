@@ -14,7 +14,7 @@ import pytest
 
 from app.ai.agent_tools import fetch_weather, parse_bing_results, parse_ddg_results, web_search
 from app.ai.fast_router import route_fast_path
-from app.ai.llm import LLMResponse, LMStudioClient, ToolInvocation
+from app.ai.llm import LLM_TOOLS_SCHEMA, LLMResponse, LMStudioClient, ToolInvocation
 from app.ai.time_context import (
     format_date_reference,
     format_date_reply,
@@ -230,6 +230,23 @@ async def test_tool_exception_is_fed_back_and_round_cap_forces_text_answer():
     resp3 = await client3.chat_with_tools("今天天气", tool_executor=ok_exec)
     assert resp3.used_fallback is True
     assert "暂时没查到" in resp3.reply_text
+
+
+def test_llm_prompt_and_play_track_schema_require_explicit_artist_song_execution():
+    cfg = AppConfig()
+    client = LMStudioClient(cfg)
+    prompt = client._build_system_prompt()
+    assert "青花" in prompt and "青花瓷" in prompt
+    assert "不要用相似歌曲/歌手替换" in prompt
+    assert "不要过早或反复反问确认" in prompt
+
+    play_schema = next(
+        tool["function"] for tool in LLM_TOOLS_SCHEMA if tool["function"]["name"] == "play_track"
+    )
+    desc = play_schema["description"]
+    assert "青花" in desc and "青花瓷" in desc
+    assert "直接调用本工具" in desc
+    assert "不要过早或反复反问确认" in desc
 
 
 @pytest.mark.asyncio

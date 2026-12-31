@@ -209,6 +209,10 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
    - 本地模糊匹配识别「歌手的歌名」结构（如“五月天的温柔”），拒绝仅命中歌手名的错曲截胡；
    - 在线候选默认对 Live/现场/翻唱降权、官方原唱加权，并支持 `exclude_urls` 跳过已否决版本；
    - 新增 `manage_track` 工具（`switch_version` / `rename` / `delete`），每轮对话自动注入当前/最近播放曲目上下文，支持语音直接纠正歌名、删错曲或拉黑旧链接换播下一候选版本。
+9. **点歌指令强约束、打断轮次记忆兜底与 TTS 语种漂移防护**（`app/ai/llm.py`、`app/audio/state_machine.py`、`app/ai/tts/qwen3_tts.py`、`app/ai/tts/server.py`）
+   - 系统提示词与 `play_track` 工具描述要求：用户同时给出歌手名和歌名（即使有同音错字）直接调用工具并按 `query=歌名, author=歌手` 分开填写，不要用相似歌曲/歌手替换，也不要过早或反复反问确认；用户纠正后按新信息直接重查；
+   - LLM 轮次在 `speak()` 之前完成 `log_dialogue(...)` 与 `memory.remember_turn(...)`，fast 路径在 `speak()` 被打断抛出 `CancelledError` 时也补写对话记录与短期记忆，确保用户打断播报不会丢上下文；
+   - Qwen3-TTS 按文本长度收紧 `max_new_tokens`（约 6 tokens/字 + 16）并提高 `repetition_penalty` 至 1.1，流式与整段合成均按文本长度推导合理时长上限并在失控时截断淡出，抑制模型偶发 missing-EOS / 重复跑飞导致的尾部语种漂移；HTTP TTS 服务改为按请求传入 `speaker` 参数，不修改全局音色也不在请求间互相取消，避免并发流串音色。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

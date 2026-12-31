@@ -12,7 +12,14 @@ from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse, clean_spoken_reply, strip_thinking_tags, trim_to_toddler_sentences
 from app.ai.speaker_age import classify_speaker
 from app.ai.tts.base import normalize_tts_engine_name
-from app.ai.tts.qwen3_tts import Qwen3TTSEngine, compute_poetic_atempo_ratio, sanitize_tts_text
+from app.ai.tts.qwen3_tts import (
+    Qwen3TTSEngine,
+    compute_poetic_atempo_ratio,
+    estimate_max_new_tokens,
+    max_audio_seconds_for_text,
+    sanitize_tts_text,
+    trim_runaway_audio,
+)
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -406,6 +413,43 @@ def test_qwen3_stream_synthesize_uses_single_generation_for_full_reply():
     assert chunks[0][1] == 24000
     assert chunks[0][0][0] == 0.0  # fade-in on first chunk only
     assert chunks[1][0][-1] == 0.0  # fade-out on final chunk only
+
+
+def test_qwen3_stream_synthesis_bounds_tokens_penalty_and_truncates_runaway_audio():
+    """Missing-EOS runaway/language drift guard: tight token budget + repetition penalty + duration cap."""
+    cfg = AppConfig()
+    engine = Qwen3TTSEngine.__new__(Qwen3TTSEngine)
+    engine.config = cfg
+    engine.is_ready = True
+    engine._cancel_seq = 0
+    engine._infer_lock = threading.Lock()
+    engine.speaker = "Serena"
+    engine._supports_instruct = True
+    engine._supports_stream_repetition_penalty = True
+    calls: list[dict] = []
+
+    class _RunawayModel:
+        def generate_custom_voice_streaming(self, **kwargs):
+            calls.append(kwargs)
+            chunk = np.full(24000, 0.1, dtype=np.float32)
+            for _ in range(200):
+                yield chunk, 24000, {"is_final": False}
+
+    engine._model = _RunawayModel()
+    raw_text = "一起来把这首好听的歌听完吧。"
+    cleaned = sanitize_tts_text(raw_text)
+    chunks = list(engine.stream_synthesize(raw_text))
+
+    assert len(calls) == 1
+    assert calls[0]["max_new_tokens"] == estimate_max_new_tokens(cleaned, cap=1536)
+    assert calls[0]["max_new_tokens"] <= len(cleaned) * 6 + 16
+    assert calls[0]["repetition_penalty"] == 1.1
+    total_sec = sum(pcm.size for pcm, _ in chunks) / 24000.0
+    assert total_sec <= max_audio_seconds_for_text(cleaned) + 1e-6
+    assert total_sec < 20.0
+
+    trimmed = trim_runaway_audio(np.ones(24000 * 60, dtype=np.float32) * 0.1, 24000, raw_text)
+    assert trimmed.size <= int(max_audio_seconds_for_text(cleaned) * 24000)
 
 
 @pytest.mark.asyncio
