@@ -28,3 +28,7 @@
 - **默认不循环**：播放模式默认 `repeat_mode = "off"`，除非用户明确指令。
 - **Windows CUDA Graphs 依赖锁定**：Win PC 端 `faster-qwen3-tts==0.5.4` 依赖 `torch==2.6.0+cu124` 与 `transformers==5.15.1`，不要随意升级 `transformers` 至 `>=5.16`。
 - **禁止提交敏感文件**：`config.yaml`、`certs/`、`models/`、`data/baimao.db`、`data/recordings/`、`data/assets/cache/` 保持在 `.gitignore` 中。
+
+## 5. Git 提交规范
+- 所有 Git 提交说明（标题及正文）必须使用中文；专有名词、技术标识符可保留英文，禁止仅用英文写提交说明。
+- 提交说明应简明说明变更目的与影响范围，推荐使用中文动词开头。
