@@ -46,6 +46,7 @@ class Qwen3APITTSEngine:
         self._cancel_seq: int = 0
         self._in_flight: int = 0
         self._remote_supports_stream: bool = True
+        self.last_stream_error: str = ""
         self.is_ready: bool = False
         self.detail: str = f"Qwen3-TTS API ({self.speaker} @ {self.base_url})"
         self._probe_sync()
@@ -112,13 +113,14 @@ class Qwen3APITTSEngine:
         if not clean:
             return
         my_seq = self._cancel_seq
+        self.last_stream_error = ""
         payload: dict[str, Any] = {
             "text": clean,
             "voice": self.speaker,
             "speed": speed,
             "poetic": poetic,
         }
-        timeout = httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0)
+        timeout = httpx.Timeout(connect=3.0, read=20.0, write=10.0, pool=5.0)
         self._in_flight += 1
         try:
             with httpx.Client(trust_env=False, timeout=timeout) as client:
@@ -146,6 +148,7 @@ class Qwen3APITTSEngine:
                         if pcm.size > 0:
                             yield pcm, sr
         except Exception as exc:
+            self.last_stream_error = f"{type(exc).__name__}: {exc}"
             logger.warning("Qwen3-TTS API stream failed (%s @ %s)", exc, self.base_url)
         finally:
             self._in_flight = max(0, self._in_flight - 1)
@@ -166,7 +169,7 @@ class Qwen3APITTSEngine:
             "speed": speed,
             "poetic": poetic,
         }
-        timeout = httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0)
+        timeout = httpx.Timeout(connect=3.0, read=45.0, write=10.0, pool=5.0)
         self._in_flight += 1
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:

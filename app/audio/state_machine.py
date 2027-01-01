@@ -445,6 +445,12 @@ class InteractionStateMachine:
                 )
                 if played > 0.0 or self.player._active_stop.is_set():
                     return played
+                last_stream_err = str(getattr(self.tts, "last_stream_error", "") or "")
+                if last_stream_err and any(
+                    key in last_stream_err.lower()
+                    for key in ("timeout", "timed out", "connect", "refused", "unreachable")
+                ):
+                    raise RuntimeError(last_stream_err)
                 logger.warning("Streaming TTS produced no audio; falling back to full synthesis")
             pcm, sr = await self.tts.synthesize(clean, speed=speed, poetic=poetic)
             return await self.player.play_tts_pcm(pcm, sr, stop_existing_media=False)
@@ -460,21 +466,27 @@ class InteractionStateMachine:
 
     async def _report_playback_or_tts_error(self, exc: Exception, *, context: str = "播报") -> None:
         """Surface TTS / audio output failures visibly to the UI (and via local system TTS when possible)."""
-        err_text = str(exc)
-        err_low = err_text.lower()
+        raw_err = str(exc).strip()
+        err_text = raw_err or type(exc).__name__
+        err_low = f"{type(exc).__name__} {err_text}".lower()
         is_audio_hw = (
             "portaudio" in err_low
             or "outputstream" in err_low
             or "paerrorcode" in err_low
             or "audio unit" in err_low
         )
+        is_timeout = (
+            isinstance(exc, asyncio.TimeoutError)
+            or "timeout" in type(exc).__name__.lower()
+            or "timed out" in err_low
+            or "timeout" in err_low
+        )
         is_remote_tts = (
             getattr(self.tts, "name", "") == "qwen3_api"
             and (
-                "connect" in err_low
+                is_timeout
+                or "connect" in err_low
                 or "host is down" in err_low
-                or "timed out" in err_low
-                or "timeout" in err_low
                 or "50080" in err_low
                 or "unreachable" in err_low
             )
@@ -484,10 +496,13 @@ class InteractionStateMachine:
             code = "audio_output_error"
         elif is_remote_tts:
             api_url = getattr(self.config.voice_models, "qwen3_tts_api_url", "")
-            user_msg = f"{context}失败：语音合成服务未连接（{api_url}），请检查 Windows 算力主机是否在线。"
+            if is_timeout:
+                user_msg = f"{context}失败：语音合成服务超时未响应（{api_url}），请检查 Windows 算力主机状态。"
+            else:
+                user_msg = f"{context}失败：语音合成服务未连接（{api_url}），请检查 Windows 算力主机是否在线。"
             code = "tts_unreachable"
         else:
-            short_err = err_text[:120] if err_text else type(exc).__name__
+            short_err = err_text[:120]
             user_msg = f"{context}失败：{short_err}"
             code = "tts_or_playback_error"
 

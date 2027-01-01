@@ -533,6 +533,62 @@ async def test_speak_streams_one_generation_to_single_output_stream(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_stream_timeout_surfaces_error_without_long_full_synthesis_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A hung remote TTS stream must fail fast with a clear timeout message, not fall back for another minute."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(evt: str, data: dict) -> None:
+        events.append((evt, data))
+
+    class _TimeoutStreamTTS:
+        name = "qwen3_api"
+        is_ready = False
+        detail = "timeout"
+        last_stream_error = ""
+
+        def can_stream(self, *, poetic: bool = False, speed: float | None = None) -> bool:
+            return True
+
+        def stream_synthesize(self, text: str, *, speed=None, poetic=False):
+            self.last_stream_error = "ReadTimeout: "
+            return iter(())
+
+        async def synthesize(self, text: str, *, speed=None, poetic=False):
+            raise AssertionError("timeout stream must not retry full synthesis")
+
+    class _NotReadySystemTTS:
+        def __init__(self, config) -> None:
+            self.is_ready = False
+
+    monkeypatch.setattr("app.ai.tts.system_tts.SystemTTSEngine", _NotReadySystemTTS)
+    repo = Repository(cfg.db_path)
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink(), on_event=on_event),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=_TimeoutStreamTTS(),  # type: ignore[arg-type]
+        llm=_SpyLLM(),  # type: ignore[arg-type]
+        on_event=on_event,
+    )
+
+    dur = await sm.speak("测试超时")
+    assert dur == 0.0
+    err_events = [data for evt, data in events if evt == "system_error"]
+    assert len(err_events) == 1
+    assert err_events[0]["code"] == "tts_unreachable"
+    assert "超时" in err_events[0]["message"]
+
+
+@pytest.mark.asyncio
 async def test_speak_and_playback_errors_emit_system_error_instead_of_failing_silently(tmp_path: Path):
     """Per project rule: TTS/audio failures must emit visible system_error and reset IDLE."""
     cfg = AppConfig()
