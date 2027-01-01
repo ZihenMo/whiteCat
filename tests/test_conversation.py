@@ -1,12 +1,19 @@
 """Verify continuous conversation session lifecycle, dismiss command, and non-blocking WS ingest."""
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
 import pytest
