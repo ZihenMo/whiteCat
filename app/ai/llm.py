@@ -31,6 +31,8 @@ ACTION_TOOL_NAMES = {
     "start_recording_mode",
     "play_animal_sfx",
     "start_animal_game",
+    "create_reminder",
+    "manage_reminder",
 }
 INFORMATIONAL_TOOL_NAMES = {"get_weather", "web_search", "get_local_status"}
 
@@ -309,6 +311,73 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "create_reminder",
+            "description": (
+                "记录生活备忘/提醒事项。用户说“提醒我/记得/别忘了/到点叫我/几号要做什么”等表达提醒意图时调用；"
+                "必须从系统注入的当前本地日期时间把“明天/后天/下周/15号/下午三点”解析成具体 YYYY-MM-DD / HH:MM；"
+                "缺事项或缺少日期时必须追问，地点和备注不是必填、不要因为缺地点阻塞；"
+                "提醒频次与提前量由系统策略自动决定，绝不要反问“那我14号提醒你吗”这类内部计划问题；"
+                "信息完整时创建为待确认记录并做一次简短回读确认（例如“好的，1月15日洗车，对吗？”），"
+                "等用户确认后再调用 manage_reminder(action=confirm)。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "要提醒的事项，必填，如“洗车”“交水费”"},
+                    "due_date": {"type": "string", "description": "到期日期 YYYY-MM-DD，必填，必须从当前日期推算绝对日期"},
+                    "due_time": {"type": "string", "description": "到期时间 HH:MM（可选，不填表示全天提醒）"},
+                    "location": {"type": "string", "description": "地点（可选，用户提到才填写）"},
+                    "notes": {"type": "string", "description": "备注（可选）"},
+                    "importance": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high"],
+                        "description": "重要程度，默认 normal",
+                    },
+                },
+                "required": ["title", "due_date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_reminder",
+            "description": (
+                "管理白猫提醒事项：confirm=确认最近待确认提醒并开始计划；update=修改事项/日期/时间/地点/备注/重要程度；"
+                "cancel=取消；complete=标记已完成（用户说做完了/不用提醒了）；snooze=推迟到 snooze_until；list=查询提醒列表。"
+                "只有成年用户明确要求时才创建/确认提醒；reminder_id 可选，缺省使用最近待确认或刚提醒过的提醒。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["confirm", "update", "cancel", "complete", "snooze", "list"],
+                        "description": "要执行的提醒操作",
+                    },
+                    "reminder_id": {"type": "integer", "description": "目标提醒 ID（可选）"},
+                    "title": {"type": "string", "description": "更新后的事项（update 时可选）"},
+                    "due_date": {"type": "string", "description": "更新后的日期 YYYY-MM-DD（update 时可选）"},
+                    "due_time": {"type": "string", "description": "更新时间 HH:MM（update 时可选）"},
+                    "location": {"type": "string", "description": "更新后的地点（可选）"},
+                    "notes": {"type": "string", "description": "更新后的备注（可选）"},
+                    "importance": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high"],
+                        "description": "更新后的重要程度（可选）",
+                    },
+                    "snooze_until": {
+                        "type": "string",
+                        "description": "推迟到的本地时间（ISO 或 YYYY-MM-DD HH:MM，snooze 时必填）",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_weather",
             "description": "查询指定城市当前天气及未来1到3天天气预报（温度、体感、湿度、降水概率）。用户问今天/明天天气、冷不冷、要不要带伞时调用。",
             "parameters": {
@@ -469,6 +538,12 @@ class LMStudioClient:
             "如果用户明确纠错（如“放错了，五月天是歌手我要听温柔”“这个是 Live 版，换一个版本”“把刚才那首删掉/改成小白兔”），结合系统消息里的“当前/最近播放曲目”立即调用 `manage_track`（`switch_version` / `rename` / `delete`）自行修正、跳过已放过的错链接并换播新版本。\n"
             "3.2 讲故事：用户只说“讲故事/讲个长一点的故事”且没有指定具体故事名时，可以直接用中文口语讲一个适龄、完整的300到600字故事（自然分段，不要提纲、标题或列表），也可以调用 `play_track(category='story')` 按类别关键词（如“儿童故事”“睡前故事”）找故事音频；两条路都可以，但绝不能改播儿歌或歌曲，也不要擅自编造一个具体故事名当成已有故事去搜。用户指定了具体故事名时，优先调用 `play_track(query=故事名, category='story')`，找不到就如实说明并可以直接现讲一个故事。如果工具返回失败或类别不符，必须如实说明或改为直接讲故事，不能声称已经播放成功。\n"
             "3.1 背景音乐与古诗严格分开：用户说“学习用的背景音乐/背景音乐/轻音乐/纯音乐”时必须调用 `play_background_music`，绝不能调用 `play_weekly_playlist` 或 `play_track(category=poem)` 用古诗充当背景音乐；`play_weekly_playlist` 只用于“本周磨耳朵/主听清单/听古诗”。\n"
+            "3.3 备忘录与提醒：用户说“提醒我/记得/别忘了/到点叫我/几号要做什么”等属于提醒意图。"
+            "必须按系统消息里的当前本地时间与日期参照，把“明天/后天/下周/15号/下午三点”等相对日期解析成具体日期时间后调用 `create_reminder`；"
+            "缺少事项或日期时只追问缺少的关键信息，地点/备注不是必填、不要因缺地点阻塞；"
+            "信息完整时创建并只做一次简短回读确认（如“好的，1月15日洗车，对吗？”），绝不要反问“那我14号提醒你吗”这种内部计划问题，提醒频次与提前量由系统策略自动决定；"
+            "用户确认后调用 `manage_reminder(action='confirm')` 并告知已记下；用户说“做完了/不用提醒了/改成…/晚点再提醒”时调用 `manage_reminder` 的 complete/cancel/update/snooze，查询提醒用 list；"
+            "只有成年用户明确请求才创建/确认提醒，不能在系统静默或工具失败时编造已记录。\n"
             "4. 当前日期、星期、时间以系统消息中的“当前本地时间”“日期参照”和“农历”为准，不要凭记忆猜测；"
             "凡是明天、后天、星期几、几号、跨年、农历、生肖、干支等问题，必须按系统给出的日期逐日核对后再回答；"
             "系统没有给出的节气、传统节日具体日期不要编造，不确定就直接说不太确定。"

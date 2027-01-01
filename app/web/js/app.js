@@ -7,6 +7,7 @@ import { mountHomeView, updateHomeViewInPlace, flashWakeAnimation, setOrbAudioLe
 import { renderLibraryView } from "/static/js/views/library.js?v=20261230d";
 import { renderAnimalsView } from "/static/js/views/animals.js?v=20261229d";
 import { renderMomentsView } from "/static/js/views/moments.js?v=20261229d";
+import { renderRemindersView } from "/static/js/views/reminders.js?v=20270102a";
 import { renderSettingsView } from "/static/js/views/settings.js?v=20261230b";
 
 export const store = {
@@ -33,6 +34,8 @@ export const store = {
   animals: [],
   animalGame: { active: false, phase: "idle", total: 0, current_index: -1, status_text: "", animals: [] },
   moments: [],
+  reminders: [],
+  remindersToday: "",
   stats: null,
   lastTranscript: "",
   lastReply: "",
@@ -485,6 +488,11 @@ export const socket = new BaiMaoSocket(
       showToast(`磨耳朵 +1：《${data.title}》`);
       refreshLibrary();
       refreshMoments();
+    } else if (event === "reminders_delivered") {
+      refreshReminders();
+      if (store.tab !== "reminders") {
+        showToast(data.text || "有提醒事项需要处理", 5200);
+      }
     }
   },
   (online) => {
@@ -560,6 +568,17 @@ export async function refreshMoments() {
     if (store.tab === "moments") renderActiveTab();
   } catch (err) {
     console.warn("refreshMoments failed:", err);
+  }
+}
+
+export async function refreshReminders() {
+  try {
+    const res = await apiFetch("/api/reminders");
+    store.reminders = res.reminders || [];
+    store.remindersToday = res.today || "";
+    if (store.tab === "reminders") renderActiveTab();
+  } catch (err) {
+    console.warn("refreshReminders failed:", err);
   }
 }
 
@@ -658,6 +677,7 @@ export function renderActiveTab() {
     refreshLibrary,
     refreshAnimals,
     refreshMoments,
+    refreshReminders,
     refreshSettings,
     applySettings: applyLocalSettings,
     renderActiveTab,
@@ -668,6 +688,7 @@ export function renderActiveTab() {
   else if (store.tab === "library") renderLibraryView(container, ctx);
   else if (store.tab === "animals") renderAnimalsView(container, ctx);
   else if (store.tab === "moments") renderMomentsView(container, ctx);
+  else if (store.tab === "reminders") renderRemindersView(container, ctx);
   else if (store.tab === "settings") renderSettingsView(container, ctx);
 }
 
@@ -684,6 +705,7 @@ function bindNavigation() {
       if (tab === "library") refreshLibrary();
       else if (tab === "animals") refreshAnimals();
       else if (tab === "moments") refreshMoments();
+      else if (tab === "reminders") refreshReminders();
       else if (tab === "settings") refreshSettings();
     });
   });
@@ -759,7 +781,7 @@ async function boot() {
   bindNavigation();
   socket.connect();
   renderActiveTab();
-  await Promise.all([refreshSettings(), refreshLibrary(), refreshAnimals(), refreshMoments()]);
+  await Promise.all([refreshSettings(), refreshLibrary(), refreshAnimals(), refreshMoments(), refreshReminders()]);
 }
 
 boot();

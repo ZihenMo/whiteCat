@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -593,6 +594,7 @@ class Repository:
         used_fallback: bool = False,
         error: str = "",
         meta: dict[str, Any] | None = None,
+        created_at: str | None = None,
     ) -> int:
         if not speaker_kind and ":" in source:
             speaker_kind = source.rsplit(":", 1)[-1]
@@ -618,8 +620,14 @@ class Repository:
                     int(latency_ms),
                 ),
             )
+            log_id = int(cur.lastrowid)
+            if created_at:
+                await db.execute(
+                    "UPDATE dialogue_logs SET created_at = ? WHERE id = ?",
+                    (created_at, log_id),
+                )
             await db.commit()
-            return int(cur.lastrowid)
+            return log_id
 
     async def list_dialogues(
         self,
@@ -705,3 +713,329 @@ class Repository:
             for r in reversed(rows)
         ]
         return turns
+
+    # ------------------------------------------------------------------
+    # Reminders & Reminder Events
+    # ------------------------------------------------------------------
+
+    async def create_reminder(
+        self,
+        *,
+        title: str,
+        due_date: str,
+        due_time: str = "",
+        location: str = "",
+        notes: str = "",
+        importance: str = "normal",
+        status: str = "pending_confirmation",
+        source: str = "voice",
+    ) -> dict[str, Any]:
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO reminders (
+                    title, location, notes, due_date, due_time, importance, status, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title.strip(),
+                    location.strip(),
+                    notes.strip(),
+                    due_date.strip(),
+                    due_time.strip(),
+                    importance,
+                    status,
+                    source,
+                ),
+            )
+            reminder_id = int(cur.lastrowid)
+            await db.commit()
+        created = await self.get_reminder(reminder_id)
+        assert created is not None
+        return created
+
+    async def get_reminder(self, reminder_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,))
+            return _row_to_dict(await cur.fetchone())
+
+    async def get_latest_pending_reminder(self) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM reminders WHERE status = 'pending_confirmation' ORDER BY id DESC LIMIT 1"
+            )
+            return _row_to_dict(await cur.fetchone())
+
+    async def list_reminders(
+        self,
+        *,
+        status: str | list[str] | tuple[str, ...] | None = None,
+        date: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            if isinstance(status, (list, tuple, set)):
+                statuses = list(status)
+                placeholders = ",".join("?" for _ in statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(statuses)
+            else:
+                clauses.append("status = ?")
+                params.append(status)
+        if date:
+            clauses.append("due_date = ?")
+            params.append(date)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                f"""
+                SELECT * FROM reminders
+                {where_sql}
+                ORDER BY due_date ASC,
+                         CASE WHEN due_time = '' THEN 1 ELSE 0 END ASC,
+                         due_time ASC,
+                         id ASC
+                LIMIT ?
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def update_reminder(self, reminder_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        existing = await self.get_reminder(reminder_id)
+        if existing is None:
+            return None
+        allowed = {
+            "title",
+            "location",
+            "notes",
+            "due_date",
+            "due_time",
+            "importance",
+            "status",
+            "source",
+            "completed_at",
+        }
+        fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
+        if not fields:
+            return existing
+        if "title" in fields:
+            fields["title"] = str(fields["title"]).strip()
+        if "location" in fields:
+            fields["location"] = str(fields["location"]).strip()
+        if "notes" in fields:
+            fields["notes"] = str(fields["notes"]).strip()
+        if "due_date" in fields:
+            fields["due_date"] = str(fields["due_date"]).strip()
+        if "due_time" in fields:
+            fields["due_time"] = str(fields["due_time"]).strip()
+        set_sql = ", ".join(f"{k} = ?" for k in fields)
+        params = list(fields.values()) + [reminder_id]
+        async with self._connect() as db:
+            await db.execute(
+                f"UPDATE reminders SET {set_sql}, updated_at = datetime('now', 'localtime') WHERE id = ?",
+                params,
+            )
+            await db.commit()
+        return await self.get_reminder(reminder_id)
+
+    async def delete_reminder(self, reminder_id: int) -> bool:
+        async with self._connect() as db:
+            await db.execute("DELETE FROM reminder_events WHERE reminder_id = ?", (reminder_id,))
+            cur = await db.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def complete_reminder(
+        self,
+        reminder_id: int,
+        *,
+        completed_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = await self.get_reminder(reminder_id)
+        if existing is None:
+            return None
+        stamp = completed_at or datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        async with self._connect() as db:
+            await db.execute(
+                """
+                UPDATE reminders
+                SET status = 'completed',
+                    completed_at = ?,
+                    updated_at = datetime('now', 'localtime')
+                WHERE id = ?
+                """,
+                (stamp, reminder_id),
+            )
+            await db.execute(
+                """
+                UPDATE reminder_events
+                SET status = 'cancelled'
+                WHERE reminder_id = ? AND status = 'pending'
+                """,
+                (reminder_id,),
+            )
+            await db.commit()
+        return await self.get_reminder(reminder_id)
+
+    async def list_reminder_events(
+        self,
+        reminder_id: int,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["reminder_id = ?"]
+        params: list[Any] = [reminder_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                f"""
+                SELECT * FROM reminder_events
+                WHERE {' AND '.join(clauses)}
+                ORDER BY planned_at ASC, id ASC
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_reminder_event(self, event_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM reminder_events WHERE id = ?", (event_id,))
+            return _row_to_dict(await cur.fetchone())
+
+    async def create_reminder_events(
+        self,
+        reminder_id: int,
+        events: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        created: list[dict[str, Any]] = []
+        async with self._connect() as db:
+            for event in events:
+                cur = await db.execute(
+                    """
+                    INSERT INTO reminder_events (reminder_id, planned_at, kind, status)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        reminder_id,
+                        str(event.get("planned_at") or ""),
+                        str(event.get("kind") or "advance"),
+                        str(event.get("status") or "pending"),
+                    ),
+                )
+                event_id = int(cur.lastrowid)
+                created.append(
+                    {
+                        "id": event_id,
+                        "reminder_id": reminder_id,
+                        "planned_at": str(event.get("planned_at") or ""),
+                        "kind": str(event.get("kind") or "advance"),
+                        "status": str(event.get("status") or "pending"),
+                        "sent_at": "",
+                        "acknowledged_at": "",
+                    }
+                )
+            await db.commit()
+        return created
+
+    async def cancel_pending_reminder_events(self, reminder_id: int) -> int:
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                UPDATE reminder_events
+                SET status = 'cancelled'
+                WHERE reminder_id = ? AND status = 'pending'
+                """,
+                (reminder_id,),
+            )
+            await db.commit()
+            return int(cur.rowcount)
+
+    async def mark_reminder_event_sent(self, event_id: int, *, sent_at: str | None = None) -> dict[str, Any] | None:
+        stamp = sent_at or datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE reminder_events SET status = 'sent', sent_at = ? WHERE id = ?",
+                (stamp, event_id),
+            )
+            await db.commit()
+        return await self.get_reminder_event(event_id)
+
+    async def mark_reminder_event_acknowledged(
+        self,
+        event_id: int,
+        *,
+        acknowledged_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        stamp = acknowledged_at or datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE reminder_events SET status = 'acknowledged', acknowledged_at = ? WHERE id = ?",
+                (stamp, event_id),
+            )
+            await db.commit()
+        return await self.get_reminder_event(event_id)
+
+    async def revert_reminder_event_to_pending(self, event_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE reminder_events SET status = 'pending', sent_at = '' WHERE id = ?",
+                (event_id,),
+            )
+            await db.commit()
+        return await self.get_reminder_event(event_id)
+
+    # ------------------------------------------------------------------
+    # Adult Activity (for reminder rare-user heuristics)
+    # ------------------------------------------------------------------
+
+    async def get_adult_activity(self, now: datetime | None = None) -> dict[str, Any]:
+        """Return distinct recent adult dialogue days and days since last adult turn."""
+        now_dt = now or datetime.now().astimezone()
+        today = now_dt.date()
+        window_start = today - timedelta(days=6)
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT DISTINCT substr(created_at, 1, 10) AS day
+                FROM dialogue_logs
+                WHERE speaker_kind = 'adult' AND created_at != ''
+                """
+            )
+            rows = await cur.fetchall()
+        days: list[date] = []
+        for row in rows:
+            raw = str(row["day"] or "").strip()
+            if not raw:
+                continue
+            try:
+                parsed = date.fromisoformat(raw)
+            except ValueError:
+                continue
+            days.append(parsed)
+        active_days_7d = sum(1 for d in days if window_start <= d <= today)
+        past_days = [d for d in days if d <= today]
+        if past_days:
+            last_adult_date = max(past_days)
+            days_since_last = (today - last_adult_date).days
+        else:
+            last_adult_date = None
+            days_since_last = 999
+        return {
+            "active_days_7d": active_days_7d,
+            "days_since_last": days_since_last,
+            "last_adult_date": last_adult_date.isoformat() if last_adult_date else "",
+        }

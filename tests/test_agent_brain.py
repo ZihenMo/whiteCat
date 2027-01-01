@@ -1,12 +1,20 @@
 """Verify agent brain upgrade: dynamic clock, speaker-isolated history, tool loop, info tools, and trace logs."""
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import base64
 import json
 import sqlite3
+import sys
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import httpx
 import numpy as np
@@ -780,3 +788,54 @@ async def test_failed_action_tool_speaks_fallback_resets_idle_and_logs_history(t
 
     logs = await repo.list_dialogues(limit=5)
     assert logs[0]["reply_text"] == res["reply"]
+
+
+def test_reminder_tools_schema_and_prompt_rules():
+    cfg = AppConfig()
+    client = LMStudioClient(cfg)
+    prompt = client._build_system_prompt()
+    for keyword in (
+        "提醒我",
+        "记得",
+        "别忘了",
+        "到点叫我",
+        "相对日期",
+        "只追问缺少的关键信息",
+        "地点",
+        "回读确认",
+        "那我14号提醒你吗",
+        "create_reminder",
+        "manage_reminder",
+        "snooze",
+        "complete",
+        "cancel",
+    ):
+        assert keyword in prompt, keyword
+
+    schemas = {tool["function"]["name"]: tool["function"] for tool in LLM_TOOLS_SCHEMA}
+    assert "create_reminder" in schemas
+    assert "manage_reminder" in schemas
+
+    create = schemas["create_reminder"]
+    assert create["parameters"]["required"] == ["title", "due_date"]
+    create_props = create["parameters"]["properties"]
+    for field in ("title", "due_date", "due_time", "location", "notes", "importance"):
+        assert field in create_props
+    assert create_props["importance"]["enum"] == ["low", "normal", "high"]
+    assert "不要因缺地点阻塞" in create["description"] or "不要因为缺地点阻塞" in create["description"]
+    assert "那我14号提醒你吗" in create["description"]
+    assert "manage_reminder" in create["description"]
+
+    manage = schemas["manage_reminder"]
+    assert manage["parameters"]["required"] == ["action"]
+    assert manage["parameters"]["properties"]["action"]["enum"] == [
+        "confirm",
+        "update",
+        "cancel",
+        "complete",
+        "snooze",
+        "list",
+    ]
+    manage_props = manage["parameters"]["properties"]
+    for field in ("reminder_id", "title", "due_date", "due_time", "location", "notes", "importance", "snooze_until"):
+        assert field in manage_props

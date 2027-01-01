@@ -40,6 +40,7 @@ from app.media.library import MediaLibrary
 from app.media.lyrics import fetch_best_lyrics
 from app.media.pinyin_utils import clean_text
 from app.media.sfx import SfxLibrary
+from app.reminders.service import ReminderService
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,7 @@ class InteractionStateMachine:
         self._rejected_source_urls: set[str] = set()
         self._recent_played_track_ids: deque[int] = deque(maxlen=12)
         self.media_playback = MediaPlaybackService(self)
+        self.reminders = ReminderService(repo, config)
 
     async def _on_playback_idle(self) -> None:
         if self.state == "PLAYING_MEDIA":
@@ -1323,6 +1325,8 @@ class InteractionStateMachine:
         speaker: SpeakerProfile = plan["speaker"]
         fast: FastAction | None = plan["fast"]
 
+        await self._deliver_due_reminders(speaker)
+
         extra_context_hint = ""
         if fast is not None:
             self._active_turn_reply_text = ""
@@ -1512,20 +1516,30 @@ class InteractionStateMachine:
                     break
             final_reply_text = f"已为你播放《{played_title}》。" if played_title else ""
         if not playback_started and not final_reply_text:
-            failed_tool = next(
-                (
-                    c
-                    for c in llm_resp.tool_calls
-                    if isinstance(c.result, dict) and c.result.get("ok") is False
-                ),
-                None,
-            )
-            if failed_tool is not None:
-                final_reply_text = self._build_tool_failure_reply(
-                    failed_tool.name,
-                    failed_tool.arguments,
-                    failed_tool.result or {},
+            reminder_speech = ""
+            for call in reversed(llm_resp.tool_calls):
+                if call.name not in {"create_reminder", "manage_reminder"}:
+                    continue
+                if isinstance(call.result, dict) and call.result.get("speak_text"):
+                    reminder_speech = str(call.result["speak_text"])
+                    break
+            if reminder_speech:
+                final_reply_text = reminder_speech
+            else:
+                failed_tool = next(
+                    (
+                        c
+                        for c in llm_resp.tool_calls
+                        if isinstance(c.result, dict) and c.result.get("ok") is False
+                    ),
+                    None,
                 )
+                if failed_tool is not None:
+                    final_reply_text = self._build_tool_failure_reply(
+                        failed_tool.name,
+                        failed_tool.arguments,
+                        failed_tool.result or {},
+                    )
 
         # Persist dialogue and working memory before any playback/speech await so a barge-in
         # or interruption during TTS never drops the turn from short-term conversation history.
@@ -2237,6 +2251,12 @@ class InteractionStateMachine:
         if name == "manage_track":
             return await self._handle_manage_track_tool(args, before_play=before_play)
 
+        if name == "create_reminder":
+            return await self._handle_create_reminder_tool(args, speaker)
+
+        if name == "manage_reminder":
+            return await self._handle_manage_reminder_tool(args, speaker)
+
         if name == "record_toddler_utterance":
             if speaker and speaker.is_adult:
                 return {"ok": False, "reason": "ignored_adult_speaker"}
@@ -2330,6 +2350,203 @@ class InteractionStateMachine:
             }
 
         return {"ok": False, "reason": f"unknown_tool:{name}"}
+
+
+    async def _deliver_due_reminders(self, speaker: SpeakerProfile | None) -> list[dict[str, Any]]:
+        """Announce due/overdue reminders once per adult day before handling the turn."""
+        if speaker is None or not speaker.is_adult:
+            return []
+        cfg = getattr(self.config, "reminders", None)
+        if cfg is not None and not getattr(cfg, "enabled", True):
+            return []
+        service = getattr(self, "reminders", None)
+        if service is None or self.repo is None:
+            return []
+        now = service.now()
+        try:
+            claims = await service.claim_due_reminders_for_adult_turn(
+                now=now,
+                today_key=now.strftime("%Y-%m-%d"),
+            )
+        except Exception:
+            logger.exception("Failed to claim due reminders")
+            return []
+        if not claims:
+            return []
+        text = service.format_claims_text(claims, now=now)
+        try:
+            await self.speak(text)
+        except asyncio.CancelledError:
+            await self._rollback_reminder_claims(claims)
+            raise
+        except Exception:
+            logger.warning("Reminder delivery failed; rolling back sent markers", exc_info=True)
+            await self._rollback_reminder_claims(claims)
+            return []
+        reminder_ids = [int(c["reminder"]["id"]) for c in claims]
+        self.memory.set_last_reminded_reminders(reminder_ids)
+        await self._emit(
+            "reminders_delivered",
+            {
+                "text": text,
+                "reminder_ids": reminder_ids,
+                "items": [
+                    {
+                        "id": int(c["reminder"]["id"]),
+                        "title": str(c["reminder"].get("title") or ""),
+                        "due_date": str(c["reminder"].get("due_date") or ""),
+                        "kind": str(c.get("kind") or ""),
+                    }
+                    for c in claims
+                ],
+            },
+        )
+        logger.info(
+            "[REMINDER] delivered ids=%s text=%r",
+            reminder_ids,
+            text,
+        )
+        return claims
+
+    async def _rollback_reminder_claims(self, claims: list[dict[str, Any]]) -> None:
+        service = getattr(self, "reminders", None)
+        if service is None:
+            return
+        try:
+            await service.rollback_reminder_claims(claims)
+        except Exception:
+            logger.exception("Failed to rollback reminder claims")
+
+    async def _resolve_reminder_id(self, action: str, args: dict[str, Any]) -> int | None:
+        raw_id = args.get("reminder_id")
+        if raw_id is not None:
+            try:
+                return int(raw_id)
+            except (TypeError, ValueError):
+                return None
+        pending_id = self.memory.get_pending_reminder()
+        if pending_id is not None:
+            pending = await self.repo.get_reminder(pending_id)
+            if pending and pending.get("status") == "pending_confirmation":
+                return pending_id
+            self.memory.clear_pending_reminder()
+        for rid in reversed(self.memory.get_last_reminded_reminder_ids()):
+            reminder = await self.repo.get_reminder(rid)
+            if reminder and reminder.get("status") == "active":
+                return rid
+        if action in ("confirm", "update", "cancel"):
+            latest = await self.repo.get_latest_pending_reminder()
+            if latest:
+                return int(latest["id"])
+        active = await self.repo.list_reminders(status="active", limit=10)
+        if len(active) == 1:
+            return int(active[0]["id"])
+        return None
+
+    async def _handle_create_reminder_tool(
+        self,
+        args: dict[str, Any],
+        speaker: SpeakerProfile | None,
+    ) -> dict[str, Any]:
+        if speaker is not None and speaker.is_toddler:
+            return {
+                "ok": False,
+                "error": "not_adult",
+                "missing_fields": [],
+                "needs_confirmation": False,
+                "speak_text": "提醒的事情让家里的大人来跟我说吧。",
+            }
+        result = await self.reminders.create_reminder(
+            title=args.get("title", ""),
+            due_date=args.get("due_date", ""),
+            due_time=args.get("due_time", "") or "",
+            location=args.get("location", "") or "",
+            notes=args.get("notes", "") or "",
+            importance=args.get("importance", "normal") or "normal",
+            source="voice",
+            activate=False,
+        )
+        if result.get("ok"):
+            reminder_id = int(result["reminder_id"])
+            self.memory.set_pending_reminder(reminder_id)
+            result["needs_confirmation"] = True
+        elif not result.get("speak_text"):
+            result["speak_text"] = result.get("message") or "提醒还没记好，请再说清楚一点。"
+        result.setdefault("missing_fields", [])
+        if not result.get("ok"):
+            result.setdefault("needs_confirmation", False)
+        return result
+
+    async def _handle_manage_reminder_tool(
+        self,
+        args: dict[str, Any],
+        speaker: SpeakerProfile | None,
+    ) -> dict[str, Any]:
+        if speaker is not None and speaker.is_toddler:
+            return {
+                "ok": False,
+                "error": "not_adult",
+                "speak_text": "提醒的事情让家里的大人来跟我说吧。",
+            }
+        action = str(args.get("action") or "").strip().lower()
+        valid_actions = ("confirm", "update", "cancel", "complete", "snooze", "list")
+        if action not in valid_actions:
+            msg = "不支持的提醒操作。"
+            return {"ok": False, "error": f"unknown_action:{action}", "message": msg, "speak_text": msg}
+
+        if action == "list":
+            items = await self.reminders.list_reminders()
+            if not items:
+                speak_text = "现在还没有设置任何提醒。"
+            else:
+                parts = []
+                for item in items[:6]:
+                    due = str(item.get("due_date") or "")
+                    at = str(item.get("due_time") or "")
+                    parts.append(f"{due} {at} {item.get('title', '')}".strip())
+                speak_text = "目前的提醒有：" + "；".join(parts) + "。"
+            return {
+                "ok": True,
+                "action": "list",
+                "reminders": items,
+                "count": len(items),
+                "speak_text": speak_text,
+            }
+
+        reminder_id = await self._resolve_reminder_id(action, args)
+        if reminder_id is None:
+            msg = "现在没有等你确认的提醒哦。" if action == "confirm" else "没有找到要处理的提醒。"
+            return {"ok": False, "error": "reminder_not_found", "message": msg, "speak_text": msg}
+
+        if action == "confirm":
+            result = await self.reminders.confirm_reminder(reminder_id)
+        elif action == "update":
+            updates: dict[str, Any] = {}
+            for key in ("title", "due_date", "due_time", "location", "notes", "importance"):
+                if key in args and args.get(key) is not None:
+                    updates[key] = args.get(key)
+            result = await self.reminders.update_reminder(reminder_id, **updates)
+        elif action == "cancel":
+            result = await self.reminders.cancel_reminder(reminder_id)
+        elif action == "complete":
+            result = await self.reminders.complete_reminder(reminder_id)
+        else:  # snooze
+            until = args.get("snooze_until") or args.get("until") or ""
+            result = await self.reminders.snooze_reminder(reminder_id, until)
+
+        result.setdefault("action", action)
+        if "reminder_id" not in result:
+            result["reminder_id"] = reminder_id
+        if result.get("ok"):
+            if self.memory.get_pending_reminder() == reminder_id and action in (
+                "confirm",
+                "cancel",
+                "complete",
+            ):
+                self.memory.clear_pending_reminder()
+        if not result.get("speak_text"):
+            result["speak_text"] = result.get("message") or "好的。"
+        return result
 
     async def _handle_manage_track_tool(
         self,

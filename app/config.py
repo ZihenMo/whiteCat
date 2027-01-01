@@ -91,6 +91,12 @@ class VoiceModelsConfig(BaseModel):
     cosyvoice_ref_text: str = ""
 
 
+class ReminderConfig(BaseModel):
+    enabled: bool = True
+    rare_active_days_7d: int = Field(default=2, ge=0, le=7)
+    rare_days_since_last: int = Field(default=3, ge=1, le=30)
+
+
 class MediaConfig(BaseModel):
     data_dir: str = "data"
     enable_bilibili_search: bool = True
@@ -109,6 +115,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     voice_models: VoiceModelsConfig = Field(default_factory=VoiceModelsConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
+    reminders: ReminderConfig = Field(default_factory=ReminderConfig)
 
     def resolve_path(self, raw_path: str | Path) -> Path:
         p = Path(raw_path)
