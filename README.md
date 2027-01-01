@@ -184,6 +184,18 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 
 ---
 
+## 无人值守多角色研发工作流（OpenCode）
+
+仓库内新增通用工具包 [`tools/opencode_workflow/`](tools/opencode_workflow/README.md)，用于在任意仓库中运行 PD / Plan Reviewer / Developer / Reviewer 多角色无人值守研发流程（SQLite 状态机、worktree 隔离、契约哈希锁、确定性验证、GitHub PR 双绿标门禁、OpenSpec 弹性衔接、三级自动化开关）。
+
+- 工具源码与完整配置/使用手册：[`tools/opencode_workflow/README.md`](tools/opencode_workflow/README.md)
+- 本仓库已安装的 Agent 定义：[`.opencode/agents/`](.opencode/agents)（`pd`、`plan_reviewer`、`developer`、`reviewer`），权限基线：[`.opencode/opencode.jsonc`](.opencode/opencode.jsonc)
+- 本仓库黑板目录：`~/opencode-workflow/AiBot/`（不在仓库内，含 `config.json`、`state.db`、`scripts/`、`templates/`）
+- 日常使用：`cd ~/opencode-workflow/AiBot && python3 scripts/controller.py daemon`（或 `ctl status` 查看状态）
+- 自动化测试：`python3 -m unittest discover -s tools/opencode_workflow/tests -v`
+
+> 该工具与具体项目无关；迁移到其他仓库只需重新执行 `python3 tools/opencode_workflow/install.py --repo-root <repo> --workflow-dir <dir> --github-repo <owner/repo>`。
+
 ## 近期核心功能实现方案
 
 1. **深度思考隐藏与长度限制**（`app/ai/llm.py`、`app/web/js/views/settings.js`）
