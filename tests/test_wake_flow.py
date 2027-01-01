@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from app.ai.wake_vad import build_kws_keywords_lines, transcript_matches_wake_word
+from app.ai.wake_vad import VadEngine, build_kws_keywords_lines, transcript_matches_wake_word
 from app.audio.echo_gate import PlaybackReference
 from app.audio.input_manager import AudioInputManager
 from app.config import AppConfig
@@ -475,3 +475,78 @@ async def test_wake_then_followup_command_still_recognized():
     assert sm.transcripts == ["播放音乐"]
     assert len(sm.utterances) == 1
     im.stop_continuous_client("c1")
+
+
+def test_vad_min_silence_default_and_configurable(tmp_path: Path):
+    cfg = AppConfig()
+    cfg.voice_models.vad_model_path = str(tmp_path / "missing_vad.onnx")
+    assert cfg.companion.utterance_min_silence_ms == 350
+
+    default_vad = VadEngine(cfg)
+    assert default_vad._vad is None
+    assert default_vad.min_silence_sec == pytest.approx(0.35)
+
+    speech = np.full(4000, 0.05, dtype=np.float32)
+    silence = np.zeros(1600, dtype=np.float32)
+    assert default_vad.feed(speech) == []
+    for _ in range(3):
+        assert default_vad.feed(silence) == []
+    segments = default_vad.feed(silence)
+    assert len(segments) == 1
+    assert segments[0].size == speech.size + 4 * silence.size
+
+    cfg.companion.utterance_min_silence_ms = 100
+    fast_vad = VadEngine(cfg)
+    assert fast_vad.min_silence_sec == pytest.approx(0.1)
+    assert fast_vad.feed(speech) == []
+    fast_segments = fast_vad.feed(silence)
+    assert len(fast_segments) == 1
+    assert fast_segments[0].size == speech.size + silence.size
+
+    explicit_vad = VadEngine(cfg, min_silence_sec=0.2)
+    assert explicit_vad.min_silence_sec == pytest.approx(0.2)
+
+
+def test_runtime_wires_vad_min_silence_from_companion_config(tmp_path: Path, monkeypatch):
+    from app import runtime as runtime_mod
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeVad:
+        def __init__(self, config: AppConfig, **kwargs: Any) -> None:
+            captured.append({"config": config, **kwargs})
+
+    class _FakePlayer:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.playback_reference = None
+
+    class _FakeStateMachine:
+        def __init__(self, **kwargs: Any) -> None:
+            self.player = kwargs.get("player")
+
+    class _FakeTTS:
+        name = "stub"
+        detail = "stub"
+
+    monkeypatch.setattr(runtime_mod, "Repository", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "MediaLibrary", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "BilibiliFetcher", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "SfxLibrary", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "AudioPlayer", _FakePlayer)
+    monkeypatch.setattr(runtime_mod, "WakeWordEngine", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "VadEngine", _FakeVad)
+    monkeypatch.setattr(runtime_mod, "SenseVoiceASR", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "create_tts_engine", lambda *a, **k: _FakeTTS())
+    monkeypatch.setattr(runtime_mod, "LMStudioClient", lambda *a, **k: object())
+    monkeypatch.setattr(runtime_mod, "InteractionStateMachine", _FakeStateMachine)
+    monkeypatch.setattr(runtime_mod, "AudioInputManager", lambda *a, **k: object())
+
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    runtime = runtime_mod.AppRuntime(cfg)
+    assert runtime.config is cfg
+    assert captured[-1]["min_silence_sec"] == pytest.approx(0.35)
+
+    cfg.companion.utterance_min_silence_ms = 200
+    runtime_mod.AppRuntime(cfg)
+    assert captured[-1]["min_silence_sec"] == pytest.approx(0.2)

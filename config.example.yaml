@@ -18,14 +18,16 @@ companion:
   # 连续对话：唤醒或点按说完后继续聆听；静默超时可选 30/60/90/120 秒，0 表示持续（仅前台）
   continuous_conversation_enabled: true
   continuous_conversation_timeout_sec: 60
+  # VAD 静音确认毫秒数：最后语音结束后静音达到该时长才吐出完整语音段（默认 350ms）
+  utterance_min_silence_ms: 350
   # 断句合并兜底：语义端点模型不可用时，VAD 端点后额外等待静默毫秒数（0 关闭全部合并）
-  utterance_merge_gap_ms: 800
+  utterance_merge_gap_ms: 400
   # 语义端点模型：Smart Turn v3.2 判断停顿后是否说完；说完立即提交，未完继续等后续语音
   utterance_semantic_endpoint_enabled: true
   # 说完概率阈值（0~1），越高越倾向继续等待
   utterance_semantic_threshold: 0.50
   # 模型判定“还没说完”后，等待后续补充语音的毫秒数，超时则按已有内容提交
-  utterance_semantic_incomplete_wait_ms: 1200
+  utterance_semantic_incomplete_wait_ms: 600
   # 思考中补充：首轮回答还在生成且未调用工具时，将新片段并入原音频重新识别（秒，0 关闭）
   utterance_late_merge_sec: 4.0
 
