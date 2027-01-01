@@ -213,6 +213,10 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
    - 系统提示词与 `play_track` 工具描述要求：用户同时给出歌手名和歌名（即使有同音错字）直接调用工具并按 `query=歌名, author=歌手` 分开填写，不要用相似歌曲/歌手替换，也不要过早或反复反问确认；用户纠正后按新信息直接重查；
    - LLM 轮次在 `speak()` 之前完成 `log_dialogue(...)` 与 `memory.remember_turn(...)`，fast 路径在 `speak()` 被打断抛出 `CancelledError` 时也补写对话记录与短期记忆，确保用户打断播报不会丢上下文；
    - Qwen3-TTS 按文本长度收紧 `max_new_tokens`（约 6 tokens/字 + 16）并提高 `repetition_penalty` 至 1.1，流式与整段合成均按文本长度推导合理时长上限并在失控时截断淡出，抑制模型偶发 missing-EOS / 重复跑飞导致的尾部语种漂移；HTTP TTS 服务改为按请求传入 `speaker` 参数，不修改全局音色也不在请求间互相取消，避免并发流串音色。
+10. **策略化本地匹配、精简播放工具与长故事播报**（`app/media/pinyin_utils.py`、`app/media/resolver.py`、`app/media/library.py`、`app/audio/media_playback.py`、`app/ai/llm.py`、`app/ai/tts/qwen3_tts.py`）
+   - 新增 `TrackQuery` / `MatchOutcome` / `resolve_tracks()` 与 `MediaResolver`：`category`、`author` 作为硬约束先过滤，匹配策略区分点歌、歌词片段、幼儿背诵、背景音乐；歌词匹配只允许完整分句或高相似度片段，禁止跨词子串命中（如“狼来了”不再从“大灰狼来了”中截出），并返回 `category_mismatch` / `author_mismatch` 等结构化原因；
+   - 拆分 `play_track`：工具本身只保留 `query / author / category / prefer_mode`，本地解析、联网搜索/缓存、播放副作用分别由 `MediaResolver`、`MediaSearch`、`MediaPlaybackService` 承担；版本纠错/重搜统一归 `manage_track(switch_version)`，播放前二次校验类别，story 请求绝不跨类播成儿歌；
+   - 讲故事支持两条合法路径：LLM 直接生成 300～600 字故事（放宽故事回复长度与 token 预算）或调用 `play_track(category='story')` 找故事音频；Qwen3-TTS 长文本按句子分段流式合成，保留打断与时长熔断。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

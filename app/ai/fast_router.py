@@ -19,7 +19,8 @@ from app.ai.time_context import (
     format_year_reply,
     format_zodiac_reply,
 )
-from app.media.pinyin_utils import clean_text, match_toddler_utterance, match_track_by_query
+from app.media.pinyin_utils import authors_match, clean_text, match_toddler_utterance
+from app.media.resolver import resolve_tracks
 
 _STRIP_WAKE_RE = re.compile(r"^(?:白猫[\s，,。！!]*)+")
 
@@ -184,7 +185,7 @@ def _match_tracks_by_author(
         author_norm = clean_text(str(t.get("author") or "")).lower()
         if not author_norm:
             continue
-        if artist_norm == author_norm or artist_norm in author_norm or author_norm in artist_norm:
+        if authors_match(artist_norm, author_norm):
             matched.append(t)
     return matched
 
@@ -305,7 +306,11 @@ def route_fast_path(
     m_rec = _START_REC_RE.search(text)
     if m_rec:
         target = _clean_extracted_target(m_rec.group(1) or "")
-        matched = match_track_by_query(target, tracks, min_score=0.72) if target else None
+        matched = (
+            resolve_tracks(target, tracks, intent="play", min_score=0.72).best
+            if target
+            else None
+        )
         return FastAction(
             kind="start_recording",
             params={
@@ -358,7 +363,7 @@ def route_fast_path(
                 )
             return None
         if target and len(clean_text(target)) <= 8:
-            matched = match_track_by_query(target, tracks, min_score=0.82)
+            matched = resolve_tracks(target, tracks, intent="play", min_score=0.82).best
             if matched:
                 return FastAction(
                     kind="play_track",
@@ -384,7 +389,7 @@ def route_fast_path(
             return None
         t_len = len(clean_text(target))
         if 2 <= t_len <= 7:
-            matched = match_track_by_query(target, tracks, min_score=0.88)
+            matched = resolve_tracks(target, tracks, intent="play", min_score=0.88).best
             if matched:
                 return FastAction(
                     kind="play_track",

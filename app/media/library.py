@@ -12,7 +12,8 @@ from typing import Any
 
 from app.config import AppConfig
 from app.db.models import Repository
-from app.media.pinyin_utils import MatchResult, clean_text, match_toddler_utterance, match_track_by_query
+from app.media.pinyin_utils import MatchResult, clean_text, match_toddler_utterance
+from app.media.resolver import MatchOutcome, resolve_tracks
 
 logger = logging.getLogger(__name__)
 
@@ -220,15 +221,45 @@ class MediaLibrary:
             add_to_weekly=add_to_weekly,
         )
 
+    async def resolve_track(
+        self,
+        query: str,
+        *,
+        category: str | None = None,
+        author: str = "",
+        intent: str = "play",
+        min_score: float = 0.82,
+        allow_lyrics: bool | None = None,
+    ) -> MatchOutcome:
+        """Resolve a spoken/typed query under strict category/author constraints (no playback side effects)."""
+        tracks = await self.repo.list_tracks(include_blacklisted=False)
+        return resolve_tracks(
+            query,
+            tracks,
+            category=category,
+            author=author,
+            intent=intent,
+            min_score=min_score,
+            allow_lyrics=allow_lyrics,
+        )
+
     async def find_best_match(
         self,
         query: str,
         *,
         category: str | None = None,
         min_score: float = 0.68,
+        author: str = "",
+        intent: str = "play",
     ) -> MatchResult | None:
-        tracks = await self.repo.list_tracks(category=category, include_blacklisted=False)
-        return match_track_by_query(query, tracks, min_score=min_score)
+        outcome = await self.resolve_track(
+            query,
+            category=category,
+            author=author,
+            intent=intent,
+            min_score=min_score,
+        )
+        return outcome.best
 
     async def match_spontaneous_utterance(self, transcript: str) -> MatchResult | None:
         tracks = await self.repo.list_tracks(include_blacklisted=False)

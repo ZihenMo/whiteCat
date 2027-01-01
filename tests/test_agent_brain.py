@@ -239,14 +239,40 @@ def test_llm_prompt_and_play_track_schema_require_explicit_artist_song_execution
     assert "青花" in prompt and "青花瓷" in prompt
     assert "不要用相似歌曲/歌手替换" in prompt
     assert "不要过早或反复反问确认" in prompt
+    assert "讲故事" in prompt and "300到600字" in prompt
+    assert "play_track(category='story')" in prompt
+    assert "绝不能改播儿歌或歌曲" in prompt
 
     play_schema = next(
         tool["function"] for tool in LLM_TOOLS_SCHEMA if tool["function"]["name"] == "play_track"
     )
     desc = play_schema["description"]
     assert "青花" in desc and "青花瓷" in desc
-    assert "直接调用本工具" in desc
+    assert "直接调用" in desc
     assert "不要过早或反复反问确认" in desc
+    assert "category 必填且是硬约束" in desc
+    props = play_schema["parameters"]["properties"]
+    assert "force_online" not in props
+    assert "try_another_version" not in props
+    assert play_schema["parameters"]["required"] == ["query", "category"]
+    assert "manage_track(switch_version)" in desc
+
+
+@pytest.mark.asyncio
+async def test_story_request_keeps_long_reply_and_uses_non_thinking_budget():
+    cfg = AppConfig()
+    client = LMStudioClient(cfg)
+    story = "从前有一只小兔子，它住在大森林里。" * 30
+    assert len(story) > 320
+    fake = _FakeOpenAI([_resp(content=story)])
+    client._client = fake  # type: ignore[assignment]
+
+    resp = await client.chat_with_tools("讲一点长一点的故事。", speaker_kind="adult")
+
+    assert resp.reply_text
+    assert len(resp.reply_text) > 320
+    assert resp.reply_text.endswith("。")
+    assert fake.chat.completions.requests[0]["max_tokens"] >= 768
 
 
 @pytest.mark.asyncio
