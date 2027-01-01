@@ -24,6 +24,7 @@ from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
 from app.audio.chimes import apply_cosine_fades, generate_cue
 from app.audio.echo_gate import looks_like_self_echo
+from app.audio.media_playback import MediaPlaybackService
 from app.audio.player import AudioPlayer, _resample_linear
 from app.audio.work_queue import (
     PRIORITY_CONTROL,
@@ -158,6 +159,7 @@ class InteractionStateMachine:
         self._lyrics_attempted_ids: set[int] = set()
         self._rejected_source_urls: set[str] = set()
         self._recent_played_track_ids: deque[int] = deque(maxlen=12)
+        self.media_playback = MediaPlaybackService(self)
 
     async def _on_playback_idle(self) -> None:
         if self.state == "PLAYING_MEDIA":
@@ -1705,14 +1707,19 @@ class InteractionStateMachine:
         if kind == "play_track":
             track = params["track"]
             prefer = params.get("prefer_mode", "auto")
-            self.memory.clear_pending_action()
-            await self._clear_suspended_memory()
-            await self._set_duck_level(1.0, "play_media")
-            self._remember_played_track(track)
-            await self.player.play_single(track, prefer_mode=prefer)
-            await self._set_state("PLAYING_MEDIA")
-            await self._emit("working_memory", self.memory.to_public_dict())
-            return {"route": "fast", "action": kind, "track_id": track["id"], "title": track["title"]}
+            res = await self.media_playback.play_track_object(
+                track,
+                source="local",
+                prefer_mode=prefer,
+            )
+            return {
+                "route": "fast",
+                "action": kind,
+                "track_id": track["id"],
+                "title": track["title"],
+                "category": res.get("category", ""),
+                "source": "local",
+            }
 
         if kind == "play_artist_queue":
             artist_tracks: list[dict[str, Any]] = list(params.get("tracks") or [])
@@ -1882,7 +1889,7 @@ class InteractionStateMachine:
         exclude_urls: set[str] | None = None,
         before_play: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Search online and play immediately, skipping any rejected URLs."""
+        """Fast-path online search wrapper: delegate acquisition/playback to MediaPlaybackService."""
         if not self.config.media.enable_bilibili_search:
             if before_play is not None:
                 await before_play()
@@ -1891,47 +1898,43 @@ class InteractionStateMachine:
 
         if announce:
             await self.speak(f"马上帮你找{query}，请稍等两秒钟。")
-        try:
-            search_kwargs: dict[str, Any] = {"category": category}
-            if author:
-                search_kwargs["author"] = author
-            if exclude_urls:
-                search_kwargs["exclude_urls"] = exclude_urls
-            track = await self.fetcher.search_and_cache(query, **search_kwargs)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Online fetch failed for '%s': %s", query, exc)
-            if before_play is not None:
-                await before_play()
-            await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
-            return {"ok": False, "route": "fast", "action": "search_error", "query": query, "error": str(exc)}
-
-        if track is None:
-            if before_play is not None:
-                await before_play()
-            await self.speak(f"没有找到其他合适版本的{query}，我们换一首试试吧。")
-            return {"ok": False, "route": "fast", "action": "search_not_found", "query": query}
-
+        result = await self.media_playback.play_track(
+            query=query,
+            author=author,
+            category=category,
+            prefer_mode="audio",
+            allow_local=False,
+            exclude_urls=exclude_urls,
+            before_play=before_play,
+        )
+        if result.get("ok"):
+            result.setdefault("route", "fast")
+            result.setdefault("action", "search_cached_and_played")
+            result.setdefault("query", query)
+            return result
         if before_play is not None:
             await before_play()
-        self.memory.clear_pending_action()
-        await self._clear_suspended_memory()
-        await self._set_duck_level(1.0, "play_media")
-        self._remember_played_track(track)
-        await self.player.play_single(track, prefer_mode="audio")
-        await self._set_state("PLAYING_MEDIA")
-        await self._emit("working_memory", self.memory.to_public_dict())
-        title = str(track.get("title") or query)
-        return {
-            "ok": True,
+        reason = str(result.get("reason") or "")
+        if reason == "search_error":
+            await self.speak(f"网络有点卡顿，待会儿再帮你找{query}吧。")
+            action = "search_error"
+        elif reason == "search_disabled":
+            await self.speak(f"本地曲库还没有{query}，可以先上传进来哦。")
+            action = "search_disabled"
+        else:
+            await self.speak(f"没有找到其他合适版本的{query}，我们换一首试试吧。")
+            action = "search_not_found"
+        failure = {
+            "ok": False,
             "route": "fast",
-            "action": "search_cached_and_played",
+            "action": action,
             "query": query,
-            "track_id": track.get("id"),
-            "title": title,
-            "track": track,
+            "category": category,
+            "reason": reason,
         }
+        if result.get("error"):
+            failure["error"] = result["error"]
+        return failure
 
     def _schedule_notification_speech(
         self, text: str, *, pending_task_id: str | None = None
@@ -2144,52 +2147,11 @@ class InteractionStateMachine:
             return {"ok": True, "action": act, **(ctrl_res if isinstance(ctrl_res, dict) else {})}
 
         if name == "play_background_music":
-            query = str(args.get("query") or "").strip() or "轻柔学习背景音乐"
-            matched = await self.library.find_best_match(query, category="music", min_score=0.82)
-            if not matched:
-                matched = await self.library.find_best_match(query, category="song", min_score=0.82)
-            if matched:
-                if before_play is not None:
-                    await before_play()
-                self.memory.clear_pending_action()
-                await self._clear_suspended_memory()
-                await self._set_duck_level(1.0, "play_media")
-                self._remember_played_track(matched.track)
-                await self.player.play_single(matched.track, prefer_mode="audio")
-                await self._set_state("PLAYING_MEDIA")
-                return {
-                    "ok": True,
-                    "source": "local",
-                    "title": matched.track["title"],
-                    "track_id": matched.track.get("id"),
-                }
-            if not self.config.media.enable_bilibili_search:
-                return {"ok": False, "reason": "search_disabled"}
-            try:
-                track = await self.fetcher.search_and_cache(query, category="background")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Background music fetch failed for '%s': %s", query, exc)
-                return {"ok": False, "reason": "search_error", "error": str(exc)}
-            if not track:
-                return {"ok": False, "reason": "not_found", "query": query}
-            if before_play is not None:
-                await before_play()
-            self.memory.clear_pending_action()
-            await self._clear_suspended_memory()
-            await self._set_duck_level(1.0, "play_media")
-            self._remember_played_track(track)
-            await self.player.play_single(track, prefer_mode="audio")
-            await self._set_state("PLAYING_MEDIA")
-            await self._emit("working_memory", self.memory.to_public_dict())
-            return {
-                "ok": True,
-                "source": "online",
-                "title": str(track.get("title") or query),
-                "track_id": track.get("id"),
-                "query": query,
-            }
+            query = str(args.get("query") or "").strip()
+            return await self.media_playback.play_background_music(
+                query,
+                before_play=before_play,
+            )
 
         if name == "play_weekly_playlist":
             weekly = await self.repo.get_weekly_playlist()
@@ -2209,35 +2171,12 @@ class InteractionStateMachine:
             query = str(args.get("query") or "").strip()
             author = str(args.get("author") or "").strip()
             prefer = str(args.get("prefer_mode") or "auto")
-            category = str(args.get("category") or "song")
-            force_online = bool(args.get("force_online", False))
-            try_another = bool(args.get("try_another_version", False))
-            if try_another:
-                force_online = True
-                cur_t = getattr(self.player.snapshot, "current_track", None)
-                if isinstance(cur_t, dict) and cur_t.get("source_url"):
-                    self._rejected_source_urls.add(str(cur_t["source_url"]).strip())
-            if not force_online and query:
-                matched = await self.library.find_best_match(query, min_score=0.82)
-                if matched:
-                    # If user specified an author and local track has a different author, prefer online search
-                    t_author = str(matched.track.get("author") or "").strip().lower()
-                    if not author or not t_author or author.lower() in t_author or t_author in author.lower():
-                        if before_play is not None:
-                            await before_play()
-                        self.memory.clear_pending_action()
-                        await self._clear_suspended_memory()
-                        await self._set_duck_level(1.0, "play_media")
-                        self._remember_played_track(matched.track)
-                        await self.player.play_single(matched.track, prefer_mode=prefer)
-                        await self._set_state("PLAYING_MEDIA")
-                        return {"ok": True, "source": "local", "title": matched.track["title"]}
-            return await self._search_and_play_online(
-                query,
+            category = str(args.get("category") or "").strip().lower()
+            return await self.media_playback.play_track(
+                query=query,
                 author=author,
                 category=category,
-                announce=False,
-                exclude_urls=self._rejected_source_urls if (try_another or force_online) else None,
+                prefer_mode=prefer,
                 before_play=before_play,
             )
 
@@ -2248,7 +2187,11 @@ class InteractionStateMachine:
             if speaker and speaker.is_adult:
                 return {"ok": False, "reason": "ignored_adult_speaker"}
             title = str(args.get("title") or "").strip()
-            matched = await self.library.find_best_match(title, min_score=0.72) if title else None
+            matched = (
+                await self.library.find_best_match(title, min_score=0.72, intent="recite_match")
+                if title
+                else None
+            )
             if matched:
                 moment = await self._capture_auto_utterance(
                     matched.track,
@@ -2261,7 +2204,11 @@ class InteractionStateMachine:
 
         if name == "start_recording_mode":
             title = str(args.get("target_title") or "").strip()
-            matched = await self.library.find_best_match(title, min_score=0.60) if title else None
+            matched = (
+                await self.library.find_best_match(title, min_score=0.60, intent="named_play")
+                if title
+                else None
+            )
             await self._clear_suspended_memory()
             return await self.start_recording_mode(
                 target_track=matched.track if matched else None,
@@ -2420,13 +2367,17 @@ class InteractionStateMachine:
 
             if not new_title:
                 return {"ok": False, "reason": "missing_title"}
-            return await self._search_and_play_online(
-                new_title,
+            result = await self.media_playback.play_track(
+                query=new_title,
                 author=new_author,
                 category=new_category,
-                announce=False,
+                prefer_mode="auto",
+                allow_local=False,
                 exclude_urls=self._rejected_source_urls,
                 before_play=before_play,
             )
+            if result.get("ok"):
+                result.setdefault("action", "switch_version")
+            return result
 
         return {"ok": False, "reason": f"unknown_manage_action:{action}"}

@@ -336,7 +336,17 @@ class Qwen3TTSEngine:
                 buf += sent
         if buf:
             chunks.append(buf)
-        return chunks or [cleaned]
+        # Hard-split any punctuation-less overlong segment so each generation stays bounded.
+        bounded: list[str] = []
+        for chunk in chunks or [cleaned]:
+            if len(chunk) <= max_chars:
+                bounded.append(chunk)
+                continue
+            for start in range(0, len(chunk), max_chars):
+                piece = chunk[start : start + max_chars].strip()
+                if piece:
+                    bounded.append(piece)
+        return bounded or [cleaned]
 
     @staticmethod
     def _atempo_stretch(pcm: np.ndarray, sr: int, speed: float) -> np.ndarray:
@@ -400,86 +410,97 @@ class Qwen3TTSEngine:
         poetic: bool = False,
         speaker: str | None = None,
     ) -> Iterator[tuple[np.ndarray, int]]:
-        """Yield PCM chunks from a single Qwen3-TTS generation so prosody and loudness stay consistent."""
+        """Yield PCM chunks from Qwen3-TTS, splitting long stories across bounded streaming generations."""
         cleaned = sanitize_tts_text(text)
         if not cleaned or self._model is None or not self.can_stream(poetic=poetic, speed=speed):
             return
 
         my_seq = self._cancel_seq
         resolved_speaker = self._resolve_speaker_name(speaker) if speaker else self.speaker
-        gen_kwargs: dict[str, Any] = {
-            "text": cleaned,
-            "language": "Chinese",
-            "speaker": resolved_speaker,
-            "max_new_tokens": estimate_max_new_tokens(
-                cleaned, cap=_TTS_MAX_NEW_TOKENS_STREAM
-            ),
-        }
-        if getattr(self, "_supports_stream_repetition_penalty", False):
-            gen_kwargs["repetition_penalty"] = _TTS_REPETITION_PENALTY
+        chunks = self._chunk_text(cleaned, max_chars=160)
 
         with self._infer_lock:
             if my_seq != self._cancel_seq:
                 return
-            stream = self._model.generate_custom_voice_streaming(**gen_kwargs)
             first = True
             played_sec = 0.0
             max_sec = max_audio_seconds_for_text(cleaned, poetic=poetic)
-            try:
-                for audio, sr, timing in stream:
-                    if my_seq != self._cancel_seq:
-                        break
-                    if hasattr(audio, "detach"):
-                        audio = audio.detach().float().cpu().numpy()
-                    samples = np.asarray(audio, dtype=np.float32).squeeze()
-                    if samples.ndim == 0 or samples.size == 0:
-                        continue
-                    sr_int = int(sr)
-                    chunk_sec = samples.size / float(max(1, sr_int))
-                    if played_sec + chunk_sec > max_sec:
-                        keep = max(0, int((max_sec - played_sec) * sr_int))
-                        if keep > 0:
-                            trimmed = apply_cosine_fades(
-                                samples[:keep],
+            truncated = False
+            for chunk_idx, chunk_text in enumerate(chunks):
+                if my_seq != self._cancel_seq or truncated:
+                    break
+                gen_kwargs: dict[str, Any] = {
+                    "text": chunk_text,
+                    "language": "Chinese",
+                    "speaker": resolved_speaker,
+                    "max_new_tokens": estimate_max_new_tokens(
+                        chunk_text, cap=_TTS_MAX_NEW_TOKENS_STREAM
+                    ),
+                }
+                if getattr(self, "_supports_stream_repetition_penalty", False):
+                    gen_kwargs["repetition_penalty"] = _TTS_REPETITION_PENALTY
+                stream = self._model.generate_custom_voice_streaming(**gen_kwargs)
+                is_last_chunk = chunk_idx == len(chunks) - 1
+                try:
+                    for audio, sr, timing in stream:
+                        if my_seq != self._cancel_seq:
+                            truncated = True
+                            break
+                        if hasattr(audio, "detach"):
+                            audio = audio.detach().float().cpu().numpy()
+                        samples = np.asarray(audio, dtype=np.float32).squeeze()
+                        if samples.ndim == 0 or samples.size == 0:
+                            continue
+                        sr_int = int(sr)
+                        chunk_sec = samples.size / float(max(1, sr_int))
+                        if played_sec + chunk_sec > max_sec:
+                            keep = max(0, int((max_sec - played_sec) * sr_int))
+                            if keep > 0:
+                                trimmed = apply_cosine_fades(
+                                    samples[:keep],
+                                    sr_int,
+                                    fade_in_ms=25.0 if first else 0.0,
+                                    fade_out_ms=160.0,
+                                )
+                                yield trimmed, sr_int
+                            logger.warning(
+                                "[TTS-GUARD] stream truncated at %.1fs (text_len=%d)",
+                                max_sec,
+                                len(cleaned),
+                            )
+                            truncated = True
+                            break
+                        played_sec += chunk_sec
+                        is_final = (
+                            bool(timing.get("is_final")) if isinstance(timing, dict) else False
+                        ) and is_last_chunk
+                        yield (
+                            apply_cosine_fades(
+                                samples,
                                 sr_int,
                                 fade_in_ms=25.0 if first else 0.0,
-                                fade_out_ms=160.0,
-                            )
-                            yield trimmed, sr_int
-                        logger.warning(
-                            "[TTS-GUARD] stream truncated at %.1fs (text_len=%d)",
-                            max_sec,
-                            len(cleaned),
-                        )
-                        break
-                    played_sec += chunk_sec
-                    is_final = bool(timing.get("is_final")) if isinstance(timing, dict) else False
-                    yield (
-                        apply_cosine_fades(
-                            samples,
+                                fade_out_ms=240.0 if is_final else 0.0,
+                            ),
                             sr_int,
-                            fade_in_ms=25.0 if first else 0.0,
-                            fade_out_ms=240.0 if is_final else 0.0,
-                        ),
-                        sr_int,
-                    )
-                    first = False
-            except Exception as exc:
-                logger.warning("Qwen3-TTS streaming synthesis failed: %s", exc)
-            finally:
-                try:
-                    close = getattr(stream, "close", None)
-                    if callable(close):
-                        close()
-                except Exception:
-                    pass
-                try:
-                    import torch
+                        )
+                        first = False
+                except Exception as exc:
+                    logger.warning("Qwen3-TTS streaming synthesis failed: %s", exc)
+                    truncated = True
+                finally:
+                    try:
+                        close = getattr(stream, "close", None)
+                        if callable(close):
+                            close()
+                    except Exception:
+                        pass
+            try:
+                import torch
 
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     async def synthesize(
         self,

@@ -88,29 +88,54 @@ def _collapse_repeats(tokens: list[str]) -> list[str]:
     return out
 
 
-def match_track_by_query(
+def _collapse_text_repeats(text: str) -> str:
+    """Collapse 4+ repeated characters (e.g. '鹅鹅鹅鹅鹅' -> '鹅鹅鹅') for toddler speech matching."""
+    return re.sub(r"(.)\1{3,}", r"\1\1\1", text or "")
+
+
+def authors_match(query_author: str, track_author: str) -> bool:
+    """Compare requested artist/author with a track author, tolerating ASR homophones via fuzzy pinyin."""
+    qa = clean_text(query_author)
+    if not qa:
+        return True
+    ta = clean_text(track_author)
+    if not ta:
+        return False
+    if qa in ta or ta in qa:
+        return True
+    qf = to_fuzzy_pinyin_str(qa)
+    tf = to_fuzzy_pinyin_str(ta)
+    if not qf or not tf:
+        return False
+    if qf == tf:
+        return True
+    return SequenceMatcher(None, qf, tf).ratio() >= 0.82
+
+
+def rank_tracks_by_query(
     query: str,
     tracks: list[dict[str, Any]],
     *,
-    min_score: float = 0.62,
-) -> MatchResult | None:
-    """Match a spoken or typed query against track titles and lyrics.
+    allow_lyrics: bool = True,
+    category: str | None = None,
+    author: str = "",
+) -> list[MatchResult]:
+    """Return all candidate tracks ranked by score under the matching policy.
 
-    Priority:
-    1. Exact or substring title match (e.g. "小燕子" -> 《小燕子》)
-    2. Fuzzy pinyin title match (e.g. "小眼子" / "永鹅" -> 《小燕子》/《咏鹅》)
-    3. Exact or fuzzy lyric clause match (e.g. "鹅鹅鹅" -> 《咏鹅》, "床前明月光" -> 《静夜思》)
+    Title matching is always allowed. Lyric matching is opt-in and clause-level only:
+    a short query must match a whole clause / opening line or a high-similarity clause,
+    never an arbitrary substring spanning word boundaries (e.g. '狼来了' must not match
+    '大灰狼来了').
     """
-    q_clean = clean_text(query)
-    if not q_clean:
-        return None
+    raw_q_clean = clean_text(query)
+    if not raw_q_clean:
+        return []
+    q_clean = _collapse_text_repeats(raw_q_clean)
     q_tokens = _collapse_repeats(to_pinyin_tokens(q_clean))
     if not q_tokens:
-        return None
+        return []
     q_fuzzy = "".join(fuzzy_syllable(t) for t in q_tokens)
     q_fuzzy_spaced = " ".join(fuzzy_syllable(t) for t in q_tokens)
-
-    best: MatchResult | None = None
 
     # Detect "<artist>的<song>" queries (e.g. "五月天的温柔"):
     # never let a track titled only "<artist>" (e.g. "五月天") hijack the match when "<song>" is unmatched.
@@ -121,103 +146,122 @@ def match_track_by_query(
         poss_artist = poss_m.group(1)
         poss_song = poss_m.group(2)
 
+    ranked: list[MatchResult] = []
     for track in tracks:
         if track.get("is_blacklisted"):
+            continue
+        if category and str(track.get("category") or "") != category:
+            continue
+        if author and not authors_match(author, str(track.get("author") or "")):
             continue
         title = track.get("title") or ""
         t_clean = clean_text(title)
         if not t_clean:
             continue
 
+        track_best: MatchResult | None = None
+
+        def _consider(score: float, match_type: str, snippet: str) -> None:
+            nonlocal track_best
+            if track_best is None or score > track_best.score:
+                track_best = MatchResult(
+                    track=track,
+                    score=score,
+                    match_type=match_type,
+                    matched_snippet=snippet,
+                )
+
         if poss_artist and poss_song:
             # Skip tracks that only match the artist part (e.g. "五月天") and miss the actual song ("温柔")
             if (t_clean == poss_artist or t_clean in poss_artist) and poss_song not in t_clean:
                 continue
-            # If the track matches the song part ("温柔"), check artist alignment cleanly
             if t_clean == poss_song:
                 t_author = clean_text(str(track.get("author") or ""))
                 bonus = 0.04 if (t_author and (poss_artist in t_author or t_author in poss_artist)) else 0.0
-                score = min(1.0, 0.96 + bonus)
-                if best is None or score > best.score:
-                    best = MatchResult(track=track, score=score, match_type="exact_title", matched_snippet=title)
+                _consider(min(1.0, 0.96 + bonus), "exact_title", title)
+                ranked.append(track_best)  # type: ignore[arg-type]
                 continue
 
         # 1. Exact / containment on title
         if q_clean == t_clean:
-            return MatchResult(track=track, score=1.0, match_type="exact_title", matched_snippet=title)
-        if len(t_clean) >= 2 and (t_clean in q_clean or (len(q_clean) >= 2 and q_clean in t_clean)):
+            ranked.append(MatchResult(track=track, score=1.0, match_type="exact_title", matched_snippet=title))
+            continue
+        if len(t_clean) >= 2 and (
+            t_clean in q_clean or (len(q_clean) >= 2 and q_clean in t_clean)
+        ):
             ratio = min(len(q_clean), len(t_clean)) / max(len(q_clean), len(t_clean))
-            score = 0.88 + 0.10 * ratio
-            if best is None or score > best.score:
-                best = MatchResult(track=track, score=score, match_type="exact_title", matched_snippet=title)
+            _consider(0.88 + 0.10 * ratio, "exact_title", title)
 
         # 2. Fuzzy pinyin on title
         t_tokens = to_pinyin_tokens(t_clean)
         t_fuzzy = "".join(fuzzy_syllable(t) for t in t_tokens)
         if t_fuzzy:
             if q_fuzzy == t_fuzzy:
-                score = 0.94
-                if best is None or score > best.score:
-                    best = MatchResult(track=track, score=score, match_type="fuzzy_title", matched_snippet=title)
+                _consider(0.94, "fuzzy_title", title)
             elif len(t_tokens) >= 2 and len(t_fuzzy) >= 4 and t_fuzzy in q_fuzzy:
-                score = 0.85
-                if best is None or score > best.score:
-                    best = MatchResult(track=track, score=score, match_type="fuzzy_title", matched_snippet=title)
+                _consider(0.85, "fuzzy_title", title)
             elif len(q_tokens) >= 2 and len(t_tokens) >= 2:
                 # Compare syllable-level similarity to tolerate 1-character mispronunciation
-                sim = SequenceMatcher(None, q_fuzzy_spaced, " ".join(fuzzy_syllable(t) for t in t_tokens)).ratio()
-                if sim >= 0.72 and (best is None or sim > best.score):
-                    best = MatchResult(track=track, score=sim, match_type="fuzzy_title", matched_snippet=title)
+                sim = SequenceMatcher(
+                    None, q_fuzzy_spaced, " ".join(fuzzy_syllable(t) for t in t_tokens)
+                ).ratio()
+                if sim >= 0.72:
+                    _consider(sim, "fuzzy_title", title)
 
-        # 3. Lyric clause matching (critical for toddler reciting "鹅鹅鹅", "床前明月光", etc.)
+        # 3. Strict clause/title-opening lyric match (for lyric fragments & toddler recitation)
         lyrics = track.get("lyrics_text") or ""
-        if lyrics and len(q_tokens) >= 2:
-            clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(lyrics) if clean_text(c)]
-            # Also handle opening 3-char repeating phrases like "鹅，鹅，鹅"
+        if allow_lyrics and lyrics and len(q_tokens) >= 2:
             lyrics_clean = clean_text(lyrics)
-            lyrics_tokens = to_pinyin_tokens(lyrics_clean)
-            lyrics_fuzzy = "".join(fuzzy_syllable(t) for t in lyrics_tokens)
+            # Opening line match (handles '鹅鹅鹅' / '小燕子穿花衣' style openings)
+            if len(q_clean) >= 2 and lyrics_clean.startswith(q_clean):
+                _consider(0.93, "lyric_clause", q_clean)
+            clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(lyrics) if clean_text(c)]
+            for clause in clauses:
+                c_clean = clean_text(clause)
+                if len(c_clean) < 2:
+                    continue
+                if q_clean == c_clean:
+                    _consider(0.93, "lyric_clause", clause)
+                    continue
+                if len(c_clean) < 3 or len(q_clean) < 3:
+                    continue
+                # Reject short queries that are only a fragment of a longer clause
+                # (e.g. '狼来了' inside '大灰狼来了'): require comparable length first.
+                length_ratio = min(len(q_clean), len(c_clean)) / max(len(q_clean), len(c_clean))
+                if length_ratio < 0.72:
+                    continue
+                c_tokens = to_pinyin_tokens(c_clean)
+                c_fuzzy_spaced = " ".join(fuzzy_syllable(t) for t in c_tokens)
+                sim = SequenceMatcher(None, q_fuzzy_spaced, c_fuzzy_spaced).ratio()
+                if sim >= 0.80:
+                    _consider(sim, "lyric_fuzzy", clause)
 
-            # Direct text containment on cleaned lyrics (at least 3 chars, or >= 2 chars when exact opening)
-            if (len(q_clean) >= 3 and q_clean in lyrics_clean) or (
-                len(q_clean) >= 2 and lyrics_clean.startswith(q_clean)
-            ):
-                score = 0.93
-                if best is None or score > best.score:
-                    best = MatchResult(
-                        track=track,
-                        score=score,
-                        match_type="lyric_clause",
-                        matched_snippet=q_clean,
-                    )
-            elif len(q_tokens) >= 3 and q_fuzzy in lyrics_fuzzy:
-                score = 0.90
-                if best is None or score > best.score:
-                    best = MatchResult(
-                        track=track,
-                        score=score,
-                        match_type="lyric_fuzzy",
-                        matched_snippet=q_clean,
-                    )
-            else:
-                # Check per-clause similarity (e.g. toddler says "床前明月光" with 1 wrong syllable)
-                for clause in clauses:
-                    c_clean = clean_text(clause)
-                    if len(c_clean) < 3:
-                        continue
-                    c_tokens = to_pinyin_tokens(c_clean)
-                    c_fuzzy_spaced = " ".join(fuzzy_syllable(t) for t in c_tokens)
-                    sim = SequenceMatcher(None, q_fuzzy_spaced, c_fuzzy_spaced).ratio()
-                    if sim >= 0.78 and (best is None or sim > best.score):
-                        best = MatchResult(
-                            track=track,
-                            score=sim,
-                            match_type="lyric_fuzzy",
-                            matched_snippet=clause,
-                        )
+        if track_best is not None:
+            ranked.append(track_best)
 
-    if best is not None and best.score >= min_score:
-        return best
+    ranked.sort(key=lambda r: r.score, reverse=True)
+    return ranked
+
+
+def match_track_by_query(
+    query: str,
+    tracks: list[dict[str, Any]],
+    *,
+    min_score: float = 0.62,
+    allow_lyrics: bool = True,
+    category: str | None = None,
+    author: str = "",
+) -> MatchResult | None:
+    """Match a spoken or typed query against track titles (and optionally lyric clauses)."""
+    ranked = rank_tracks_by_query(
+        query,
+        tracks,
+        allow_lyrics=allow_lyrics,
+        category=category,
+        author=author,
+    )
+    if ranked and ranked[0].score >= min_score:
+        return ranked[0]
     return None
 
 
@@ -232,7 +276,6 @@ def match_toddler_utterance(
     cleaned = clean_text(transcript)
     if len(cleaned) < 2:
         return None
-    # Strip trailing toddler filler/particles if present
     result = match_track_by_query(cleaned, tracks, min_score=0.80)
     if result is None:
         return None

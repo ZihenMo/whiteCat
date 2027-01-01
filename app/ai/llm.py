@@ -124,13 +124,14 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "function": {
             "name": "play_track",
             "description": (
-                "点播一首已经明确歌名的儿歌、普通歌曲、儿童故事或古诗（本地优先，未命中自动联网搜索并缓存）。"
+                "按类别播放一首明确的儿歌、普通歌曲、儿童故事或古诗（本地优先，未命中按同一类别自动联网搜索并缓存）。"
                 "重要规则：\n"
-                "1) 调用前必须主动修正语音错别字并还原为干净、准确的正式歌名（去掉“播放/放一首/儿歌/那首/台词是”等指令词，例如“小兔子儿歌”应还原为“小兔子乖乖”或“小白兔乖乖”）；\n"
-                "2) 准确区分分类：song=儿歌/童谣，music=普通流行歌曲/成人歌曲/纯音乐，poem=古诗/诗词，story=儿童故事；\n"
-                "3) 如果用户只说了歌手名（如“五月天”“周杰伦”）或模糊歌词片段、完全没有给出具体歌名，才不要立即调用本工具，请先口头回答推断出的歌名或推荐1~2首代表作，等用户确认歌名后再调用本工具；\n"
-                "4) 若用户要的是学习/背景音乐、轻音乐或纯音乐，请改用 play_background_music；\n"
-                "5) 用户同时说了歌手名和歌名（含同音错字，如“周传雄的青花”）时，直接调用本工具，歌名填 query、歌手填 author；不要用相似歌曲/歌手替换（如把《青花》换成周杰伦《青花瓷》），不要过早或反复反问确认；用户纠正后按新信息直接重查。"
+                "1) 先修正语音错别字，query 只填正式歌名/诗名/故事名（去掉“播放/放一首/儿歌/那首”等指令词，如“小兔子儿歌”→“小兔子乖乖”），author 单独填歌手/作者；\n"
+                "2) category 必填且是硬约束：song=儿歌/童谣，music=普通流行歌曲/纯音乐，poem=古诗/诗词，story=儿童故事；请求故事/古诗时绝不能改成播放儿歌或歌曲；\n"
+                "3) 用户只说歌手名（如“五月天”“周杰伦”）或模糊歌词片段、没有给出具体歌名时，先口头推荐/确认，不要立即调用；\n"
+                "4) 学习/背景音乐、轻音乐、纯音乐改用 play_background_music；\n"
+                "5) 用户同时给出歌手+歌名（含同音错字，如“周传雄的青花”）时直接调用，query/author 分开填；不要用相似歌曲或歌手替换（如把《青花》换成《青花瓷》），不要过早或反复反问确认，用户纠正后按新信息直接重查；\n"
+                "6) 版本纠错、重新搜索或跳过已放过的版本改用 manage_track(switch_version)。"
             ),
             "parameters": {
                 "type": "object",
@@ -151,18 +152,10 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "category": {
                         "type": "string",
                         "enum": ["song", "music", "poem", "story"],
-                        "description": "song=儿歌/童谣，music=普通歌曲/流行歌/纯音乐，poem=古诗/诗词，story=儿童故事",
-                    },
-                    "force_online": {
-                        "type": "boolean",
-                        "description": "当用户在纠正之前放错的歌、或要求重搜时设为 true，跳过本地缓存直接联网搜索",
-                    },
-                    "try_another_version": {
-                        "type": "boolean",
-                        "description": "当用户嫌当前版本不对（如 Live 版、翻唱版）要求换个版本重搜时设为 true，系统会自动跳过已放过的链接并播下一个候选版本",
+                        "description": "必填硬约束：song=儿歌/童谣，music=普通歌曲/流行歌/纯音乐，poem=古诗/诗词，story=儿童故事；不可跨类替代",
                     },
                 },
-                "required": ["query"],
+                "required": ["query", "category"],
             },
         },
     },
@@ -369,6 +362,16 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
 ]
 
 
+_STORY_REQUEST_RE = re.compile(
+    r"(?:(?:讲|说|来|读|听).{0,8}故事|儿童故事|睡前故事|故事.{0,4}长一点)"
+)
+
+
+def is_story_request(text: str) -> bool:
+    """True when the user asks for a story/narration, allowing a longer reply budget."""
+    return bool(_STORY_REQUEST_RE.search(text or ""))
+
+
 @dataclass(slots=True)
 class ToolInvocation:
     name: str
@@ -457,13 +460,14 @@ class LMStudioClient:
             f"你是名为“{role}”的家庭智能语音助手（“{role}”只是唤醒词和名字，不做任何动物角色扮演）。\n"
             f"家庭成员包括大人（父母）和一位约{months}个月大的{child}。系统会附带声学说话人特征（大人 / 幼儿 / 未知），请严格按说话对象回应：\n"
             "1. 当说话人是大人（或提出育儿建议、生活常识、百科问答、点歌/纠错指令）："
-            "以自然、真诚、专业、简洁的成年人口语直接作答（约80到220字，适合语音播报），严禁把大人当宝宝哄，也绝对不要调用 record_toddler_utterance！\n"
+            "以自然、真诚、专业、简洁的成年人口语直接作答（约80到220字，适合语音播报；讲故事时不受此限制，可讲300到600字完整故事），严禁把大人当宝宝哄，也绝对不要调用 record_toddler_utterance！\n"
             "2. 当说话人是约2岁宝宝：用温和亲切、有画面感的1到2句简短口语回应。\n"
-            "3. 主动修正歌名、模糊找歌先确认、听懂纠错自我修复（非常重要！）：用户输入来自语音识别（ASR），常有同音错别字或口语废话。"
-            "当用户明确点了某首歌（如“放五月天的温柔”“放小兔子儿歌”），调用 `play_track` 时必须把歌名和歌手分开填（如 `query='温柔', author='五月天', category='music'`，绝不要把歌手名和指令词混进歌名），并准确区分 `song`（儿歌）与 `music`（普通流行歌曲/纯音乐）。"
+            "3. 主动修正歌名、模糊找歌先确认、分类绝不串台（非常重要！）：用户输入来自语音识别（ASR），常有同音错别字或口语废话。"
+            "当用户明确点了某首歌/故事/古诗（如“放五月天的温柔”“放小兔子儿歌”“狼来了的故事”），调用 `play_track` 时必须把名称和作者分开填（如 `query='温柔', author='五月天', category='music'`），并准确选择 `category`：song=儿歌，music=普通歌曲/纯音乐，poem=古诗，story=儿童故事，绝不能把故事或古诗请求改成播放儿歌/歌曲。"
             "用户同时给出歌手和歌名（哪怕 ASR 有同音错字，如“周从雄的青花”）时，直接调用 `play_track`（如 `query='青花', author='周传雄', category='music'`）；不要用相似歌曲/歌手替换（如把《青花》当成《青花瓷》），不要过早或反复反问确认；用户纠正后按新信息直接重查。"
             "如果用户**只说了歌手名**（如“听五月天”）或**只说了模糊歌词片段**且完全没有给出具体歌名，**不要直接调用 `play_track` 缓存播放**，先用简短口语给出你猜到的歌名或 1～2 首推荐曲目向用户确认，等用户确认歌名后再调用 `play_track` 播放！"
             "如果用户明确纠错（如“放错了，五月天是歌手我要听温柔”“这个是 Live 版，换一个版本”“把刚才那首删掉/改成小白兔”），结合系统消息里的“当前/最近播放曲目”立即调用 `manage_track`（`switch_version` / `rename` / `delete`）自行修正、跳过已放过的错链接并换播新版本。\n"
+            "3.2 讲故事：用户只说“讲故事/讲个长一点的故事”且没有指定具体故事名时，可以直接用中文口语讲一个适龄、完整的300到600字故事（自然分段，不要提纲、标题或列表），也可以调用 `play_track(category='story')` 按类别关键词（如“儿童故事”“睡前故事”）找故事音频；两条路都可以，但绝不能改播儿歌或歌曲，也不要擅自编造一个具体故事名当成已有故事去搜。用户指定了具体故事名时，优先调用 `play_track(query=故事名, category='story')`，找不到就如实说明并可以直接现讲一个故事。如果工具返回失败或类别不符，必须如实说明或改为直接讲故事，不能声称已经播放成功。\n"
             "3.1 背景音乐与古诗严格分开：用户说“学习用的背景音乐/背景音乐/轻音乐/纯音乐”时必须调用 `play_background_music`，绝不能调用 `play_weekly_playlist` 或 `play_track(category=poem)` 用古诗充当背景音乐；`play_weekly_playlist` 只用于“本周磨耳朵/主听清单/听古诗”。\n"
             "4. 当前日期、星期、时间以系统消息中的“当前本地时间”“日期参照”和“农历”为准，不要凭记忆猜测；"
             "凡是明天、后天、星期几、几号、跨年、农历、生肖、干支等问题，必须按系统给出的日期逐日核对后再回答；"
@@ -492,13 +496,13 @@ class LMStudioClient:
         return ""
 
     @staticmethod
-    def _usable_reply(raw_content: str, reasoning_text: str = "") -> str:
+    def _usable_reply(raw_content: str, reasoning_text: str = "", *, max_chars: int = 320) -> str:
         """Return clean spoken reply text, or empty string if content is thinking-only or a reasoning leak."""
         if not raw_content:
             return ""
         if looks_like_reasoning_leak(raw_content, reasoning_text):
             return ""
-        return clean_spoken_reply(raw_content, max_chars=320)
+        return clean_spoken_reply(raw_content, max_chars=max_chars)
 
     def _completion_kwargs(
         self,
@@ -507,13 +511,15 @@ class LMStudioClient:
         *,
         allow_tools: bool,
         disable_thinking_override: bool | None = None,
+        min_max_tokens: int = 0,
     ) -> dict[str, Any]:
         disable_thinking = (
             self.config.llm.disable_thinking
             if disable_thinking_override is None
             else disable_thinking_override
         )
-        max_tokens = self.config.llm.max_tokens
+        base_max_tokens = max(int(self.config.llm.max_tokens), int(min_max_tokens), 64)
+        max_tokens = base_max_tokens
         extra_body: dict[str, Any]
         if disable_thinking:
             extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
@@ -522,7 +528,7 @@ class LMStudioClient:
                 getattr(self.config.llm, "thinking_budget_tokens", 128)
             )
             # Local servers (e.g. Strata) count reasoning + answer tokens together against max_tokens.
-            max_tokens = min(1024, max(int(self.config.llm.max_tokens), 64) + budget)
+            max_tokens = min(1024, base_max_tokens + budget)
             extra_body = {
                 "chat_template_kwargs": {"enable_thinking": True},
                 "thinking_budget": budget,
@@ -604,6 +610,9 @@ class LMStudioClient:
         used_fallback = False
         error = ""
         info_tool_used = False
+        story_turn = is_story_request(user_text)
+        reply_max_chars = 900 if story_turn else 320
+        min_max_tokens = 768 if story_turn else 0
 
         try:
             async with asyncio.timeout(total_budget):
@@ -622,7 +631,12 @@ class LMStudioClient:
                         )
                     round_t0 = time.monotonic()
                     completion = await self._client.chat.completions.create(
-                        **self._completion_kwargs(model_id, messages, allow_tools=not force_text)
+                        **self._completion_kwargs(
+                            model_id,
+                            messages,
+                            allow_tools=not force_text,
+                            min_max_tokens=min_max_tokens,
+                        )
                     )
                     choice_obj = completion.choices[0]
                     choice = choice_obj.message
@@ -630,7 +644,9 @@ class LMStudioClient:
                     reasoning_text = self._extract_reasoning(choice)
                     raw_content = choice.content or ""
                     raw_calls = [] if force_text else list(choice.tool_calls or [])
-                    usable_content = self._usable_reply(raw_content, reasoning_text)
+                    usable_content = self._usable_reply(
+                        raw_content, reasoning_text, max_chars=reply_max_chars
+                    )
 
                     retry_reason = ""
                     if not raw_calls:
@@ -666,6 +682,7 @@ class LMStudioClient:
                                 retry_messages,
                                 allow_tools=not force_text,
                                 disable_thinking_override=True,
+                                min_max_tokens=min_max_tokens,
                             )
                         )
                         choice_obj = completion.choices[0]
@@ -674,7 +691,9 @@ class LMStudioClient:
                         reasoning_text = self._extract_reasoning(choice)
                         raw_content = choice.content or ""
                         raw_calls = [] if force_text else list(choice.tool_calls or [])
-                        usable_content = self._usable_reply(raw_content, reasoning_text)
+                        usable_content = self._usable_reply(
+                        raw_content, reasoning_text, max_chars=reply_max_chars
+                    )
 
                     if not raw_calls:
                         final_reply = usable_content
