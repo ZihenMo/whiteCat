@@ -66,7 +66,8 @@ AiBot/
 │   ├── main.py                     # FastAPI 入口，支持 HTTP(8686) + HTTPS(8443) 双栈同时监听
 │   ├── config.py                   # Pydantic 配置模型与环境变量覆盖
 │   ├── runtime.py                  # 运行时装配、持久化设置热更新、WebSocket 广播
-│   ├── db/                         # SQLite 异步仓储（tracks/playlists/play_logs/toddler_moments/dialogue_logs）
+│   ├── db/                         # SQLite 异步仓储（tracks/playlists/play_logs/toddler_moments/dialogue_logs/reminders）
+│   ├── reminders/                  # 提醒策略 Planner 与 ReminderService（创建/确认/计划/每日播报）
 │   ├── audio/                      # 单声道音频播放引擎、合成提示音、统一输入管线与状态机
 │   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice、Qwen3-TTS-0.6B、本地快车道、Strata 客户端
 │   ├── media/                      # 拼音与诗句模糊匹配、本地曲库扫描、B站安全检索与响度标准化缓存
@@ -235,6 +236,13 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - `utterance_merge_gap_ms` 默认由 `800` 降为 `400`、`utterance_semantic_incomplete_wait_ms` 默认由 `1200` 降为 `600`，旧 `config.yaml` 不写这些字段时自动采用新默认值；
     - 语义端点就绪且判定完成时 VAD 吐段后立即提交（不等待 gap/续接窗口）；判定未完成时仅等待一次 `600ms` 续接窗口，窗口内续接语音继续合并；语义不可用时只保留一次 `400ms` 短间隙合并相邻段，不再叠加第二层长等待；
     - 自动化测试覆盖：语义完成即时提交、默认 400ms 单层间隙合并与超时成轮、默认 600ms 续接窗口合并与超时提交、VAD 静音默认值与配置生效（含 `runtime` 装配透传）。
+
+14. **备忘录与提醒：语音记录、智能提醒策略、每日首次成年对话播报与 Web 管理列表**（`app/reminders/**`、`app/db/database.py`、`app/db/models.py`、`app/ai/llm.py`、`app/audio/state_machine.py`、`app/audio/work_queue.py`、`app/api/routes_reminders.py`、`app/config.py`、`app/main.py`、`app/web/**`）
+    - **数据层**：新增 `reminders` 与 `reminder_events` 表（`CREATE TABLE IF NOT EXISTS`，旧库初始化不破坏已有表），`Repository` 提供创建/更新/完成/取消/列表/事件标记与成年用户活跃度查询；状态含 `pending_confirmation / active / completed / cancelled`。
+    - **语音用法**：对白猫说“15号提醒我洗车”“明天下午三点提醒我开会”等即可触发提醒意图；LLM 按系统注入的当前本地日期解析相对日期，缺事项或日期只追问缺少的关键信息（地点/备注可选不阻塞），信息完整时创建待确认记录并回读一次（如“好的，1月15日洗车，对吗？”），用户确认后转 `active` 并自动生成计划事件；说“做完了 / 不用提醒了 / 改成… / 晚点再提醒 / 我有哪些提醒”走 `manage_reminder`（`confirm/update/cancel/complete/snooze/list`）。不会反问“那我14号提醒你吗”这类内部计划问题。
+    - **提醒策略阈值**（`app/reminders/planner.py`，固定 `now` 可注入）：`rare_user = 最近7天成年对话自然日数 <= 2 或 距上次成年对话 >= 3 天`（可通过 `config.yaml` 的 `reminders.rare_active_days_7d`、`reminders.rare_days_since_last` 调整，默认启用）。到期日距创建日 ≥ 4 天：low 前1天；normal 正常前2/1天、rare 前5/1天；high 正常前3/1天、rare 前5/1天。间隔 1～3 天：low/normal 前1天，high 前2/1天（仅保留未来点）。间隔 ≤ 24 小时的时间型任务：high 前2小时+前30分钟、normal 前45分钟、low 前15分钟；全天日期型不生成小时级计划。到期日当天若此前没有任何已送达事件，首次成年对话补一条 `due_fallback`；若此前已送达过至少一次则不再加当天第3次提醒；逾期后每次成年对话都会以“已逾期”继续提示，同一提醒同一天最多一次，直到完成/取消。
+    - **每日首次成年对话播报**：仅在成年用户轮次（`speaker.is_adult`）触发，宝宝说话不触发也不消耗当天提醒；多个待提醒合并为一次确定性中文播报（“提醒一下：明天要洗车。” / “提醒一下：今天要洗车。” / “提醒一下，1月15日的洗车已经过了哦。”），在正常回复前插入、不打断本轮指令；播报被取消/异常时撤回 `sent` 标记以便重试。
+    - **Web API 与页面**：新增 `GET/POST /api/reminders`、`PATCH/DELETE /api/reminders/{id}`、`POST /api/reminders/{id}/complete`、`POST /api/reminders/{id}/snooze`，返回 `events`、`next_remind_at` 与分组；底部导航新增「提醒」页，按已逾期 / 今天 / 即将到来 / 已完成 / 已取消分组，支持手动新建、编辑（事项/日期/时间/地点/备注/重要程度）、确认、完成、暂停/启用、删除；修改日期或重要程度会重算 pending 事件并保留已发送历史。iOS 系统「提醒事项/日历」无法被普通 PWA 写入，本功能只维护白猫自己的提醒数据。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

@@ -168,6 +168,10 @@ class WorkingMemory:
         self._queued_ttl_sec = DEFAULT_MEDIA_MEMORY_TTL_SEC
         self.background_tasks: dict[str, BackgroundTaskRecord] = {}
         self._background_ttl_sec = DEFAULT_MEDIA_MEMORY_TTL_SEC
+        self._pending_reminder_id: int | None = None
+        self._pending_reminder_at = 0.0
+        self._last_reminded_ids: list[int] = []
+        self._last_reminded_at = 0.0
 
     # -- suspended media -------------------------------------------------
     def set_suspended_media(self, media: dict[str, Any] | None) -> None:
@@ -208,6 +212,38 @@ class WorkingMemory:
     def clear_pending_action(self) -> None:
         self._pending_action = None
         self._pending_at = 0.0
+
+    # -- reminder conversation context ----------------------------------
+    def set_pending_reminder(self, reminder_id: int | None) -> None:
+        if reminder_id is None:
+            self.clear_pending_reminder()
+            return
+        self._pending_reminder_id = int(reminder_id)
+        self._pending_reminder_at = time.monotonic()
+
+    def get_pending_reminder(self) -> int | None:
+        if self._pending_reminder_id is None:
+            return None
+        if time.monotonic() - self._pending_reminder_at > self.pending_ttl_sec:
+            self.clear_pending_reminder()
+            return None
+        return int(self._pending_reminder_id)
+
+    def clear_pending_reminder(self) -> None:
+        self._pending_reminder_id = None
+        self._pending_reminder_at = 0.0
+
+    def set_last_reminded_reminders(self, reminder_ids: list[int]) -> None:
+        self._last_reminded_ids = [int(rid) for rid in reminder_ids]
+        self._last_reminded_at = time.monotonic()
+
+    def get_last_reminded_reminder_ids(self) -> list[int]:
+        if not self._last_reminded_ids:
+            return []
+        if time.monotonic() - self._last_reminded_at > self.pending_ttl_sec:
+            self._last_reminded_ids = []
+            return []
+        return list(self._last_reminded_ids)
 
     # -- dialogue / notifications ---------------------------------------
     def remember_turn(self, transcript: str, reply: str, *, source: str = "") -> None:
@@ -291,4 +327,6 @@ class WorkingMemory:
                 tid: rec.to_dict() for tid, rec in self.background_tasks.items()
             },
             "notifications": self.peek_notifications(),
+            "pending_reminder_id": self.get_pending_reminder(),
+            "last_reminded_reminder_ids": self.get_last_reminded_reminder_ids(),
         }

@@ -101,6 +101,40 @@ CREATE TABLE IF NOT EXISTS dialogue_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dialogue_logs_created_at ON dialogue_logs(created_at);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    due_date TEXT NOT NULL,
+    due_time TEXT NOT NULL DEFAULT '',
+    importance TEXT NOT NULL DEFAULT 'normal' CHECK(importance IN ('low', 'normal', 'high')),
+    status TEXT NOT NULL DEFAULT 'pending_confirmation'
+        CHECK(status IN ('pending_confirmation', 'active', 'completed', 'cancelled')),
+    source TEXT NOT NULL DEFAULT 'voice' CHECK(source IN ('voice', 'web')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    completed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_status ON reminders(status);
+CREATE INDEX IF NOT EXISTS idx_reminders_due_date ON reminders(due_date);
+
+CREATE TABLE IF NOT EXISTS reminder_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+    planned_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'advance'
+        CHECK(kind IN ('advance', 'final', 'due_fallback', 'snooze')),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'sent', 'acknowledged', 'skipped', 'cancelled')),
+    sent_at TEXT NOT NULL DEFAULT '',
+    acknowledged_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminder_events_reminder_id ON reminder_events(reminder_id);
+CREATE INDEX IF NOT EXISTS idx_reminder_events_status ON reminder_events(status);
 """
 
 _DIALOGUE_LOG_COLUMNS = {
