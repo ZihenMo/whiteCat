@@ -117,7 +117,7 @@ AudioCaptureControlling.onPCM → SocketTransport.sendBinary(Data)  // 裸 PCM16
 
 ## 5. 前后台 / 连接态
 
-- `scenePhase == .background` → `appDidEnterBackground()`：停止 stream（`audio.stop` → `stream_mode_stop`）、`conversationActive = false`、`audioLevel = 0`；`handsFreeWake` 保持，供回前台恢复。
+- `scenePhase == .background` → `appDidEnterBackground()`：停止 stream（`audio.stop` → `stream_mode_stop`）、`conversationActive = false`、`audioLevel = 0`；`handsFreeWake` 保持，供回前台恢复。若 stream 启动仍在途（`streamStarting`），递增采集代次、复位 `streamStarting` 并调用 `audio.stop()` 取消在途启动，启动完成后的回调不再激活状态。
 - `scenePhase == .active` → `appDidBecomeActive()`：仅当由后台切回前台（`BaiMaoApp` 过滤冷启动 `inactive → active`）且 `wsOnline` 已连接、`handsFreeWake && !pttHolding` 且未在采集时恢复 stream；未连接时交由连接上线分支启动。
 - 连接断开（`SocketTransport.onConnectionChange(false)`）：`wsOnline/connectionState` 更新；`conversationActive = false`；若 `!handsFreeWake && audio.currentMode == .stream && !pttHolding` 停流。
 - 连接恢复（`onConnectionChange(true)`）：若因启动失败导致 `handsFreeWake == false` 且未处于 PTT/底座，则重新尝试默认免提（失败不会永久关闭本次进程的免提）；若 `handsFreeWake`，音频已在 stream 则补发 `stream_mode_start`（不受 `streamStarting` 阻断）；否则在 `!pttHolding && !isDockActive` 时调用 `startDefaultHandsFree()`（底座激活时由底座逻辑负责）。

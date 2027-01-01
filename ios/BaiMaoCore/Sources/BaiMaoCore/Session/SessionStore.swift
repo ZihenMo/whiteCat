@@ -49,9 +49,7 @@ public final class SessionStore {
         startEventPumpIfNeeded()
         state.connectionState = .connecting
         transport.connect(baseURL: baseURLProvider())
-        if transport.connectionState == .connected {
-            applyConnectionState(online: true)
-        }
+        syncConnectionIfAlreadyConnected()
     }
 
     /// 主动断开并停流；先停采集并发送停止命令，再断开传输，之后不再自动重连。
@@ -94,8 +92,15 @@ public final class SessionStore {
         startEventPumpIfNeeded()
         state.connectionState = .connecting
         transport.connect(baseURL: baseURLProvider())
-        if transport.connectionState == .connected {
-            applyConnectionState(online: true)
+        syncConnectionIfAlreadyConnected()
+    }
+
+    /// 同步进入已连接状态的传输（测试替身或缓存连接）需补走连接上线流程。
+    private func syncConnectionIfAlreadyConnected() {
+        guard transport.connectionState == .connected else { return }
+        applyConnectionState(online: true)
+        Task { @MainActor [weak self] in
+            await self?.processConnectionChange(online: true)
         }
     }
 
@@ -132,7 +137,8 @@ public final class SessionStore {
             generation: generation,
             fallbackMessage: "请按住首页按钮说话以授权麦克风，松开会自动进入免提模式",
             duration: 4.2,
-            resetConversationOnFailure: false
+            resetConversationOnFailure: false,
+            retryHandsFreeOnFailure: true
         )
     }
 
@@ -146,7 +152,8 @@ public final class SessionStore {
             generation: generation,
             fallbackMessage: "无法继续监听，请重新点按说话",
             duration: 3.8,
-            resetConversationOnFailure: true
+            resetConversationOnFailure: true,
+            retryHandsFreeOnFailure: false
         )
     }
 
@@ -192,42 +199,13 @@ public final class SessionStore {
         state.audioLevel = 0
         transport.sendJSON(.pttStop)
 
-        state.streamStarting = true
-        streamStartOwner = generation
-        let epochAtStart = connectionEpoch
-        let sequenceAtStart = streamStartCommandSequence
-        let sentAtStart = sendStreamModeStartIfConnected()
-        do {
-            try await audio.start(mode: .stream)
-            guard generation == captureGeneration else {
-                if streamStartOwner == generation {
-                    state.streamStarting = false
-                    streamStartOwner = nil
-                }
-                return
-            }
-            if (!sentAtStart || connectionEpoch != epochAtStart)
-                && streamStartCommandSequence == sequenceAtStart {
-                sendStreamModeStartIfConnected()
-            }
-            state.handsFreeWake = true
-            handsFreeRetryPending = false
-            state.streamModeActive = true
-            if streamStartOwner == generation {
-                state.streamStarting = false
-                streamStartOwner = nil
-            }
-        } catch {
-            if generation == captureGeneration {
-                state.handsFreeWake = false
-                handsFreeRetryPending = false
-                toast(message(for: error, fallback: "无法继续免提监听，请重新点按说话"), 3.6)
-            }
-            if streamStartOwner == generation {
-                state.streamStarting = false
-                streamStartOwner = nil
-            }
-        }
+        _ = await startStreamFlow(
+            generation: generation,
+            fallbackMessage: "无法继续免提监听，请重新点按说话",
+            duration: 3.6,
+            resetConversationOnFailure: false,
+            retryHandsFreeOnFailure: false
+        )
     }
 
     /// 顶部状态胶囊停止。
@@ -266,7 +244,8 @@ public final class SessionStore {
                 generation: generation,
                 fallbackMessage: "无法启动常驻收音",
                 duration: 4.0,
-                resetConversationOnFailure: false
+                resetConversationOnFailure: false,
+                retryHandsFreeOnFailure: true
             )
             if !started { return }
         }
@@ -287,8 +266,16 @@ public final class SessionStore {
         isInBackground = true
         state.audioLevel = 0
         state.conversationActive = false
-        if audio.currentMode == .stream {
+        if audio.currentMode == .stream || state.streamStarting {
+            let hadInFlightStart = state.streamStarting
             _ = bumpGeneration()
+            if hadInFlightStart {
+                state.streamStarting = false
+                streamStartOwner = nil
+            }
+            if hadInFlightStart && audio.currentMode == nil {
+                await audio.stop()
+            }
             await stopStream()
         }
     }
@@ -307,7 +294,8 @@ public final class SessionStore {
             generation: generation,
             fallbackMessage: "无法恢复免提监听",
             duration: 3.6,
-            resetConversationOnFailure: false
+            resetConversationOnFailure: false,
+            retryHandsFreeOnFailure: true
         )
     }
 
@@ -651,7 +639,8 @@ public final class SessionStore {
             generation: generation,
             fallbackMessage: "无法恢复免提监听",
             duration: 3.6,
-            resetConversationOnFailure: false
+            resetConversationOnFailure: false,
+            retryHandsFreeOnFailure: true
         )
     }
 
@@ -667,7 +656,8 @@ public final class SessionStore {
         generation: Int,
         fallbackMessage: String,
         duration: TimeInterval,
-        resetConversationOnFailure: Bool
+        resetConversationOnFailure: Bool,
+        retryHandsFreeOnFailure: Bool
     ) async -> Bool {
         state.streamStarting = true
         streamStartOwner = generation
@@ -683,8 +673,9 @@ public final class SessionStore {
                 }
                 return false
             }
+            let expectedSequence = sequenceAtStart + (sentAtStart ? 1 : 0)
             if (!sentAtStart || connectionEpoch != epochAtStart)
-                && streamStartCommandSequence == sequenceAtStart {
+                && streamStartCommandSequence == expectedSequence {
                 sendStreamModeStartIfConnected()
             }
             state.handsFreeWake = true
@@ -701,7 +692,7 @@ public final class SessionStore {
                     state.conversationActive = false
                 }
                 state.handsFreeWake = false
-                handsFreeRetryPending = !resetConversationOnFailure
+                handsFreeRetryPending = retryHandsFreeOnFailure && !resetConversationOnFailure
                 toast(message(for: error, fallback: fallbackMessage), duration)
             }
             if streamStartOwner == generation {

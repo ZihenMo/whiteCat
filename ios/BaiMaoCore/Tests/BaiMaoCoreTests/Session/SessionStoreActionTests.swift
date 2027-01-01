@@ -544,4 +544,84 @@ final class SessionStoreActionTests: XCTestCase {
         XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
         XCTAssertTrue(h.log.entries.contains("audio.start:stream"))
     }
+
+    func testStreamStartSentThenReconnectDuringAudioStartResendsAfterAudioStarts() async {
+        let h = SessionHarness()
+        h.store.connect()
+        h.transport.connectionState = .connected
+        await h.store.handleConnectionChange(false)
+        h.audio.startDelayNanoseconds = 120_000_000
+        let startTask = Task { await h.store.startDefaultHandsFree() }
+        await waitUntil {
+            h.store.state.streamStarting && h.transport.commands.contains(.streamModeStart)
+        }
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+
+        h.transport.reset()
+        h.transport.fireConnection(false)
+        h.transport.fireConnection(true)
+        await startTask.value
+        await waitUntil { h.audio.isActive && h.audio.currentMode == .stream }
+
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertTrue(h.store.state.wsOnline)
+        XCTAssertEqual(h.store.state.connectionState, .connected)
+        XCTAssertTrue(h.store.state.handsFreeWake)
+        XCTAssertTrue(h.store.state.streamModeActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertEqual(h.audio.currentMode, .stream)
+    }
+
+    func testOrbPressEndedStreamStartSentThenReconnectDuringAudioStartResendsAfterAudioStarts() async {
+        let h = SessionHarness()
+        h.store.connect()
+        h.transport.connectionState = .connected
+        await h.store.handleConnectionChange(false)
+        await h.store.orbPressBegan()
+        XCTAssertEqual(h.audio.currentMode, .ptt)
+
+        h.audio.startDelayNanoseconds = 120_000_000
+        h.transport.reset()
+        let endTask = Task { await h.store.orbPressEnded() }
+        await waitUntil {
+            h.store.state.streamStarting && h.transport.commands.contains(.streamModeStart)
+        }
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+
+        h.transport.reset()
+        h.transport.fireConnection(false)
+        h.transport.fireConnection(true)
+        await endTask.value
+        await waitUntil { h.audio.isActive && h.audio.currentMode == .stream }
+
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertTrue(h.store.state.wsOnline)
+        XCTAssertEqual(h.store.state.connectionState, .connected)
+        XCTAssertTrue(h.store.state.handsFreeWake)
+        XCTAssertTrue(h.store.state.streamModeActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertFalse(h.store.state.pttHolding)
+        XCTAssertEqual(h.audio.currentMode, .stream)
+    }
+
+    func testAppDidEnterBackgroundInvalidatesInFlightStreamStart() async {
+        let h = SessionHarness()
+        h.store.connect()
+        h.transport.connectionState = .connected
+        await h.store.handleConnectionChange(false)
+        h.audio.startDelayNanoseconds = 80_000_000
+        let startTask = Task { await h.store.startDefaultHandsFree() }
+        await waitUntil { h.store.state.streamStarting }
+        let stopCountBefore = h.audio.stopCount
+
+        await h.store.appDidEnterBackground()
+
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertGreaterThan(h.audio.stopCount, stopCountBefore)
+
+        await startTask.value
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertFalse(h.store.state.streamModeActive)
+        XCTAssertTrue(h.store.state.handsFreeWake)
+    }
 }
