@@ -379,13 +379,20 @@ final class SessionStoreActionTests: XCTestCase {
         h.clearLog()
         h.transport.reset()
         h.store.disconnect()
-        XCTAssertEqual(h.transport.disconnectCount, 2)
+        await waitUntil { h.transport.disconnectCount == 2 }
         XCTAssertFalse(h.store.state.wsOnline)
         XCTAssertEqual(h.store.state.connectionState, .disconnected)
-        await waitUntil { !h.audio.isActive }
+        XCTAssertFalse(h.audio.isActive)
         XCTAssertTrue(h.log.entries.contains("audio.stop"))
         XCTAssertTrue(h.transport.commands.contains(.streamModeStop))
         XCTAssertFalse(h.store.state.streamModeActive)
+        let stopIndex = h.log.entries.firstIndex(of: "cmd:stream_mode_stop")
+        let disconnectIndex = h.log.entries.firstIndex(of: "disconnect")
+        XCTAssertNotNil(stopIndex)
+        XCTAssertNotNil(disconnectIndex)
+        if let stopIndex, let disconnectIndex {
+            XCTAssertLessThan(stopIndex, disconnectIndex)
+        }
     }
 
     func testConnectionOfflineStopsLoneFollowupStream() async {
@@ -449,5 +456,92 @@ final class SessionStoreActionTests: XCTestCase {
         off.transport.reset()
         await off.store.handleConnectionChange(true)
         XCTAssertTrue(off.log.entries.isEmpty)
+    }
+
+    func testColdStartBecomeActiveBeforeConnectionDefersToConnectionOnline() async {
+        let h = SessionHarness()
+        h.transport.connectionState = .disconnected
+        h.store.connect()
+        h.clearLog()
+        h.transport.reset()
+
+        await h.store.appDidBecomeActive()
+        XCTAssertFalse(h.audio.isActive)
+        XCTAssertTrue(h.transport.commands.isEmpty)
+
+        h.transport.fireConnection(true)
+        await waitUntil { h.audio.isActive && h.audio.currentMode == .stream }
+
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertEqual(h.log.entries, ["cmd:stream_mode_start", "audio.start:stream"])
+        XCTAssertTrue(h.store.state.wsOnline)
+        XCTAssertTrue(h.store.state.handsFreeWake)
+        XCTAssertTrue(h.store.state.streamModeActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+    }
+
+    func testStreamStartCommandDroppedWhileDisconnectedIsResentAfterAudioStarts() async {
+        let h = SessionHarness()
+        h.store.connect()
+        h.transport.fireConnection(false)
+        h.clearLog()
+        h.transport.reset()
+        h.audio.startDelayNanoseconds = 60_000_000
+        let startTask = Task { await h.store.startDefaultHandsFree() }
+        await waitUntil { h.store.state.streamStarting }
+        XCTAssertTrue(h.transport.commands.isEmpty)
+
+        h.transport.fireConnection(true)
+        await startTask.value
+        await waitUntil { h.audio.isActive && h.audio.currentMode == .stream }
+
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertTrue(h.store.state.wsOnline)
+        XCTAssertTrue(h.store.state.handsFreeWake)
+        XCTAssertTrue(h.store.state.streamModeActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertEqual(h.audio.currentMode, .stream)
+    }
+
+    func testConnectionOnlineResendsStreamStartWhileAudioAlreadyStreaming() async {
+        let h = SessionHarness()
+        h.store.connect()
+        h.transport.fireConnection(true)
+        await waitUntil { h.audio.isActive && h.audio.currentMode == .stream }
+        h.transport.connectionState = .disconnected
+        h.clearLog()
+        h.transport.reset()
+
+        h.transport.fireConnection(true)
+        await waitUntil { h.transport.commands.contains(.streamModeStart) }
+
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertTrue(h.audio.isActive)
+        XCTAssertEqual(h.audio.currentMode, .stream)
+        XCTAssertTrue(h.store.state.streamModeActive)
+    }
+
+    func testStartupHandsFreeFailureAllowsRetryAfterReconnect() async {
+        let h = SessionHarness()
+        h.audio.startError = TestLocalizedError(message: "麦克风权限未授权")
+        await h.store.handleConnectionChange(true)
+        XCTAssertFalse(h.store.state.handsFreeWake)
+        XCTAssertFalse(h.audio.isActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+
+        h.audio.startError = nil
+        h.clearLog()
+        h.transport.reset()
+        h.toasts.clear()
+        await h.store.handleConnectionChange(false)
+        await h.store.handleConnectionChange(true)
+
+        XCTAssertTrue(h.store.state.handsFreeWake)
+        XCTAssertTrue(h.audio.isActive)
+        XCTAssertEqual(h.audio.currentMode, .stream)
+        XCTAssertTrue(h.store.state.streamModeActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertEqual(h.transport.commands.filter { $0.type == "stream_mode_start" }.count, 1)
+        XCTAssertTrue(h.log.entries.contains("audio.start:stream"))
     }
 }

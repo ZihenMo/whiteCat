@@ -496,8 +496,9 @@ final class SessionStoreEventTests: XCTestCase {
 
     func testAppDidEnterBackgroundStopsStreamAndBecomeActiveRestores() async {
         let h = SessionHarness()
+        await h.store.handleConnectionChange(true)
         await h.send("init", "{\"conversation_active\":true}")
-        await h.store.startDefaultHandsFree()
+        XCTAssertTrue(h.audio.isActive)
         h.clearLog()
         h.transport.reset()
 
@@ -517,6 +518,21 @@ final class SessionStoreEventTests: XCTestCase {
         XCTAssertEqual(h.audio.currentMode, .stream)
         XCTAssertTrue(h.store.state.streamModeActive)
         XCTAssertTrue(h.store.state.handsFreeWake)
+    }
+
+    func testAppDidBecomeActiveBeforeConnectionDoesNotStartCapture() async {
+        let h = SessionHarness()
+        h.transport.connectionState = .disconnected
+        h.store.connect()
+        h.clearLog()
+        h.transport.reset()
+
+        await h.store.appDidBecomeActive()
+
+        XCTAssertFalse(h.audio.isActive)
+        XCTAssertFalse(h.store.state.streamStarting)
+        XCTAssertTrue(h.log.entries.isEmpty)
+        XCTAssertTrue(h.transport.commands.isEmpty)
     }
 
     func testAppDidEnterBackgroundWithoutStreamStillClosesConversation() async {

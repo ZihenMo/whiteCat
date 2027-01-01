@@ -157,7 +157,7 @@ public final class AudioCaptureService: NSObject, AudioCaptureControlling, @unch
     }
 
     public func stop() async {
-        stopCapture()
+        _ = stopCapture()
     }
 
     private func isCurrentlyActive() -> Bool {
@@ -166,8 +166,15 @@ public final class AudioCaptureService: NSObject, AudioCaptureControlling, @unch
         return _isActive
     }
 
-    private func stopCapture() {
+    @discardableResult
+    private func stopCapture(expectedSession: Int? = nil) -> Bool {
         lock.lock()
+        if let expectedSession {
+            guard _isActive, _sessionId == expectedSession else {
+                lock.unlock()
+                return false
+            }
+        }
         _sessionId += 1
         let wasActive = _isActive
         let tapInstalled = _tapInstalled
@@ -186,6 +193,7 @@ public final class AudioCaptureService: NSObject, AudioCaptureControlling, @unch
         }
         lock.unlock()
         levelCallback?(0)
+        return true
     }
 
     // MARK: - Start / stop internals
@@ -386,11 +394,13 @@ public final class AudioCaptureService: NSObject, AudioCaptureControlling, @unch
             lock.lock()
             let active = _isActive
             let mode = _mode
+            let session = _sessionId
             lock.unlock()
             guard active, let mode else { return }
             Task { [weak self] in
                 guard let self else { return }
-                await self.stop()
+                // 仅当通知后没有新的 start 覆盖时才重启，避免路由回调打断刚发起的采集。
+                guard self.stopCapture(expectedSession: session) else { return }
                 do {
                     try await self.start(mode: mode)
                 } catch {

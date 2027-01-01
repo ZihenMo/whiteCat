@@ -74,11 +74,13 @@ final class FakeTransport: SocketTransport {
     }
 
     func sendJSON(_ command: SocketCommand) {
+        guard connectionState == .connected else { return }
         commands.append(command)
         log?.append("cmd:\(command.type)")
     }
 
     func sendBinary(_ data: Data) {
+        guard connectionState == .connected else { return }
         binaryFrames.append(data)
         log?.append("binary:\(data.count)")
     }
@@ -116,6 +118,7 @@ final class FakeAudio: AudioCaptureControlling {
     var onInterruptionBegan: (() -> Void)?
     var onInterruptionEnded: (() -> Void)?
     var startError: Error?
+    var startDelayNanoseconds: UInt64 = 0
     var startedModes: [CaptureMode] = []
     var stopCount = 0
     private let log: TestLog?
@@ -126,6 +129,9 @@ final class FakeAudio: AudioCaptureControlling {
 
     func start(mode: CaptureMode) async throws {
         log?.append("audio.start:\(mode == .ptt ? "ptt" : "stream")")
+        if startDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: startDelayNanoseconds)
+        }
         if let startError {
             throw startError
         }
@@ -180,6 +186,7 @@ final class SessionHarness {
         let url = URL(string: baseURLString)!
         let box = URLBox(url)
         let transport = FakeTransport(log: log)
+        transport.connectionState = .connected
         let api = FakeAPI()
         let audio = FakeAudio(log: log)
         self.log = log
@@ -210,10 +217,11 @@ final class SessionHarness {
         log.clear()
     }
 
-    /// 通过一次失败的 startDefaultHandsFree 把 handsFreeWake 置为 false，再清理记录。
+    /// 走用户路径（按住说话松手后启动 stream 失败）把 handsFreeWake 置为 false，再清理记录。
     func turnHandsFreeOff() async {
+        await store.orbPressBegan()
         audio.startError = TestLocalizedError(message: "测试启动失败")
-        await store.startDefaultHandsFree()
+        await store.orbPressEnded()
         audio.startError = nil
         clearLog()
         toasts.clear()

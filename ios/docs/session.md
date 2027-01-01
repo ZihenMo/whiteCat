@@ -48,7 +48,7 @@ AudioCaptureControlling.onPCM → SocketTransport.sendBinary(Data)  // 裸 PCM16
 - `AVAudioSession.interruptionNotification`：
   - `.began`：停止采集并回调 `onInterruptionBegan`；`SessionStore` 停流（`audio.stop` → `stream_mode_stop`）并 `conversationActive = false`。
   - `.ended`：回调 `onInterruptionEnded`；`SessionStore` 在 `handsFreeWake && !后台` 时恢复 stream。
-- `AVAudioSession.routeChangeNotification`：新设备/旧设备移除/配置变化/类别或覆盖变化时，若正在采集则 `stop()` 后以原模式重启采集。
+- `AVAudioSession.routeChangeNotification`：新设备/旧设备移除/配置变化/类别或覆盖变化时，若正在采集且未被新的 `start` 覆盖（按 `_sessionId` 校验）则停止后以原模式重启采集。
 - 模拟器无输入设备（`isInputAvailable == false` 或输入格式 `sampleRate/channelCount == 0`）抛“当前设备无法使用麦克风”。
 - 并发安全：`_sessionId` 会话号 + 锁；`start` 等待权限或配置期间调用 `stop` 会使旧启动自行中止并抛 `cancelled`；重复 `start` 先停旧会话；`stop` 幂等。
 
@@ -108,7 +108,7 @@ AudioCaptureControlling.onPCM → SocketTransport.sendBinary(Data)  // 裸 PCM16
 
 ### 命令顺序
 
-- 启动 stream：`stream_mode_start` → `audio.start(.stream)` → 开始推帧。
+- 启动 stream：`stream_mode_start` → `audio.start(.stream)` → 开始推帧；命令仅在传输已连接时发送，若发送时未连接或启动期间发生重连，则在 `audio.start(.stream)` 成功后补发一次，避免命令丢失。
 - 停止 stream：`audio.stop()`（先停推帧）→ `stream_mode_stop`。
 - 启动 PTT：若旧 stream 活跃先按“停止 stream”；然后 `ptt_start` → `audio.start(.ptt)` → 推帧。
 - 结束 PTT：`audio.stop()` → `ptt_stop` → `stream_mode_start` → `audio.start(.stream)`（松手自动回到免提）。
@@ -118,10 +118,10 @@ AudioCaptureControlling.onPCM → SocketTransport.sendBinary(Data)  // 裸 PCM16
 ## 5. 前后台 / 连接态
 
 - `scenePhase == .background` → `appDidEnterBackground()`：停止 stream（`audio.stop` → `stream_mode_stop`）、`conversationActive = false`、`audioLevel = 0`；`handsFreeWake` 保持，供回前台恢复。
-- `scenePhase == .active` → `appDidBecomeActive()`：若 `handsFreeWake && !pttHolding` 且未在采集则恢复 stream。
+- `scenePhase == .active` → `appDidBecomeActive()`：仅当由后台切回前台（`BaiMaoApp` 过滤冷启动 `inactive → active`）且 `wsOnline` 已连接、`handsFreeWake && !pttHolding` 且未在采集时恢复 stream；未连接时交由连接上线分支启动。
 - 连接断开（`SocketTransport.onConnectionChange(false)`）：`wsOnline/connectionState` 更新；`conversationActive = false`；若 `!handsFreeWake && audio.currentMode == .stream && !pttHolding` 停流。
-- 连接恢复（`onConnectionChange(true)`）：若 `handsFreeWake`，音频已在 stream 则补发 `stream_mode_start`；否则在 `!pttHolding && !isDockActive` 时调用 `startDefaultHandsFree()`（底座激活时由底座逻辑负责）。
-- `connect()` 订阅事件流与连接回调后连接；`disconnect()` 主动断开并停流；`reconnect()` 断开后用当前 `baseURLProvider()` 重连（服务器地址切换）。
+- 连接恢复（`onConnectionChange(true)`）：若因启动失败导致 `handsFreeWake == false` 且未处于 PTT/底座，则重新尝试默认免提（失败不会永久关闭本次进程的免提）；若 `handsFreeWake`，音频已在 stream 则补发 `stream_mode_start`（不受 `streamStarting` 阻断）；否则在 `!pttHolding && !isDockActive` 时调用 `startDefaultHandsFree()`（底座激活时由底座逻辑负责）。
+- `connect()` 订阅事件流与连接回调后连接；`disconnect()` 先停采集并发送停止命令再断开传输（`disconnectTask` 可被后续 `connect/reconnect` 取消）；`reconnect()` 断开后用当前 `baseURLProvider()` 重连（服务器地址切换）。
 
 ## 6. 手动验证步骤
 
@@ -130,7 +130,7 @@ AudioCaptureControlling.onPCM → SocketTransport.sendBinary(Data)  // 裸 PCM16
 1. 在 Mac/Windows 启动后端服务（默认 `http://win-desk.local:8686`），确认 `/api/health` 正常。
 2. 用 Xcode 自动签名构建安装真机（见 `ios/README.md`），在设置页或 `baimao.server_base_url` 配置服务器地址后启动 App。
 3. 首次启动授权麦克风；若拒绝，确认弹出“麦克风权限未授权，请到系统设置开启白猫的麦克风权限”提示。
-4. 默认免提：连接成功后应自动发送 `stream_mode_start` 并开始推流；Web 端或日志可见 `stream_mode` 为 true。
+4. 默认免提：冷启动不抢跑采集，连接成功后自动发送 `stream_mode_start` 并开始推流；Web 端或日志可见 `stream_mode` 为 true；若首次启动失败，重连后应能再次尝试恢复默认免提。
 5. 按住首页说话（T-014 提供入口；当前可观察会话层日志/状态）：先停 stream，再 `ptt_start`；松手后 `ptt_stop` 并自动回到 `stream_mode_start`。
 6. 连续对话：唤醒后连续说话，确认 `conversation_state` 的 active/dismissed/timeout 分别触发续听、关闭设置同步与休眠提示。
 7. 同句唤醒：播放/回声期间唤醒，`wake_detected` 只弹 toast 并自增 `wakeAnimationToken`，不应停流或丢帧。

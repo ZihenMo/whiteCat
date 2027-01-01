@@ -18,6 +18,10 @@ public final class SessionStore {
     @ObservationIgnored private var captureGeneration = 0
     @ObservationIgnored private var streamStartOwner: Int?
     @ObservationIgnored private var isInBackground = false
+    @ObservationIgnored private var disconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var connectionEpoch = 0
+    @ObservationIgnored private var streamStartCommandSequence = 0
+    @ObservationIgnored private var handsFreeRetryPending = false
 
     public init(
         transport: SocketTransport,
@@ -39,6 +43,8 @@ public final class SessionStore {
 
     /// 首次连接：订阅 transport 事件与连接状态后发起连接。
     public func connect() {
+        disconnectTask?.cancel()
+        disconnectTask = nil
         installTransportCallbacksIfNeeded()
         startEventPumpIfNeeded()
         state.connectionState = .connecting
@@ -48,24 +54,39 @@ public final class SessionStore {
         }
     }
 
-    /// 主动断开并停流；BaiMaoSocket.disconnect() 后不再自动重连。
+    /// 主动断开并停流；先停采集并发送停止命令，再断开传输，之后不再自动重连。
     public func disconnect() {
         state.conversationActive = false
         state.wsOnline = false
         state.connectionState = .disconnected
+        handsFreeRetryPending = false
+        disconnectTask?.cancel()
         let mode = audio.currentMode
-        if audio.isActive || mode != nil || state.streamModeActive {
-            _ = bumpGeneration()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.tearDownCaptureForDisconnect()
+        let wasStreamModeActive = state.streamModeActive
+        let wasPttHolding = state.pttHolding
+        state.streamModeActive = false
+        state.pttHolding = false
+        _ = bumpGeneration()
+        let needsTeardown = audio.isActive || mode != nil || wasStreamModeActive
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if needsTeardown {
+                await self.tearDownCaptureForDisconnect(
+                    fallbackMode: mode,
+                    wasStreamModeActive: wasStreamModeActive,
+                    wasPttHolding: wasPttHolding
+                )
             }
+            guard !Task.isCancelled else { return }
+            self.transport.disconnect()
         }
-        transport.disconnect()
+        disconnectTask = task
     }
 
     /// 断开后用当前 baseURLProvider() 重新连接（服务器地址切换）。
     public func reconnect() {
+        disconnectTask?.cancel()
+        disconnectTask = nil
         state.conversationActive = false
         state.wsOnline = false
         transport.disconnect()
@@ -78,13 +99,19 @@ public final class SessionStore {
         }
     }
 
-    private func tearDownCaptureForDisconnect() async {
-        let stoppedMode = await stopCaptureIfNeeded()
-        if stoppedMode == .stream || state.streamModeActive {
-            transport.sendJSON(.streamModeStop)
+    private func tearDownCaptureForDisconnect(
+        fallbackMode: CaptureMode?,
+        wasStreamModeActive: Bool,
+        wasPttHolding: Bool
+    ) async {
+        let stoppedMode = await stopCaptureIfNeeded() ?? fallbackMode
+        if stoppedMode == .stream || wasStreamModeActive {
+            sendStreamModeStop()
         } else if stoppedMode == .ptt {
             transport.sendJSON(.pttStop)
-            state.pttHolding = false
+            if wasPttHolding {
+                state.pttHolding = false
+            }
         }
         state.streamModeActive = false
     }
@@ -129,6 +156,7 @@ public final class SessionStore {
         state.pttHolding = true
         state.conversationActive = false
         state.handsFreeWake = false
+        handsFreeRetryPending = false
         let generation = bumpGeneration()
 
         let previousMode = audio.currentMode
@@ -136,7 +164,7 @@ public final class SessionStore {
             await audio.stop()
             state.audioLevel = 0
             if previousMode == .stream {
-                transport.sendJSON(.streamModeStop)
+                sendStreamModeStop()
             }
             state.streamModeActive = false
         }
@@ -166,7 +194,9 @@ public final class SessionStore {
 
         state.streamStarting = true
         streamStartOwner = generation
-        transport.sendJSON(.streamModeStart)
+        let epochAtStart = connectionEpoch
+        let sequenceAtStart = streamStartCommandSequence
+        let sentAtStart = sendStreamModeStartIfConnected()
         do {
             try await audio.start(mode: .stream)
             guard generation == captureGeneration else {
@@ -176,7 +206,12 @@ public final class SessionStore {
                 }
                 return
             }
+            if (!sentAtStart || connectionEpoch != epochAtStart)
+                && streamStartCommandSequence == sequenceAtStart {
+                sendStreamModeStartIfConnected()
+            }
             state.handsFreeWake = true
+            handsFreeRetryPending = false
             state.streamModeActive = true
             if streamStartOwner == generation {
                 state.streamStarting = false
@@ -185,6 +220,7 @@ public final class SessionStore {
         } catch {
             if generation == captureGeneration {
                 state.handsFreeWake = false
+                handsFreeRetryPending = false
                 toast(message(for: error, fallback: "无法继续免提监听，请重新点按说话"), 3.6)
             }
             if streamStartOwner == generation {
@@ -223,6 +259,7 @@ public final class SessionStore {
     public func enterDockMode() async {
         if audio.isActive && audio.currentMode == .stream {
             state.handsFreeWake = true
+            handsFreeRetryPending = false
         } else {
             let generation = bumpGeneration()
             let started = await startStreamFlow(
@@ -256,9 +293,10 @@ public final class SessionStore {
         }
     }
 
-    /// 回到前台：若仍处于免提态则恢复 stream。
+    /// 回到前台：仅在已连接且仍处于免提态时恢复 stream；未连接时交由连接上线分支启动。
     public func appDidBecomeActive() async {
         isInBackground = false
+        guard state.wsOnline else { return }
         guard state.handsFreeWake,
               !state.pttHolding,
               !state.streamStarting
@@ -553,6 +591,9 @@ public final class SessionStore {
     }
 
     private func applyConnectionState(online: Bool) {
+        if online {
+            connectionEpoch += 1
+        }
         state.wsOnline = online
         state.connectionState = online ? .connected : .disconnected
     }
@@ -571,11 +612,20 @@ public final class SessionStore {
             }
             return
         }
-        guard state.handsFreeWake else { return }
+        if !state.handsFreeWake {
+            guard handsFreeRetryPending, !state.pttHolding, !state.isDockActive else { return }
+            state.handsFreeWake = true
+        }
         if audio.isActive && audio.currentMode == .stream {
-            transport.sendJSON(.streamModeStart)
+            sendStreamModeStartIfConnected()
             state.streamModeActive = true
-        } else if !state.pttHolding && !state.isDockActive {
+            if streamStartOwner != nil {
+                state.streamStarting = false
+                streamStartOwner = nil
+            }
+            return
+        }
+        if !state.pttHolding && !state.isDockActive {
             await startDefaultHandsFree()
         }
     }
@@ -588,8 +638,7 @@ public final class SessionStore {
             await stopCaptureIfNeeded()
         }
         if wasStream {
-            transport.sendJSON(.streamModeStop)
-            state.streamModeActive = false
+            sendStreamModeStop()
         }
     }
 
@@ -622,7 +671,9 @@ public final class SessionStore {
     ) async -> Bool {
         state.streamStarting = true
         streamStartOwner = generation
-        transport.sendJSON(.streamModeStart)
+        let epochAtStart = connectionEpoch
+        let sequenceAtStart = streamStartCommandSequence
+        let sentAtStart = sendStreamModeStartIfConnected()
         do {
             try await audio.start(mode: .stream)
             guard generation == captureGeneration else {
@@ -632,7 +683,12 @@ public final class SessionStore {
                 }
                 return false
             }
+            if (!sentAtStart || connectionEpoch != epochAtStart)
+                && streamStartCommandSequence == sequenceAtStart {
+                sendStreamModeStartIfConnected()
+            }
             state.handsFreeWake = true
+            handsFreeRetryPending = false
             state.streamModeActive = true
             if streamStartOwner == generation {
                 state.streamStarting = false
@@ -645,6 +701,7 @@ public final class SessionStore {
                     state.conversationActive = false
                 }
                 state.handsFreeWake = false
+                handsFreeRetryPending = !resetConversationOnFailure
                 toast(message(for: error, fallback: fallbackMessage), duration)
             }
             if streamStartOwner == generation {
@@ -653,6 +710,20 @@ public final class SessionStore {
             }
             return false
         }
+    }
+
+    /// 仅在传输已连接时发送 stream_mode_start；未连接时由连接上线后补发。
+    @discardableResult
+    private func sendStreamModeStartIfConnected() -> Bool {
+        guard transport.connectionState == .connected else { return false }
+        transport.sendJSON(.streamModeStart)
+        streamStartCommandSequence += 1
+        return true
+    }
+
+    private func sendStreamModeStop() {
+        transport.sendJSON(.streamModeStop)
+        state.streamModeActive = false
     }
 
     @discardableResult
@@ -670,7 +741,7 @@ public final class SessionStore {
     private func stopStream() async {
         let mode = await stopCaptureIfNeeded()
         if mode == .stream || state.streamModeActive {
-            transport.sendJSON(.streamModeStop)
+            sendStreamModeStop()
         }
         state.streamModeActive = false
     }
