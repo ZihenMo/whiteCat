@@ -653,6 +653,33 @@ async def test_valid_speech_in_follow_up_window_renews_deadline():
 
 
 @pytest.mark.asyncio
+async def test_follow_up_window_slides_on_voice_before_turn_completion():
+    sm = _FakeSM()
+    im = _make_manager(sm, vad=_FakeVAD())
+    im._follow_up_window_sec = lambda: 0.30  # type: ignore[method-assign]
+    im.start_continuous_client("c1")
+    await im._arm_conversation("c1", via="wake")
+    first_deadline = im._conversation_deadline
+    assert first_deadline is not None
+
+    await asyncio.sleep(0.15)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    slid = im._conversation_deadline
+    assert slid is not None
+    assert slid > first_deadline
+    assert sm.utterances == []
+
+    # The already-running timer must honour the slid deadline instead of firing at the first one.
+    await asyncio.sleep(max(0.0, first_deadline + 0.05 - time.monotonic()))
+    assert time.monotonic() >= first_deadline
+    assert im.conversation_active is True
+    assert sm.player.cues.count("close") == 0
+
+    await im._end_conversation(reason="test_cleanup", set_idle=True)
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
 async def test_follow_up_expiry_plays_close_cue_once_and_requires_rewake():
     sm = _FakeSM()
     vad = _FakeVAD()

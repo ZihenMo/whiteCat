@@ -452,12 +452,21 @@ class AudioInputManager:
                 return
             self._conversation_deadline = time.monotonic() + timeout
             self._conversation_timer_task = asyncio.create_task(
-                self._conversation_timeout(gen, timeout), name="baimao-conversation-timeout"
+                self._conversation_timeout(gen), name="baimao-conversation-timeout"
             )
 
-    async def _conversation_timeout(self, generation: int, timeout: float) -> None:
+    async def _conversation_timeout(self, generation: int) -> None:
         try:
-            await asyncio.sleep(max(0.0, float(timeout)))
+            while True:
+                if generation != self._conversation_generation or not self._conversation_active:
+                    return
+                deadline = self._conversation_deadline
+                if deadline is None:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(remaining)
         except asyncio.CancelledError:
             return
         if generation != self._conversation_generation or not self._conversation_active:
@@ -510,7 +519,7 @@ class AudioInputManager:
             gen = self._conversation_generation
             self._conversation_deadline = time.monotonic() + timeout
             self._conversation_timer_task = asyncio.create_task(
-                self._conversation_timeout(gen, timeout), name="baimao-conversation-timeout"
+                self._conversation_timeout(gen), name="baimao-conversation-timeout"
             )
         client = self._conversation_client_id or "unknown"
         logger.info(
@@ -756,7 +765,9 @@ class AudioInputManager:
             if self._conversation_client_id != client_id:
                 await self._end_conversation(reason="client_changed", set_idle=False)
                 return
-            if self._conversation_deadline is not None and time.monotonic() >= self._conversation_deadline:
+            deadline = self._conversation_deadline
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 await self._end_conversation(reason="timeout", set_idle=True, play_close_cue=True)
                 return
             if self._assistant_playback_active():
@@ -766,6 +777,11 @@ class AudioInputManager:
                     if hit:
                         await self._handle_wake_detected(client_id, hit, barge_in=True)
                 return
+            if deadline is not None and self._chunk_has_voice(pcm_float32):
+                # Speech heard inside the window slides the deadline even before the turn completes.
+                window = max(0.0, self._follow_up_window_sec())
+                if window > 0:
+                    self._conversation_deadline = now + window
             segments = self.vad.feed(pcm_float32)
             if segments:
                 await self._queue_stream_segments(
