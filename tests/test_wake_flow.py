@@ -158,6 +158,32 @@ def test_listen_cue_is_distinct_audible_chime():
     assert float(np.max(np.abs(pcm))) > 0.05
 
 
+def test_close_cue_is_distinct_descending_short_chime():
+    from app.audio.chimes import generate_cue
+
+    def _dominant_freq(samples: np.ndarray, sr: int) -> float:
+        spec = np.abs(np.fft.rfft(samples))
+        freqs = np.fft.rfftfreq(samples.size, 1.0 / sr)
+        return float(freqs[int(np.argmax(spec))])
+
+    close_pcm, sr = generate_cue("close")
+    wake_pcm, _ = generate_cue("wake")
+    listen_pcm, _ = generate_cue("listen")
+
+    assert sr == 22050
+    assert int(sr * 0.2) < close_pcm.size < int(sr * 0.5)
+    assert float(np.max(np.abs(close_pcm))) > 0.05
+    assert close_pcm.size != listen_pcm.size
+    assert close_pcm.size != wake_pcm.size
+
+    # First note (E5) is clearly higher than the closing note (C5): a descending "window closed" cue.
+    first_freq = _dominant_freq(close_pcm[: int(sr * 0.10)], sr)
+    second_freq = _dominant_freq(close_pcm[int(sr * 0.13) :], sr)
+    assert 620.0 <= first_freq <= 700.0
+    assert 490.0 <= second_freq <= 550.0
+    assert first_freq > second_freq * 1.15
+
+
 @pytest.mark.asyncio
 async def test_asr_wake_fallback_recovers_phrase_missed_by_kws():
     timeline: list[str] = []

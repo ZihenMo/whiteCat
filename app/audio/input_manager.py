@@ -86,6 +86,8 @@ class AudioInputManager:
         self._conversation_deadline: float | None = None
         self._conversation_timer_task: asyncio.Task[None] | None = None
         self._conversation_generation: int = 0
+        self._cue_lock = asyncio.Lock()
+        self._cue_held_chunks: dict[str, list[np.ndarray]] = {}
 
         self._merge_segments: dict[str, list[np.ndarray]] = {}
         self._merge_started_at: dict[str, float] = {}
@@ -104,6 +106,10 @@ class AudioInputManager:
 
     @property
     def conversation_active(self) -> bool:
+        return self._conversation_active
+
+    @property
+    def follow_up_active(self) -> bool:
         return self._conversation_active
 
     # ------------------------------------------------------------------
@@ -258,8 +264,19 @@ class AudioInputManager:
     def _conversation_enabled(self) -> bool:
         return bool(getattr(self.config.companion, "continuous_conversation_enabled", True))
 
-    def _conversation_timeout_sec(self) -> int:
-        return int(getattr(self.config.companion, "continuous_conversation_timeout_sec", 60))
+    def _follow_up_window_sec(self) -> float:
+        raw = getattr(self.config.companion, "follow_up_window_sec", 8)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 8.0
+
+    def _set_sm_follow_up_active(self, active: bool) -> None:
+        if hasattr(self.sm, "follow_up_active"):
+            try:
+                setattr(self.sm, "follow_up_active", active)
+            except Exception:
+                pass
 
     def _merge_gap_sec(self) -> float:
         return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 400)) / 1000.0)
@@ -325,26 +342,53 @@ class AudioInputManager:
         return str(getattr(self.sm, "state", "")) in ("SPEAKING", "PLAYING_MEDIA")
 
     async def _play_listening_cue(self) -> None:
+        await self._play_cue("listen")
+
+    async def _play_closing_cue(self) -> None:
+        await self._play_cue("close")
+
+    async def _play_cue(self, kind: str) -> None:
+        """Play a status chime while holding incoming audio chunks so the first sentence is not dropped."""
         player = getattr(self.sm, "player", None)
         play_cue = getattr(player, "play_cue", None)
         if not callable(play_cue):
             return
-        self._cue_playing = True
-        prev_speaking = bool(getattr(self.sm, "is_speaking", False))
-        try:
-            if hasattr(self.sm, "is_speaking"):
-                self.sm.is_speaking = True
-            await play_cue("listen")
-        except Exception as exc:
-            logger.warning("Listening cue playback failed: %s", exc)
-        finally:
-            if hasattr(self.sm, "is_speaking"):
-                self.sm.is_speaking = prev_speaking
+        async with self._cue_lock:
+            self._cue_playing = True
+            prev_speaking = bool(getattr(self.sm, "is_speaking", False))
             try:
-                setattr(self.sm, "_echo_unlock_at", time.monotonic() + 0.15)
-            except Exception:
-                pass
-            self._cue_playing = False
+                if hasattr(self.sm, "is_speaking"):
+                    self.sm.is_speaking = True
+                await play_cue(kind)
+            except Exception as exc:
+                logger.warning("%s cue playback failed: %s", kind, exc)
+            finally:
+                if hasattr(self.sm, "is_speaking"):
+                    self.sm.is_speaking = prev_speaking
+                try:
+                    setattr(self.sm, "_echo_unlock_at", time.monotonic() + 0.15)
+                except Exception:
+                    pass
+                self._cue_playing = False
+            await self._flush_cue_held_chunks()
+
+    def _hold_chunk_during_cue(self, client_id: str, pcm: np.ndarray) -> None:
+        held = self._cue_held_chunks.setdefault(client_id, [])
+        if len(held) >= _STREAM_INGEST_QUEUE_LIMIT:
+            held.pop(0)
+            logger.debug("[CUE][%s] held audio overflow: dropped oldest chunk", client_id)
+        held.append(pcm)
+
+    async def _flush_cue_held_chunks(self) -> None:
+        while self._cue_held_chunks and not self._cue_playing:
+            held = self._cue_held_chunks
+            self._cue_held_chunks = {}
+            for client_id, chunks in held.items():
+                for chunk in chunks:
+                    if self._cue_playing:
+                        self._hold_chunk_during_cue(client_id, chunk)
+                        continue
+                    await self.feed_continuous_chunk(client_id, chunk)
 
     async def _arm_conversation(
         self,
@@ -357,10 +401,13 @@ class AudioInputManager:
         if not self._conversation_enabled():
             await self._end_conversation(reason="disabled", set_idle=True)
             return
-        if play_cue:
-            await self._play_listening_cue()
+        if self._cue_playing:
+            # Never open a new follow-up window while a cue (e.g. the closing chime) is still playing.
+            async with self._cue_lock:
+                pass
         was_active = self._conversation_active
         self._conversation_active = True
+        self._set_sm_follow_up_active(True)
         self._conversation_client_id = client_id
         self._conversation_origin = via
         self.vad.reset()
@@ -371,39 +418,59 @@ class AudioInputManager:
         self._pause_conversation_timer()
         if not was_active:
             await self._duck_media_for_input()
-        timeout = max(0, self._conversation_timeout_sec())
-        if timeout > 0:
-            self._conversation_deadline = time.monotonic() + timeout
-            gen = self._conversation_generation
-            self._conversation_timer_task = asyncio.create_task(
-                self._conversation_timeout(gen), name="baimao-conversation-timeout"
-            )
+        timeout = max(0.0, self._follow_up_window_sec())
+        gen = self._conversation_generation
         logger.info(
-            "[CONV] %s client=%s via=%s timeout=%s",
+            "[CONV] %s client=%s via=%s window=%.1fs",
             "renewed" if was_active and log_event == "start" else log_event,
             client_id,
             via,
-            timeout if timeout > 0 else "until_foreground_exit",
+            timeout,
         )
         await self.sm._emit(
             "conversation_state",
-            {"active": True, "via": via, "timeout_sec": timeout},
+            {"active": True, "mode": "follow_up", "via": via, "timeout_sec": timeout},
         )
-        await self.sm._set_state("LISTENING", "连续对话中...")
+        await self.sm._set_state("LISTENING", "跟问中...")
+        if play_cue:
+            await self._play_listening_cue()
+            if (
+                not self._conversation_active
+                or self._conversation_client_id != client_id
+                or gen != self._conversation_generation
+            ):
+                return
+        if timeout > 0:
+            if (
+                not self._conversation_active
+                or self._conversation_client_id != client_id
+                or gen != self._conversation_generation
+            ):
+                return
+            self._conversation_deadline = time.monotonic() + timeout
+            self._conversation_timer_task = asyncio.create_task(
+                self._conversation_timeout(gen, timeout), name="baimao-conversation-timeout"
+            )
 
-    async def _conversation_timeout(self, generation: int) -> None:
-        timeout = max(0, self._conversation_timeout_sec())
+    async def _conversation_timeout(self, generation: int, timeout: float) -> None:
         try:
-            await asyncio.sleep(timeout)
+            await asyncio.sleep(max(0.0, float(timeout)))
         except asyncio.CancelledError:
             return
         if generation != self._conversation_generation or not self._conversation_active:
             return
         self._conversation_timer_task = None
         self._conversation_deadline = None
-        await self._end_conversation(reason="timeout", set_idle=True)
+        await self._end_conversation(reason="timeout", set_idle=True, play_close_cue=True)
 
-    async def _end_conversation(self, *, reason: str, set_idle: bool, force_emit: bool = False) -> None:
+    async def _end_conversation(
+        self,
+        *,
+        reason: str,
+        set_idle: bool,
+        force_emit: bool = False,
+        play_close_cue: bool = False,
+    ) -> None:
         was_active = self._conversation_active
         client = self._conversation_client_id
         if client:
@@ -411,6 +478,7 @@ class AudioInputManager:
         self._conversation_active = False
         self._conversation_client_id = None
         self._conversation_origin = ""
+        self._set_sm_follow_up_active(False)
         self._pause_conversation_timer()
         await self._restore_input_duck()
         if not was_active and not force_emit:
@@ -419,8 +487,12 @@ class AudioInputManager:
         await self.sm._emit("conversation_state", {"active": False, "reason": reason})
         self.vad.reset()
         self.kws.reset()
-        if set_idle and self.sm.state == "LISTENING":
-            await self.sm._set_state("IDLE", "对话已结束")
+        if play_close_cue and was_active:
+            await self._play_closing_cue()
+        woken = bool(client and self._stream_woken.get(client, False))
+        if set_idle and self.sm.state == "LISTENING" and not woken:
+            detail = "跟问窗口已结束，等待唤醒" if reason == "timeout" else "对话已结束"
+            await self.sm._set_state("IDLE", detail)
 
     async def refresh_conversation_policy(self) -> None:
         """Apply changed continuous-conversation settings to an active session."""
@@ -429,25 +501,26 @@ class AudioInputManager:
         if not self._conversation_enabled():
             await self._end_conversation(reason="disabled", set_idle=True)
             return
-        timeout = max(0, self._conversation_timeout_sec())
+        timeout = max(0.0, self._follow_up_window_sec())
         self._pause_conversation_timer()
         if timeout > 0:
-            self._conversation_deadline = time.monotonic() + timeout
             gen = self._conversation_generation
+            self._conversation_deadline = time.monotonic() + timeout
             self._conversation_timer_task = asyncio.create_task(
-                self._conversation_timeout(gen), name="baimao-conversation-timeout"
+                self._conversation_timeout(gen, timeout), name="baimao-conversation-timeout"
             )
         client = self._conversation_client_id or "unknown"
         logger.info(
-            "[CONV] updated client=%s via=%s timeout=%s",
+            "[CONV] updated client=%s via=%s window=%.1fs",
             client,
             self._conversation_origin or "renew",
-            timeout if timeout > 0 else "until_foreground_exit",
+            timeout,
         )
         await self.sm._emit(
             "conversation_state",
             {
                 "active": True,
+                "mode": "follow_up",
                 "via": self._conversation_origin or "renew",
                 "timeout_sec": timeout,
             },
@@ -546,6 +619,7 @@ class AudioInputManager:
             self._conversation_active = False
             self._conversation_client_id = None
             self._conversation_origin = ""
+            self._set_sm_follow_up_active(False)
             self._pause_conversation_timer()
             gen = self._conversation_generation
             logger.info("[CONV] ended client=%s reason=stream_stopped", client_id)
@@ -639,6 +713,7 @@ class AudioInputManager:
                 await self.sm.stop_recording_mode(announce=True)
             return
         if self._cue_playing:
+            self._hold_chunk_during_cue(client_id, pcm_float32)
             return
 
         cnt = self._stream_chunk_count.get(client_id, 0) + 1
@@ -677,9 +752,9 @@ class AudioInputManager:
                 await self._end_conversation(reason="client_changed", set_idle=False)
                 return
             if self._conversation_deadline is not None and time.monotonic() >= self._conversation_deadline:
-                await self._end_conversation(reason="timeout", set_idle=True)
+                await self._end_conversation(reason="timeout", set_idle=True, play_close_cue=True)
                 return
-            if self._assistant_voice_busy():
+            if self._assistant_playback_active():
                 # Never feed our own TTS/cue echo into VAD; only an explicit wake word may barge in.
                 if self.kws.is_ready:
                     hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)

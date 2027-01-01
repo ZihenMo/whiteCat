@@ -33,9 +33,13 @@ from app.media.library import MediaLibrary
 class _FakePlayer:
     def __init__(self) -> None:
         self.interrupts = 0
+        self.cues: list[str] = []
 
     async def interrupt(self) -> None:
         self.interrupts += 1
+
+    async def play_cue(self, kind: str) -> None:
+        self.cues.append(kind)
 
 
 class _FakeASR:
@@ -84,6 +88,7 @@ class _FakeVAD:
 class _FakeSM:
     def __init__(self) -> None:
         self.state = "IDLE"
+        self.follow_up_active = False
         self.is_speaking = False
         self._echo_unlock_at = 0.0
         self.player = _FakePlayer()
@@ -122,6 +127,7 @@ class _FakeSM:
 def _make_manager(sm: _FakeSM, *, vad: _FakeVAD | None = None) -> AudioInputManager:
     cfg = AppConfig()
     cfg.companion.continuous_conversation_enabled = True
+    # Legacy long timeout must no longer drive the short follow-up window.
     cfg.companion.continuous_conversation_timeout_sec = 60
     cfg.companion.utterance_merge_gap_ms = 0
     cfg.companion.utterance_semantic_endpoint_enabled = False
@@ -235,6 +241,8 @@ async def test_dismiss_ends_continuous_session_and_returns_to_wake_standby():
     )
     assert sm.state == "IDLE"
     assert im.conversation_active is False
+    assert sm.follow_up_active is False
+    assert "close" not in sm.player.cues
     assert any(
         event == "conversation_state"
         and data.get("active") is False
@@ -284,7 +292,7 @@ async def test_ptt_turn_rearms_conversation_and_renews_timer():
     sm = _FakeSM()
     sm.results.append({"route": "llm", "reply": "你好呀", "conversation_continue": True})
     im = _make_manager(sm)
-    im._conversation_timeout_sec = lambda: 5.0  # type: ignore[method-assign]
+    im._follow_up_window_sec = lambda: 5.0  # type: ignore[method-assign]
 
     await im.start_ptt("c1")
     im.feed_ptt_chunk("c1", _pcm16())
@@ -314,7 +322,7 @@ async def test_ptt_turn_rearms_conversation_and_renews_timer():
 async def test_continuous_conversation_times_out_and_returns_idle(caplog):
     sm = _FakeSM()
     im = _make_manager(sm)
-    im._conversation_timeout_sec = lambda: 0.03  # type: ignore[method-assign]
+    im._follow_up_window_sec = lambda: 0.03  # type: ignore[method-assign]
 
     caplog.set_level(logging.INFO)
     await im._arm_conversation("c1", via="ptt")
@@ -322,7 +330,9 @@ async def test_continuous_conversation_times_out_and_returns_idle(caplog):
     await asyncio.sleep(0.09)
 
     assert im.conversation_active is False
+    assert sm.follow_up_active is False
     assert sm.state == "IDLE"
+    assert sm.player.cues == ["close"]
     assert any(
         event == "conversation_state"
         and data.get("active") is False
@@ -464,6 +474,185 @@ async def test_submit_stream_bytes_queues_fifo_and_drops_oldest_on_overflow(capl
     assert len(overflow_logs) == 2
     assert any("total_dropped=2" in msg and "limit=3" in msg for msg in overflow_logs)
     im.stop_continuous_client("c1")
+
+
+def test_follow_up_window_defaults_to_short_configurable_value():
+    cfg = AppConfig()
+    assert cfg.companion.follow_up_window_sec == 8
+    assert 6 <= cfg.companion.follow_up_window_sec <= 8
+    # Legacy long timeout remains parseable for old config files but is not the follow-up window.
+    assert cfg.companion.continuous_conversation_timeout_sec == 60
+    cfg.companion.follow_up_window_sec = 5
+    im = AudioInputManager(cfg, _FakeSM(), _FakeKWS(), _FakeVAD())  # type: ignore[arg-type]
+    assert im._follow_up_window_sec() == 5.0
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AppConfig(companion={"follow_up_window_sec": 2})
+    with pytest.raises(ValidationError):
+        AppConfig(companion={"follow_up_window_sec": 16})
+
+
+@pytest.mark.asyncio
+async def test_reply_enters_follow_up_plays_listen_cue_and_accepts_speech_without_wake():
+    segment = np.full(8000, 0.05, dtype=np.float32)
+    sm = _FakeSM()
+    sm.results.append({"route": "llm", "reply": "好的", "conversation_continue": False})
+    vad = _FakeVAD(segment)
+    im = _make_manager(sm, vad=vad)
+    im.start_continuous_client("c1")
+
+    await im._after_turn_result(
+        "c1",
+        {"route": "llm", "reply": "第一句", "conversation_continue": True},
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is True
+    assert im.follow_up_active is True
+    assert sm.follow_up_active is True
+    assert sm.player.cues == ["listen"]
+    assert sm.state == "LISTENING"
+
+    # Speaking inside the window needs no wake word and is handed to the state machine.
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    for _ in range(100):
+        if sm.utterances:
+            break
+        await asyncio.sleep(0.01)
+    assert len(sm.utterances) == 1
+    assert sm.utterances[0]["source"] == "c1"
+    assert vad.feed_calls == 1
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_listen_cue_playback_holds_first_sentence_instead_of_dropping_it():
+    cue_started = asyncio.Event()
+    cue_gate = asyncio.Event()
+
+    class _GatedCuePlayer(_FakePlayer):
+        async def play_cue(self, kind: str) -> None:
+            await super().play_cue(kind)
+            if kind == "listen":
+                cue_started.set()
+                await cue_gate.wait()
+
+    sm = _FakeSM()
+    sm.player = _GatedCuePlayer()
+    sm.results.append({"route": "llm", "reply": "好的", "conversation_continue": False})
+    vad = _FakeVAD(np.full(8000, 0.05, dtype=np.float32))
+    im = _make_manager(sm, vad=vad)
+    im.start_continuous_client("c1")
+
+    arming = asyncio.create_task(
+        im._after_turn_result(
+            "c1",
+            {"route": "llm", "reply": "第一句", "conversation_continue": True},
+            via="wake",
+            from_stream=True,
+        )
+    )
+    await asyncio.wait_for(cue_started.wait(), timeout=1.0)
+    im.submit_stream_bytes("c1", _pcm16(0.02))
+    await asyncio.sleep(0.03)
+    assert sm.utterances == []
+    assert any(im._cue_held_chunks.values())
+
+    cue_gate.set()
+    await arming
+    for _ in range(100):
+        if sm.utterances:
+            break
+        await asyncio.sleep(0.01)
+    assert len(sm.utterances) == 1
+    assert sm.utterances[0]["source"] == "c1"
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_valid_speech_in_follow_up_window_renews_deadline():
+    sm = _FakeSM()
+    sm.results.append({"route": "llm", "reply": "好", "conversation_continue": True})
+    vad = _FakeVAD(np.full(8000, 0.05, dtype=np.float32))
+    im = _make_manager(sm, vad=vad)
+    im._follow_up_window_sec = lambda: 0.30  # type: ignore[method-assign]
+    im.start_continuous_client("c1")
+
+    await im._after_turn_result(
+        "c1",
+        {"route": "llm", "reply": "第一句", "conversation_continue": True},
+        via="wake",
+        from_stream=True,
+    )
+    first_deadline = im._conversation_deadline
+    assert first_deadline is not None
+
+    await asyncio.sleep(0.10)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    for _ in range(150):
+        if im._conversation_deadline is not None and im._conversation_deadline > first_deadline:
+            break
+        await asyncio.sleep(0.01)
+    renewed = im._conversation_deadline
+    assert renewed is not None
+    assert renewed > first_deadline
+    assert im.conversation_active is True
+
+    # Past the original deadline but before the renewed one the window must still be open.
+    delay = max(0.0, first_deadline + 0.05 - time.monotonic())
+    await asyncio.sleep(delay)
+    assert time.monotonic() >= first_deadline
+    assert im.conversation_active is True
+    assert "close" not in sm.player.cues
+
+    await im._end_conversation(reason="test_cleanup", set_idle=True)
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_follow_up_expiry_plays_close_cue_once_and_requires_rewake():
+    sm = _FakeSM()
+    vad = _FakeVAD()
+    im = _make_manager(sm, vad=vad)
+    im._follow_up_window_sec = lambda: 0.03  # type: ignore[method-assign]
+    im.start_continuous_client("c1")
+    await im._arm_conversation("c1", via="wake")
+
+    await asyncio.sleep(0.09)
+    assert im.conversation_active is False
+    assert sm.state == "IDLE"
+    assert sm.player.cues.count("close") == 1
+    await asyncio.sleep(0.05)
+    assert sm.player.cues.count("close") == 1
+
+    # Speech after expiry must not become a command without a fresh wake word.
+    vad.segment = np.full(8000, 0.05, dtype=np.float32)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.sleep(0.02)
+    assert sm.utterances == []
+    assert im.conversation_active is False
+    assert im._stream_woken.get("c1") is False
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_disabled_continuous_mode_skips_follow_up_and_listen_cue():
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    im.config.companion.continuous_conversation_enabled = False
+
+    await im._after_turn_result(
+        "c1",
+        {"route": "llm", "reply": "好的", "conversation_continue": True},
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is False
+    assert sm.follow_up_active is False
+    assert sm.state == "IDLE"
+    assert "listen" not in sm.player.cues
+    assert "close" not in sm.player.cues
 
 
 def test_should_continue_conversation_policy(tmp_path: Path):
