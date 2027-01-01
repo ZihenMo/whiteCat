@@ -262,7 +262,7 @@ class AudioInputManager:
         return int(getattr(self.config.companion, "continuous_conversation_timeout_sec", 60))
 
     def _merge_gap_sec(self) -> float:
-        return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 800)) / 1000.0)
+        return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 400)) / 1000.0)
 
     def _semantic_threshold(self) -> float:
         return float(getattr(self.config.companion, "utterance_semantic_threshold", 0.50))
@@ -270,7 +270,7 @@ class AudioInputManager:
     def _semantic_incomplete_wait_sec(self) -> float:
         return max(
             0.0,
-            float(getattr(self.config.companion, "utterance_semantic_incomplete_wait_ms", 1200)) / 1000.0,
+            float(getattr(self.config.companion, "utterance_semantic_incomplete_wait_ms", 600)) / 1000.0,
         )
 
     def _semantic_ready(self) -> bool:

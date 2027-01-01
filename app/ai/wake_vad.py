@@ -196,10 +196,14 @@ class WakeWordEngine:
 class VadEngine:
     """Silero VAD via sherpa-onnx on CPU, with lightweight RMS energy fallback if model missing."""
 
-    def __init__(self, config: AppConfig, *, min_silence_sec: float = 0.65) -> None:
+    def __init__(self, config: AppConfig, *, min_silence_sec: float | None = None) -> None:
         self.config = config
         self.sample_rate = config.audio.sample_rate
-        self.min_silence_sec = min_silence_sec
+        if min_silence_sec is None:
+            min_silence_sec = (
+                float(getattr(config.companion, "utterance_min_silence_ms", 350)) / 1000.0
+            )
+        self.min_silence_sec = max(0.0, float(min_silence_sec))
         self._vad = None
         self.is_ready = False
         self.detail = "energy fallback"

@@ -15,6 +15,7 @@
 - **全本地离线语音栈 + 复用已部署大模型（零云端超时）**：
   - **本地语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD + `SenseVoice-Small` ASR，纯 CPU）+ **`Qwen3-TTS-12Hz-0.6B-CustomVoice`** 本地语音大模型（默认 `Serena` 温柔舒缓女声，原生契合古诗韵律，0ms 切换多款男女音色，彻底移除在线 Edge-TTS 与旧版 Kokoro）；对话回答采用**单次整段流式生成**（首块即播，不再逐句独立合成），保证同一回答的语调与音量一致。
   - **无语音幻觉门禁**：PTT 录音与连续对话片段在进入 ASR 前先通过 Silero VAD/能量门禁过滤静音与过短片段；对静音噪声误识别出的无浊音单字（如“我。”）直接丢弃，保持待唤醒/续听状态，不调用 ASR/LLM，也不会凭空回答。
+  - **单层端点判定（说完尽快进 ASR）**：Silero VAD 静音确认默认 `350ms`（`companion.utterance_min_silence_ms`，运行时传入 `VadEngine`）；Smart Turn 语义端点就绪且判定“已说完”时 VAD 吐段后立即提交，不再叠加任何等待；判定“未完成”时只等一次续接窗口（默认 `600ms`，`utterance_semantic_incomplete_wait_ms`），窗口内续接语音合并为同一句；语义模型不可用时只等一次短间隙（默认 `400ms`，`utterance_merge_gap_ms`）合并相邻段，不再出现 VAD + 合并双层叠加。
   - **本地快车道护缓存**：播控、本周磨耳朵、直接点播、宝宝背诗识别与录音开关零 LLM 调用，**不冲掉 OpenCode 的 KV Cache**；
   - **大人 & 宝宝双模式问答**：直接复用 Windows PC 上通过 **Strata**（或 LM Studio）部署的 `Qwen4-35B-A3b`（关闭 `<think>` 思考链，热态 Tool Calling 约 470ms），大人正常提问给出自然清晰的口语回答，宝宝互动则温和简短。
   - **Agent 大脑与实时信息工具**：系统消息每轮注入当前本地日期/星期/时间（“今天星期几 / 现在几点”由快车道 0 次 LLM 调用直接作答）；按声学说话人隔离的多轮记忆力（近 24 小时最近 3 轮，大人与宝宝互不串台）；只读信息工具 `get_weather`（Open-Meteo 免 Key）、`web_search`（DuckDuckGo → Bing 自动回退，可配 Tavily Key）、`get_local_status`（当前播放/本周歌单/今日统计），工具结果回灌模型后直接口播，失败不编造；动作类工具仍走即时执行短路以保持低延迟。
@@ -228,6 +229,12 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - `submit_stream_bytes` 将“ingest 忙时直接 return”改为每客户端有界 FIFO 队列（默认 64 块），按到达顺序逐块调用 `feed_continuous_chunk`，队列满时丢弃最旧块并输出含累计丢弃数的 warning 日志；
     - 唤醒后的 woken 分支不再用回声冷却期整段丢弃输入，改为仅在实际播报/媒体发声时暂停 VAD，提示音回灌交给播放参考信号回声门禁过滤；环形缓冲保留约 2s 音频，唤醒时记录触发块尾部重叠，在后续真实语音到达时补入 VAD，只喊唤醒词时不会回放触发词本身，保持 10s 静默等待与超时回 IDLE；
     - 自动化测试覆盖提示音窗口内到达的指令块完整进入 `handle_audio_utterance`（`via=wake`）、队列 FIFO 与溢出丢最旧及日志、唤醒回声过滤不回归、仅唤醒静默不触发 ASR/LLM 与后续补指令可识别。
+
+13. **单层端点判定：缩短说完到开始 ASR 的等待**（`app/config.py`、`app/runtime.py`、`app/ai/wake_vad.py`、`app/audio/input_manager.py`、`config.example.yaml`、`tests/test_utterance_merge.py`、`tests/test_wake_flow.py`）
+    - `companion` 新增 `utterance_min_silence_ms`（默认 `350`），`VadEngine` 未显式传参时读取该配置，`AppRuntime` 构造 VAD 时显式传入配置值；Silero `min_silence_duration` 与能量 fallback 使用同一阈值；
+    - `utterance_merge_gap_ms` 默认由 `800` 降为 `400`、`utterance_semantic_incomplete_wait_ms` 默认由 `1200` 降为 `600`，旧 `config.yaml` 不写这些字段时自动采用新默认值；
+    - 语义端点就绪且判定完成时 VAD 吐段后立即提交（不等待 gap/续接窗口）；判定未完成时仅等待一次 `600ms` 续接窗口，窗口内续接语音继续合并；语义不可用时只保留一次 `400ms` 短间隙合并相邻段，不再叠加第二层长等待；
+    - 自动化测试覆盖：语义完成即时提交、默认 400ms 单层间隙合并与超时成轮、默认 600ms 续接窗口合并与超时提交、VAD 静音默认值与配置生效（含 `runtime` 装配透传）。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

@@ -62,7 +62,10 @@ class AppRuntime:
             on_event=self.broadcast_event,
         )
         self.kws = WakeWordEngine(self.config)
-        self.vad = VadEngine(self.config)
+        self.vad = VadEngine(
+            self.config,
+            min_silence_sec=self.config.companion.utterance_min_silence_ms / 1000.0,
+        )
         self.asr = asr or SenseVoiceASR(self.config)
         self.tts = tts or create_tts_engine(self.config)
         self._qwen3_tts_cache: TTSEngine | None = self.tts if self.tts.name == "qwen3_tts" else None
