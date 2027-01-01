@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 _WAKE_WAIT_TIMEOUT_SEC = 10.0
 _MERGE_MAX_SPAN_SEC = 12.0
+_STREAM_INGEST_QUEUE_LIMIT = 64
+_STREAM_RECENT_AUDIO_SEC = 2.0
+_WAKE_OVERLAP_SEC = 0.04
+_WAKE_OVERLAP_MAX_AGE_SEC = 3.0
 
 
 def pcm16_bytes_to_float32(raw_bytes: bytes) -> np.ndarray:
@@ -62,6 +67,13 @@ class AudioInputManager:
         self._stream_asr_busy: set[str] = set()
         self._stream_ingest_busy: set[str] = set()
         self._stream_ingest_tasks: dict[str, asyncio.Task[None]] = {}
+        self._stream_ingest_queues: dict[str, deque[np.ndarray]] = {}
+        self._stream_ingest_dropped: dict[str, int] = {}
+        self._stream_ingest_queue_limit: int = _STREAM_INGEST_QUEUE_LIMIT
+        self._stream_recent_audio: dict[str, deque[np.ndarray]] = {}
+        self._stream_recent_audio_samples: dict[str, int] = {}
+        self._wake_overlap: dict[str, np.ndarray] = {}
+        self._wake_overlap_at: dict[str, float] = {}
         self._stream_turn_tasks: dict[str, set[asyncio.Task[None]]] = {}
         self._ptt_busy: set[str] = set()
         self._active_stream_client: str | None = None
@@ -355,6 +367,7 @@ class AudioInputManager:
         self.kws.reset()
         self._stream_woken[client_id] = False
         self._stream_woken_at.pop(client_id, None)
+        self._clear_wake_overlap(client_id)
         self._pause_conversation_timer()
         if not was_active:
             await self._duck_media_for_input()
@@ -495,6 +508,11 @@ class AudioInputManager:
         self._stream_woken_at.pop(client_id, None)
         self._stream_chunk_count[client_id] = 0
         self._stream_peak_rms[client_id] = 0.0
+        self._stream_ingest_queues.pop(client_id, None)
+        self._stream_ingest_dropped.pop(client_id, None)
+        self._stream_recent_audio.pop(client_id, None)
+        self._stream_recent_audio_samples.pop(client_id, None)
+        self._clear_wake_overlap(client_id)
         self.kws.reset()
         self.vad.reset()
         logger.info(
@@ -514,6 +532,11 @@ class AudioInputManager:
         self._stream_chunk_count.pop(client_id, None)
         self._stream_peak_rms.pop(client_id, None)
         self._stream_asr_busy.discard(client_id)
+        self._stream_ingest_queues.pop(client_id, None)
+        self._stream_ingest_dropped.pop(client_id, None)
+        self._stream_recent_audio.pop(client_id, None)
+        self._stream_recent_audio_samples.pop(client_id, None)
+        self._clear_wake_overlap(client_id)
         ingest = self._stream_ingest_tasks.pop(client_id, None)
         self._stream_ingest_busy.discard(client_id)
         if ingest is not None and not ingest.done():
@@ -547,29 +570,53 @@ class AudioInputManager:
                 task.cancel()
 
     def submit_stream_bytes(self, client_id: str, raw_bytes: bytes) -> None:
-        """Non-blocking WS ingest: capture continuously even while answers are speaking/queued."""
+        """Non-blocking WS ingest: buffer chunks FIFO while answers or wake cues are being handled."""
         if not raw_bytes:
             return
         if client_id in self._ptt_busy:
             return
-        if client_id in self._stream_ingest_busy or client_id in self._stream_asr_busy:
-            return
         pcm = pcm16_bytes_to_float32(raw_bytes)
         if pcm.size == 0:
             return
+        queue = self._stream_ingest_queues.get(client_id)
+        if queue is None:
+            queue = deque()
+            self._stream_ingest_queues[client_id] = queue
+        limit = max(1, int(self._stream_ingest_queue_limit))
+        if len(queue) >= limit:
+            queue.popleft()
+            dropped = self._stream_ingest_dropped.get(client_id, 0) + 1
+            self._stream_ingest_dropped[client_id] = dropped
+            logger.warning(
+                "[STREAM][%s] ingest queue overflow: dropped oldest chunk (total_dropped=%d limit=%d)",
+                client_id,
+                dropped,
+                limit,
+            )
+        queue.append(pcm)
+        if client_id in self._stream_ingest_busy:
+            return
         self._stream_ingest_busy.add(client_id)
         task = asyncio.create_task(
-            self._ingest_stream_chunk(client_id, pcm), name=f"baimao-ingest-{client_id}"
+            self._ingest_stream_chunk(client_id), name=f"baimao-ingest-{client_id}"
         )
         self._stream_ingest_tasks[client_id] = task
 
-    async def _ingest_stream_chunk(self, client_id: str, pcm: np.ndarray) -> None:
+    async def _ingest_stream_chunk(self, client_id: str) -> None:
         try:
-            await self.feed_continuous_chunk(client_id, pcm)
+            while True:
+                queue = self._stream_ingest_queues.get(client_id)
+                if not queue:
+                    break
+                pcm = queue.popleft()
+                try:
+                    await self.feed_continuous_chunk(client_id, pcm)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("[STREAM][%s] ingest failed", client_id)
         except asyncio.CancelledError:
             return
-        except Exception:
-            logger.exception("[STREAM][%s] ingest failed", client_id)
         finally:
             self._stream_ingest_busy.discard(client_id)
             if self._stream_ingest_tasks.get(client_id) is asyncio.current_task():
@@ -617,6 +664,7 @@ class AudioInputManager:
         if conditioned is None or conditioned.size == 0:
             return
         pcm_float32 = conditioned
+        self._push_recent_audio(client_id, pcm_float32)
         if client_id in self._merge_segments and self._chunk_has_voice(pcm_float32):
             self._touch_pending_merge(client_id)
 
@@ -671,6 +719,7 @@ class AudioInputManager:
             flushed = self.vad.flush()
             self._stream_woken[client_id] = False
             self._stream_woken_at.pop(client_id, None)
+            self._clear_wake_overlap(client_id)
             await self._restore_input_duck()
             pending, pending_via = self._take_pending_merge(client_id, extra=flushed)
             if pending:
@@ -680,11 +729,73 @@ class AudioInputManager:
                     await self.sm._set_state("IDLE")
             return
 
-        if self._listening_suppressed():
+        if self._assistant_playback_active():
             return
-        segments = self.vad.feed(pcm_float32)
+        segments = self.vad.feed(self._take_wake_overlap(client_id, pcm_float32))
         if segments:
             await self._queue_stream_segments(client_id, segments, via="wake")
+
+    def _push_recent_audio(self, client_id: str, pcm: np.ndarray) -> None:
+        """Keep ~2s of conditioned audio so the wake trigger chunk can be replayed after VAD reset."""
+        if pcm is None or pcm.size == 0:
+            return
+        ring = self._stream_recent_audio.get(client_id)
+        if ring is None:
+            ring = deque()
+            self._stream_recent_audio[client_id] = ring
+        ring.append(pcm)
+        total = self._stream_recent_audio_samples.get(client_id, 0) + int(pcm.size)
+        max_samples = max(1, int(self.config.audio.sample_rate * _STREAM_RECENT_AUDIO_SEC))
+        while total > max_samples and ring:
+            dropped = ring.popleft()
+            total -= int(dropped.size)
+        self._stream_recent_audio_samples[client_id] = total
+
+    def _capture_wake_overlap(self, client_id: str) -> np.ndarray | None:
+        """Trailing audio of the triggering chunk (KWS reports a hit only after consuming a whole chunk)."""
+        ring = self._stream_recent_audio.get(client_id)
+        if not ring:
+            return None
+        max_samples = max(1, int(self.config.audio.sample_rate * _WAKE_OVERLAP_SEC))
+        tail: list[np.ndarray] = []
+        total = 0
+        for chunk in reversed(ring):
+            tail.append(chunk)
+            total += int(chunk.size)
+            if total >= max_samples:
+                break
+        if not tail:
+            return None
+        overlap = np.concatenate(list(reversed(tail))) if len(tail) > 1 else tail[0]
+        if overlap.size > max_samples:
+            overlap = overlap[-max_samples:]
+        return np.array(overlap, dtype=np.float32, copy=True)
+
+    def _clear_wake_overlap(self, client_id: str) -> None:
+        self._wake_overlap.pop(client_id, None)
+        self._wake_overlap_at.pop(client_id, None)
+
+    def _take_wake_overlap(self, client_id: str, pcm: np.ndarray) -> np.ndarray:
+        """Prepend the wake overlap only once real follow-up speech arrives, never for a lone wake word."""
+        overlap = self._wake_overlap.get(client_id)
+        if overlap is None or overlap.size == 0:
+            return pcm
+        age = time.monotonic() - self._wake_overlap_at.get(client_id, 0.0)
+        if age > _WAKE_OVERLAP_MAX_AGE_SEC:
+            self._clear_wake_overlap(client_id)
+            return pcm
+        if not self._chunk_has_voice(pcm):
+            return pcm
+        self._clear_wake_overlap(client_id)
+        return np.concatenate([overlap, pcm])
+
+    def _assistant_playback_active(self) -> bool:
+        """True while assistant audio is actually emitting sound; post-cue echo cooldown is excluded."""
+        if bool(getattr(self.sm, "is_speaking", False)):
+            return True
+        if self._player_status() in ("speaking", "playing"):
+            return True
+        return str(getattr(self.sm, "state", "")) in ("SPEAKING", "PLAYING_MEDIA")
 
     def _chunk_has_voice(self, pcm: np.ndarray) -> bool:
         if pcm is None or pcm.size < 160:
@@ -954,6 +1065,7 @@ class AudioInputManager:
     def _begin_stream_turn(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
         self._stream_woken[client_id] = False
         self._stream_woken_at.pop(client_id, None)
+        self._clear_wake_overlap(client_id)
         self._pause_conversation_timer()
         task = asyncio.create_task(
             self._run_stream_utterance(client_id, segment, via=via),
@@ -1003,6 +1115,7 @@ class AudioInputManager:
         self, client_id: str, keyword: str, *, via: str = "kws", barge_in: bool = False
     ) -> None:
         logger.info("[WAKE][%s] DETECTED: %s (via=%s, barge_in=%s)", client_id, keyword, via, barge_in)
+        wake_overlap = self._capture_wake_overlap(client_id)
         self._drop_pending_merge(client_id, reason="wake")
         self._stream_woken[client_id] = True
         self.vad.reset()
@@ -1029,6 +1142,11 @@ class AudioInputManager:
         else:
             self.sm._echo_unlock_at = time.monotonic() + 0.15
         self.vad.reset()
+        if wake_overlap is not None and wake_overlap.size > 0:
+            self._wake_overlap[client_id] = wake_overlap
+            self._wake_overlap_at[client_id] = time.monotonic()
+        else:
+            self._clear_wake_overlap(client_id)
         if barge_in and self._conversation_active and self._conversation_client_id == client_id:
             await self._arm_conversation(client_id, via="barge_in", log_event="renewed", play_cue=False)
         self._stream_woken_at[client_id] = time.monotonic()
