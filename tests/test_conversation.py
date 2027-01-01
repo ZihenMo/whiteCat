@@ -410,12 +410,53 @@ async def test_submit_stream_bytes_captures_during_thinking_and_speaking_but_pau
         await asyncio.sleep(0.02)
     assert calls == 2
 
-    # Ingest is still serialized per client: a burst while busy drops to avoid queue pileup.
+    # Ingest is serialized per client through a bounded FIFO: a burst while busy is preserved.
     sm.state = "LISTENING"
     im.submit_stream_bytes("c1", raw)
     im.submit_stream_bytes("c1", raw)
     await asyncio.sleep(0.03)
-    assert calls == 3
+    assert calls == 4
+
+
+@pytest.mark.asyncio
+async def test_submit_stream_bytes_queues_fifo_and_drops_oldest_on_overflow(caplog):
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    seen: list[int] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocking_feed(client_id: str, pcm: np.ndarray) -> None:
+        seen.append(int(round(float(np.max(np.abs(pcm))) * 32768)))
+        if len(seen) == 1:
+            started.set()
+            await release.wait()
+
+    im.feed_continuous_chunk = _blocking_feed  # type: ignore[method-assign]
+    im._stream_ingest_queue_limit = 3
+    caplog.set_level(logging.WARNING)
+
+    def _chunk(level: int) -> bytes:
+        return (np.ones(320, dtype=np.int16) * level).tobytes()
+
+    im.submit_stream_bytes("c1", _chunk(100))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    for level in (200, 300, 400, 500, 600):
+        im.submit_stream_bytes("c1", _chunk(level))
+
+    release.set()
+    for _ in range(100):
+        if len(seen) >= 4:
+            break
+        await asyncio.sleep(0.005)
+
+    assert seen == [100, 400, 500, 600]
+    overflow_logs = [
+        rec.message for rec in caplog.records if "ingest queue overflow" in rec.message
+    ]
+    assert len(overflow_logs) == 2
+    assert any("total_dropped=2" in msg and "limit=3" in msg for msg in overflow_logs)
+    im.stop_continuous_client("c1")
 
 
 def test_should_continue_conversation_policy(tmp_path: Path):
