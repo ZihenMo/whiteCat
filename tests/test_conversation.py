@@ -571,6 +571,48 @@ async def test_listen_cue_playback_holds_first_sentence_instead_of_dropping_it()
 
 
 @pytest.mark.asyncio
+async def test_stopped_stream_during_cue_does_not_replay_held_audio_into_wake_listening():
+    cue_started = asyncio.Event()
+    cue_gate = asyncio.Event()
+
+    class _GatedCuePlayer(_FakePlayer):
+        async def play_cue(self, kind: str) -> None:
+            await super().play_cue(kind)
+            if kind == "listen":
+                cue_started.set()
+                await cue_gate.wait()
+
+    sm = _FakeSM()
+    sm.player = _GatedCuePlayer()
+    vad = _FakeVAD(np.full(8000, 0.05, dtype=np.float32))
+    im = _make_manager(sm, vad=vad)
+    im.start_continuous_client("c1")
+
+    arming = asyncio.create_task(
+        im._after_turn_result(
+            "c1",
+            {"route": "llm", "reply": "第一句", "conversation_continue": True},
+            via="wake",
+            from_stream=True,
+        )
+    )
+    await asyncio.wait_for(cue_started.wait(), timeout=1.0)
+    im.submit_stream_bytes("c1", _pcm16(0.02))
+    await asyncio.sleep(0.03)
+    assert im._cue_held_chunks.get("c1")
+
+    im.stop_continuous_client("c1")
+    cue_gate.set()
+    await arming
+    await asyncio.sleep(0.03)
+
+    assert im._active_stream_client is None
+    assert im._cue_held_chunks == {}
+    assert sm.utterances == []
+    assert vad.feed_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_valid_speech_in_follow_up_window_renews_deadline():
     sm = _FakeSM()
     sm.results.append({"route": "llm", "reply": "好", "conversation_continue": True})

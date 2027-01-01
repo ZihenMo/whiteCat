@@ -384,6 +384,9 @@ class AudioInputManager:
             held = self._cue_held_chunks
             self._cue_held_chunks = {}
             for client_id, chunks in held.items():
+                if self._active_stream_client != client_id:
+                    # Client stopped or changed while the cue was playing; never resurrect it.
+                    continue
                 for chunk in chunks:
                     if self._cue_playing:
                         self._hold_chunk_during_cue(client_id, chunk)
@@ -585,6 +588,7 @@ class AudioInputManager:
         self._stream_ingest_dropped.pop(client_id, None)
         self._stream_recent_audio.pop(client_id, None)
         self._stream_recent_audio_samples.pop(client_id, None)
+        self._cue_held_chunks.pop(client_id, None)
         self._clear_wake_overlap(client_id)
         self.kws.reset()
         self.vad.reset()
@@ -609,6 +613,7 @@ class AudioInputManager:
         self._stream_ingest_dropped.pop(client_id, None)
         self._stream_recent_audio.pop(client_id, None)
         self._stream_recent_audio_samples.pop(client_id, None)
+        self._cue_held_chunks.pop(client_id, None)
         self._clear_wake_overlap(client_id)
         ingest = self._stream_ingest_tasks.pop(client_id, None)
         self._stream_ingest_busy.discard(client_id)
