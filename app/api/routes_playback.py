@@ -56,6 +56,9 @@ async def control_playback(body: PlaybackControlRequest, request: Request) -> di
     elif act in ("stop", "interrupt"):
         rt.state_machine.memory.clear_suspended_media()
         await rt.state_machine.interrupt_all()
+        input_manager = getattr(rt, "input_manager", None)
+        if input_manager is not None:
+            await input_manager._end_conversation(reason="interrupted", set_idle=False, force_emit=True)
         if rt.state_machine.state != "RECORDING_CLIP":
             await rt.state_machine._set_state("IDLE")
     elif act == "next":

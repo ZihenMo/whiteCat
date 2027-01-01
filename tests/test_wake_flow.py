@@ -118,6 +118,36 @@ async def test_kws_wake_emits_ui_events_before_playing_chime():
 
 
 @pytest.mark.asyncio
+async def test_continued_conversation_plays_listening_cue_after_reply():
+    timeline: list[str] = []
+    sm = _FakeStateMachine(timeline)
+    im = AudioInputManager(AppConfig(), sm, _FakeKWS(None), _FakeVAD())  # type: ignore[arg-type]
+    im.start_continuous_client("c1")
+
+    await im._after_turn_result(
+        "c1",
+        {"route": "llm", "reply": "好的", "conversation_continue": True},
+        via="wake",
+        from_stream=True,
+    )
+    assert sm.state == "LISTENING"
+    assert "cue:listen" in timeline
+    assert sm.is_speaking is False
+
+    await im._end_conversation(reason="test_cleanup", set_idle=True)
+    im.stop_continuous_client("c1")
+
+
+def test_listen_cue_is_distinct_audible_chime():
+    from app.audio.chimes import generate_cue
+
+    pcm, sr = generate_cue("listen")
+    assert sr == 22050
+    assert pcm.size > int(sr * 0.2)
+    assert float(np.max(np.abs(pcm))) > 0.05
+
+
+@pytest.mark.asyncio
 async def test_asr_wake_fallback_recovers_phrase_missed_by_kws():
     timeline: list[str] = []
     sm = _FakeStateMachine(timeline, asr_text="白猫白猫。")

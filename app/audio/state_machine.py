@@ -1157,8 +1157,18 @@ class InteractionStateMachine:
         ordered = sorted(self._pending_entries, key=lambda item: (item["priority"], item["id"]))
         self.memory.set_pending_turns(ordered)
 
+    async def _cancel_queued_turns(self, reason: str) -> int:
+        cancelled = self._gate.cancel_waiters()
+        had_entries = bool(self._pending_entries)
+        self._pending_entries.clear()
+        if had_entries or cancelled:
+            self._publish_queue()
+            await self._emit("queue_cleared", {"reason": reason, "cancelled": cancelled})
+        return cancelled
+
     async def interrupt_for_barge_in(self) -> None:
         """Wake-word barge-in: mute everything now but keep the song breakpoint resumable."""
+        await self._cancel_queued_turns("barge_in")
         # Save the breakpoint first: straight interrupt() would lose a still-playing song.
         await self._ensure_music_suspended()
         try:
@@ -1176,7 +1186,36 @@ class InteractionStateMachine:
         self.is_speaking = False
         self._echo_unlock_at = time.monotonic() + 0.1
 
+    async def interrupt_all(self) -> None:
+        """Hard stop: cancel active/queued turns, stop all audio and return to IDLE."""
+        await self._cancel_queued_turns("hard_stop")
+        for notify_task in list(self._notification_tasks):
+            if notify_task is not None and not notify_task.done():
+                notify_task.cancel()
+        task = self._active_turn_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                pass
+        try:
+            await self._cancel_animal_game_task()
+        except Exception:
+            pass
+        try:
+            await self.player.interrupt()
+        except Exception:
+            logger.warning("Hard stop interrupt failed", exc_info=True)
+        self.is_speaking = False
+        self._echo_unlock_at = 0.0
+        if self.state != "RECORDING_CLIP":
+            await self._set_state("IDLE", "已停止")
+
     async def _preempt_active_turn(self) -> None:
+        await self._cancel_queued_turns("control_preempt")
         snap = getattr(self.player, "snapshot", None)
         status = str(getattr(snap, "status", "") or "")
         if self.is_speaking or status == "speaking":

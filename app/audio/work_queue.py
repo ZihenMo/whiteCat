@@ -65,6 +65,17 @@ class PriorityTurnGate:
         async with self._lock:
             self._hand_off_or_release_locked()
 
+    def cancel_waiters(self) -> int:
+        """Cancel every queued waiter; ownership of an already-running turn is unaffected."""
+        cancelled = 0
+        for _, _, fut in self._waiters:
+            if not fut.done():
+                fut.cancel()
+                cancelled += 1
+        self._waiters = [(prio, seq, fut) for prio, seq, fut in self._waiters if not fut.done()]
+        heapq.heapify(self._waiters)
+        return cancelled
+
     def _hand_off_or_release_locked(self) -> None:
         while self._waiters:
             _, _, fut = heapq.heappop(self._waiters)

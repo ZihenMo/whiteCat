@@ -83,6 +83,7 @@ class AudioInputManager:
         self._merge_versions: dict[str, int] = {}
         self._merge_events: dict[str, asyncio.Event] = {}
         self._recent_stream_turn: dict[str, dict[str, Any]] = {}
+        self._cue_playing: bool = False
 
         self._local_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -292,10 +293,60 @@ class AudioInputManager:
         if delay > 0:
             await asyncio.sleep(delay)
 
-    async def _arm_conversation(self, client_id: str, *, via: str, log_event: str = "start") -> None:
+    def _listening_suppressed(self) -> bool:
+        if bool(getattr(self.sm, "is_speaking", False)):
+            return True
+        try:
+            prop = getattr(self.sm, "is_listening_suppressed", None)
+            if isinstance(prop, bool) and prop:
+                return True
+        except Exception:
+            pass
+        unlock_at = float(getattr(self.sm, "_echo_unlock_at", 0.0) or 0.0)
+        return time.monotonic() < unlock_at
+
+    def _assistant_voice_busy(self) -> bool:
+        if self._listening_suppressed():
+            return True
+        if self._player_status() in ("speaking", "playing"):
+            return True
+        return str(getattr(self.sm, "state", "")) in ("SPEAKING", "PLAYING_MEDIA")
+
+    async def _play_listening_cue(self) -> None:
+        player = getattr(self.sm, "player", None)
+        play_cue = getattr(player, "play_cue", None)
+        if not callable(play_cue):
+            return
+        self._cue_playing = True
+        prev_speaking = bool(getattr(self.sm, "is_speaking", False))
+        try:
+            if hasattr(self.sm, "is_speaking"):
+                self.sm.is_speaking = True
+            await play_cue("listen")
+        except Exception as exc:
+            logger.warning("Listening cue playback failed: %s", exc)
+        finally:
+            if hasattr(self.sm, "is_speaking"):
+                self.sm.is_speaking = prev_speaking
+            try:
+                setattr(self.sm, "_echo_unlock_at", time.monotonic() + 0.15)
+            except Exception:
+                pass
+            self._cue_playing = False
+
+    async def _arm_conversation(
+        self,
+        client_id: str,
+        *,
+        via: str,
+        log_event: str = "start",
+        play_cue: bool = False,
+    ) -> None:
         if not self._conversation_enabled():
             await self._end_conversation(reason="disabled", set_idle=True)
             return
+        if play_cue:
+            await self._play_listening_cue()
         was_active = self._conversation_active
         self._conversation_active = True
         self._conversation_client_id = client_id
@@ -422,7 +473,9 @@ class AudioInputManager:
         should_continue = bool(result.get("conversation_continue"))
         if should_continue and self._conversation_enabled():
             await self._wait_echo_cooldown()
-            await self._arm_conversation(client_id, via=via, log_event="start")
+            await self._arm_conversation(
+                client_id, via=via, log_event="start", play_cue=True
+            )
             return
         reason = "media" if not should_continue else "disabled"
         await self._end_conversation(reason=reason, set_idle=False, force_emit=True)
@@ -538,6 +591,8 @@ class AudioInputManager:
             if should_stop:
                 await self.sm.stop_recording_mode(announce=True)
             return
+        if self._cue_playing:
+            return
 
         cnt = self._stream_chunk_count.get(client_id, 0) + 1
         self._stream_chunk_count[client_id] = cnt
@@ -575,6 +630,13 @@ class AudioInputManager:
                 return
             if self._conversation_deadline is not None and time.monotonic() >= self._conversation_deadline:
                 await self._end_conversation(reason="timeout", set_idle=True)
+                return
+            if self._assistant_voice_busy():
+                # Never feed our own TTS/cue echo into VAD; only an explicit wake word may barge in.
+                if self.kws.is_ready:
+                    hit = self.kws.accept_waveform(pcm_float32, self.config.audio.sample_rate)
+                    if hit:
+                        await self._handle_wake_detected(client_id, hit, barge_in=True)
                 return
             segments = self.vad.feed(pcm_float32)
             if segments:
@@ -618,6 +680,8 @@ class AudioInputManager:
                     await self.sm._set_state("IDLE")
             return
 
+        if self._listening_suppressed():
+            return
         segments = self.vad.feed(pcm_float32)
         if segments:
             await self._queue_stream_segments(client_id, segments, via="wake")
@@ -965,6 +1029,8 @@ class AudioInputManager:
         else:
             self.sm._echo_unlock_at = time.monotonic() + 0.15
         self.vad.reset()
+        if barge_in and self._conversation_active and self._conversation_client_id == client_id:
+            await self._arm_conversation(client_id, via="barge_in", log_event="renewed", play_cue=False)
         self._stream_woken_at[client_id] = time.monotonic()
 
     async def _try_asr_wake_fallback(self, client_id: str, pcm_float32: np.ndarray) -> None:

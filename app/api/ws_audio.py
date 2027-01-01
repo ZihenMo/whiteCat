@@ -139,7 +139,12 @@ async def websocket_client(ws: WebSocket) -> None:
                         _spawn(_run_text())
                 elif msg_type == "interrupt":
                     rt.state_machine.memory.clear_suspended_media()
-                    await rt.player.interrupt()
+                    await rt.state_machine.interrupt_all()
+                    input_manager = getattr(rt, "input_manager", None)
+                    if input_manager is not None:
+                        await input_manager._end_conversation(
+                            reason="interrupted", set_idle=False, force_emit=True
+                        )
                     await rt.state_machine._set_state("IDLE")
     except WebSocketDisconnect:
         pass

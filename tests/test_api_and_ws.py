@@ -163,6 +163,16 @@ def test_ws_ptt_captures_toddler_utterance_and_streams_saved_wav(tmp_path: Path)
         assert audio_resp.content[:4] == b"RIFF"
 
 
+def test_playback_interrupt_endpoint_stops_active_session_without_server_error(tmp_path: Path):
+    client, _ = _build_test_client(tmp_path)
+    with client:
+        resp = client.post("/api/playback/control", json={"action": "interrupt"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["interaction_state"] == "IDLE"
+
+
 def test_settings_patch_persists_and_clamps_volume(tmp_path: Path):
     """Verifies PATCH /api/settings updates runtime ear-safe cap and persists across requests."""
     client, _ = _build_test_client(tmp_path)

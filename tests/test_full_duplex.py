@@ -217,6 +217,25 @@ async def test_priority_turn_gate_orders_p1_before_p2_and_fifo_within_p2():
     assert order == ["active", "p1", "p2-first", "p2-second"]
 
 
+@pytest.mark.asyncio
+async def test_priority_turn_gate_cancel_waiters_clears_pending_queue():
+    gate = PriorityTurnGate()
+    await gate.acquire(PRIORITY_DIALOGUE)
+
+    async def _waiter() -> None:
+        await gate.acquire(PRIORITY_DIALOGUE)
+
+    waiter = asyncio.create_task(_waiter())
+    await asyncio.sleep(0)
+    assert gate.pending_count == 1
+    assert gate.cancel_waiters() == 1
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert gate.pending_count == 0
+    await gate.release()
+    assert gate.locked is False
+
+
 def test_echo_gate_reference_and_text_filtering():
     ref = PlaybackReference()
     tone = np.full(800, 0.05, dtype=np.float32)
@@ -286,6 +305,52 @@ async def test_state_machine_queues_p2_and_lets_p1_fast_action_run_first(tmp_pat
     started = [data["transcript"] for event, data in events if event == "task_started"]
     assert started == ["现在几点", "讲个故事吧"]
     assert player.snapshot.duck == pytest.approx(1.0)
+    await sm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_cancels_queued_turns_so_stale_speech_never_replays(tmp_path: Path):
+    llm = _ScriptedLLM()
+    sm, _, _ = await _build_sm(tmp_path, llm=llm)
+    active = asyncio.create_task(sm.handle_text_command("今天天气怎么样"))
+    await asyncio.wait_for(llm.first_entered.wait(), timeout=1.0)
+    queued = asyncio.create_task(sm.handle_text_command("讲个故事吧"))
+    for _ in range(50):
+        if sm._gate.pending_count:
+            break
+        await asyncio.sleep(0.01)
+    assert sm._gate.pending_count == 1
+
+    await sm.interrupt_for_barge_in()
+    for task in (active, queued):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert llm.calls == ["今天天气怎么样"]
+    assert sm.memory.get_pending_turns() == []
+    assert sm._gate.locked is False
+    await sm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_all_cancels_active_and_queued_turns_and_returns_idle(tmp_path: Path):
+    llm = _ScriptedLLM()
+    sm, _, _ = await _build_sm(tmp_path, llm=llm)
+    active = asyncio.create_task(sm.handle_text_command("今天天气怎么样"))
+    await asyncio.wait_for(llm.first_entered.wait(), timeout=1.0)
+    queued = asyncio.create_task(sm.handle_text_command("讲个故事吧"))
+    for _ in range(50):
+        if sm._gate.pending_count:
+            break
+        await asyncio.sleep(0.01)
+
+    await sm.interrupt_all()
+    for task in (active, queued):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert sm.state == "IDLE"
+    assert sm.is_speaking is False
+    assert sm.memory.get_pending_turns() == []
+    assert sm._gate.locked is False
     await sm.shutdown()
 
 

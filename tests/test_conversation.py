@@ -85,6 +85,12 @@ class _FakeSM:
         self.state_history: list[str] = []
         self.results: list[dict[str, Any]] = []
         self.utterances: list[dict[str, Any]] = []
+        self.barge_ins = 0
+
+    async def interrupt_for_barge_in(self) -> None:
+        self.barge_ins += 1
+        self.is_speaking = False
+        self.state = "LISTENING"
 
     @property
     def is_listening_suppressed(self) -> bool:
@@ -342,7 +348,7 @@ async def test_media_turn_ends_conversation_without_auto_listening():
 
 
 @pytest.mark.asyncio
-async def test_conversation_uses_vad_without_wake_word_even_while_thinking_or_speaking():
+async def test_conversation_keeps_vad_for_thinking_but_requires_wake_during_speaking():
     segment = np.full(8000, 0.05, dtype=np.float32)
     sm = _FakeSM()
     sm.results.append({"route": "llm", "reply": "继续聊", "conversation_continue": True})
@@ -358,13 +364,20 @@ async def test_conversation_uses_vad_without_wake_word_even_while_thinking_or_sp
     assert len(sm.utterances) == 1
     assert sm.utterances[0]["source"] == "c1"
 
-    # Barge-in during SPEAKING also keeps feeding VAD for the queued follow-up.
+    # While TTS is speaking, own voice/echo must never be captured into VAD/ASR.
     sm.state = "SPEAKING"
+    sm.is_speaking = True
     vad.segment = np.full(8000, 0.05, dtype=np.float32)
     await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
     await asyncio.sleep(0.02)
-    assert vad.feed_calls == 2
-    assert len(sm.utterances) == 2
+    assert vad.feed_calls == 1
+    assert len(sm.utterances) == 1
+
+    # An explicit wake word still interrupts speaking and re-arms listening.
+    im.kws.hit = "白猫白猫"
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    assert sm.barge_ins == 1
+    assert sm.state == "LISTENING"
     assert im.conversation_active is True
 
     await im._end_conversation(reason="test_cleanup", set_idle=True)

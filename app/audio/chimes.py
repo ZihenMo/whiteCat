@@ -64,6 +64,11 @@ def generate_cue(kind: str, sample_rate: int = 22050) -> tuple[np.ndarray, int]:
         n2 = _bell_note(659.25, 0.16, sample_rate, amp=0.15)
         n3 = _bell_note(523.25, 0.36, sample_rate, amp=0.16)
         out = np.concatenate([np.zeros(int(sample_rate * 0.08), dtype=np.float32), n1, n2, n3])
+    elif kind == "listen":
+        # Soft attentive two-note prompt (G5 -> E5) played whenever BaiMao opens its ears
+        n1 = _bell_note(783.99, 0.12, sample_rate, amp=0.18)
+        n2 = _bell_note(659.25, 0.22, sample_rate, amp=0.18)
+        out = np.concatenate([n1, np.zeros(int(sample_rate * 0.05), dtype=np.float32), n2])
     elif kind == "rec_start":
         out = _bell_note(698.46, 0.18, sample_rate, amp=0.20)
     elif kind == "rec_stop":
