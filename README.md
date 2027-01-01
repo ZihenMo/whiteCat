@@ -62,6 +62,7 @@
 AiBot/
 ├── pyproject.toml                  # Python 3.11+ 依赖与 pytest/ruff 配置
 ├── config.example.yaml             # 完整配置模板（复制到 config.yaml 生效）
+├── ios/                            # iOS 原生 App（SwiftUI + SwiftPM BaiMaoCore，XcodeGen 唯一真源）
 ├── app/
 │   ├── main.py                     # FastAPI 入口，支持 HTTP(8686) + HTTPS(8443) 双栈同时监听
 │   ├── config.py                   # Pydantic 配置模型与环境变量覆盖
@@ -165,6 +166,69 @@ Get-Content C:\Users\Mozihen\AiBot\data\logs\baimao.log -Tail 50 -Wait
 # 进程标准输出/异常栈日志
 Get-Content C:\Users\Mozihen\AiBot\baimao.log -Tail 50 -Wait
 ```
+
+---
+
+## iOS 原生 App（BaiMao iOS）
+
+白猫前端已原生化为 iOS App（`ios/` 目录），与现有 PWA 并存、互不影响；本系列不修改 `app/**` 与 PWA 代码。
+
+### 技术选型结论
+
+- **语言/UI**：Swift 5 语言模式、SwiftUI、iOS 17.0+ 部署目标（仅 iPhone、仅竖屏）。
+- **依赖**：零第三方依赖，仅使用系统框架（SwiftUI / UIKit / Foundation / URLSession / URLSessionWebSocketTask / AVFoundation）。
+- **工程生成**：XcodeGen 管理，`ios/project.yml` 为唯一真源；生成的 `ios/BaiMao.xcodeproj` 不入库。
+- **测试**：纯逻辑收敛到 SwiftPM 包 `ios/BaiMaoCore`（iOS 17 + macOS 14，macOS 上 `xcrun swift test` 跑 XCTest），UI 与平台能力在 `ios/BaiMaoApp` 由 `xcodebuild` 编译校验。
+- **连接方式**：默认连接后端 HTTP `8686` 端口 `http://win-desk.local:8686`；`Info.plist` 仅开启 `NSAppTransportSecurity.NSAllowsLocalNetworking`，不使用 `NSAllowsArbitraryLoads`，无需在 iPhone 安装自签根证书即可使用麦克风。
+
+### 目录结构
+
+```text
+ios/
+├── project.yml                      # XcodeGen 工程定义（唯一真源）
+├── Config/Signing.xcconfig          # 自动签名设置
+├── scripts/{test,build,verify_signing}.sh
+├── README.md                        # iOS 总说明与命令速查
+├── docs/                            # architecture.md 与 T-013~T-019 功能文档
+├── BaiMaoCore/                      # 纯逻辑 SwiftPM 包（ServerConfig/APIClient/BaiMaoSocket/DTO）
+└── BaiMaoApp/Sources/               # App 入口、五 Tab 外壳、UI 主题与占位 Feature 视图
+```
+
+### 自动签名
+
+- `CODE_SIGN_STYLE = Automatic` + `DEVELOPMENT_TEAM = 9C9K388S8H`（本机 Apple Development 身份所属个人团队），Bundle ID `com.yonghongshi.baimao`。
+- 真机构建统一带 `-allowProvisioningUpdates -allowProvisioningDeviceRegistration`，Xcode 自动生成/续期 provisioning profile，无需手工创建 profile。
+- 校验命令：`bash ios/scripts/verify_signing.sh`（断言 `CODE_SIGN_STYLE` / `DEVELOPMENT_TEAM` / `PRODUCT_BUNDLE_IDENTIFIER` / `CODE_SIGN_IDENTITY`）；`bash ios/scripts/verify_signing.sh --device-build` 额外执行真机构建并校验 `codesign -dv --verbose=4` 含 `TeamIdentifier=9C9K388S8H` 与 `Authority=Apple Development`。
+
+### 构建、测试与真机安装
+
+```bash
+# 完整本地测试：xcodegen + xcrun swift test + iOS Simulator Debug 构建 + Info.plist 断言
+bash ios/scripts/test.sh
+
+# 模拟器 / 真机构建
+bash ios/scripts/build.sh sim Debug
+bash ios/scripts/build.sh device Debug
+
+# 自动签名校验（含真机构建与 codesign 断言）
+bash ios/scripts/verify_signing.sh --device-build
+```
+
+真机安装步骤：
+1. 用数据线连接 iPhone 并在手机上信任此电脑，确保 Xcode 已登录 Apple ID（团队 `9C9K388S8H`）；
+2. 执行 `bash ios/scripts/build.sh device Debug`（首次会自动注册设备并生成 profile），或 `xcodegen generate --spec ios/project.yml --project ios && open ios/BaiMao.xcodeproj` 后在 Xcode 选择真机 Run；
+3. 推翻后的 App 若使用自定义服务器地址，可在后续「设置」页编辑（T-019），默认 `http://win-desk.local:8686`。
+
+### 服务器连接与本地网络权限
+
+- 默认服务器：`http://win-desk.local:8686`（可在设置页修改并持久化到 `UserDefaults` 键 `baimao.server_base_url`）；
+- `Info.plist` 仅允许本地网络明文访问（`NSAllowsLocalNetworking = true`），不开启全局任意加载；已声明中文麦克风与本地网络权限说明；
+- 语音采集、实时会话与各功能页由后续票 T-013 ~ T-019 实现，当前为五 Tab 外壳（遥控台 / 磨耳朵 / 动物园 / 留声机 / 设置）与占位页。
+
+### 文档索引
+
+- iOS 原生 App 总说明与命令：[ios/README.md](ios/README.md)
+- 架构、目录/类型契约与网络/签名决策：[ios/docs/architecture.md](ios/docs/architecture.md)
 
 ---
 

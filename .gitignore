@@ -27,3 +27,12 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# iOS native app generated projects & build artifacts
+ios/BaiMao.xcodeproj/
+ios/build/
+ios/BaiMaoCore/.build/
+ios/.build/
+ios/BaiMaoCore/.swiftpm/
+*.xcuserstate
+xcuserdata/
