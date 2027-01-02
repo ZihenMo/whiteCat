@@ -30,6 +30,22 @@ _DISMISS_RE = re.compile(
     r"(?:退下(?:去)?|退一下|退一退|退吧|休息)(?:一下)?(?:吧|了|啦)?(?:(?:小)?白猫)?$"
 )
 
+# Companion chat mode entry/exit phrases (strict full-sentence matching so questions like
+# "聊天机器人是什么" still fall through to the LLM).
+_CHAT_ENTER_RE = re.compile(
+    r"^(?:"
+    r"(?:开启|打开|进入|开始)(?:一下)?(?:陪聊模式|陪聊|聊天模式)"
+    r"|聊(?:一会(?:儿)?|会儿?天|聊天)"
+    r"|陪我(?:聊(?:聊天|一会(?:儿)?|会儿?天|天)?|说说话|玩会儿?)"
+    r"|(?:我)?(?:想)?问(?:你)?(?:一些|几个|一个|个)?问题"
+    r")(?:吧|呀|啊|呢|哦|啦|好不好|可以吗)?$"
+)
+_CHAT_EXIT_RE = re.compile(
+    r"^(?:[嗯啊哎诶哦]+)?(?:(?:小)?白猫)?(?:我们)?"
+    r"(?:不聊了|不聊天了|别聊了|结束陪聊|结束聊天|退出陪聊|退出聊天|停止陪聊|停止聊天|睡觉吧)"
+    r"(?:吧|了|啦|呀|啊|哦)?(?:(?:小)?白猫)?$"
+)
+
 # Playback control patterns
 _PAUSE_RE = re.compile(r"^(?:暂停|停一下|先停|别放了|关掉|停止播放|停吧)$")
 _STOP_RE = re.compile(r"^(?:停止|停|闭嘴|安静|别说了|结束播放)$")
@@ -129,6 +145,8 @@ class FastAction:
     # - "search_online": params={"query": str, "category": "song"|"poem"|"story"}
     # - "toddler_utterance": params={"track": dict, "matched_snippet": str, "score": float}
     # - "datetime": params={"reply": str}
+    # - "conversation_dismiss"/"conversation_exit_chat": params={}
+    # - "conversation_enter_chat": params={}
     params: dict[str, Any] = field(default_factory=dict)
 
 
@@ -194,6 +212,8 @@ IMMEDIATE_CONTROL_KINDS = frozenset(
     {
         "playback_control",
         "conversation_dismiss",
+        "conversation_enter_chat",
+        "conversation_exit_chat",
         "animal_game_stop",
         "stop_recording",
         "confirm_pending_action",
@@ -246,6 +266,12 @@ def route_fast_path(
 
     if is_recording:
         return None
+
+    # 1.0 Companion chat mode enter/exit (zero LLM, P0 control priority)
+    if _CHAT_EXIT_RE.match(cleaned):
+        return FastAction(kind="conversation_exit_chat")
+    if _CHAT_ENTER_RE.match(cleaned):
+        return FastAction(kind="conversation_enter_chat")
 
     # 1.1 Pending background action confirmation / cancellation and explicit media resume
     if _RESUME_SUSPENDED_RE.search(cleaned):

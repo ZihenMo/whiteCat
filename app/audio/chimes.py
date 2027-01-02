@@ -74,6 +74,23 @@ def generate_cue(kind: str, sample_rate: int = 22050) -> tuple[np.ndarray, int]:
         n1 = _bell_note(659.25, 0.09, sample_rate, amp=0.16)
         n2 = _bell_note(523.25, 0.17, sample_rate, amp=0.16)
         out = np.concatenate([n1, np.zeros(int(sample_rate * 0.025), dtype=np.float32), n2])
+    elif kind == "chat_enter":
+        # Three-note ascending arpeggio (C5 -> E5 -> G5) opening companion chat mode
+        n1 = _bell_note(523.25, 0.13, sample_rate, amp=0.17)
+        n2 = _bell_note(659.25, 0.13, sample_rate, amp=0.17)
+        n3 = _bell_note(783.99, 0.24, sample_rate, amp=0.19)
+        gap = np.zeros(int(sample_rate * 0.03), dtype=np.float32)
+        out = np.concatenate([n1, gap, n2, gap, n3])
+    elif kind == "chat_exit":
+        # Three-note descending cadence (G5 -> E5 -> C5) closing companion chat mode
+        n1 = _bell_note(783.99, 0.13, sample_rate, amp=0.15)
+        n2 = _bell_note(659.25, 0.13, sample_rate, amp=0.15)
+        n3 = _bell_note(523.25, 0.28, sample_rate, amp=0.16)
+        gap = np.zeros(int(sample_rate * 0.03), dtype=np.float32)
+        out = np.concatenate([n1, gap, n2, gap, n3])
+    elif kind == "ack":
+        # Very light single soft note acknowledging a wake-only utterance without TTS
+        out = _bell_note(880.0, 0.12, sample_rate, amp=0.08)
     elif kind == "rec_start":
         out = _bell_note(698.46, 0.18, sample_rate, amp=0.20)
     elif kind == "rec_stop":

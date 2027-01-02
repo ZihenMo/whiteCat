@@ -28,6 +28,8 @@ class CompanionConfig(BaseModel):
     continuous_conversation_enabled: bool = True
     # Short follow-up window after a reply during which no wake word is required.
     follow_up_window_sec: int = Field(default=8, ge=3, le=15)
+    # Explicit companion chat mode idle timeout (wake word not required while active).
+    chat_mode_timeout_sec: int = Field(default=90, ge=30, le=300)
     # Legacy long-session timeout kept for settings/config compatibility; the follow-up window no longer uses it.
     continuous_conversation_timeout_sec: int = Field(default=60, ge=0, le=3600)
     utterance_min_silence_ms: int = Field(default=350, ge=50, le=3000)

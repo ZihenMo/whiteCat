@@ -10,6 +10,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -17,8 +18,18 @@ import numpy as np
 
 from app.ai.agent_tools import fetch_weather, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
-from app.ai.fast_router import FastAction, action_priority, route_fast_path
-from app.ai.llm import LMStudioClient, strip_thinking_tags
+from app.ai.fast_router import (
+    IMMEDIATE_CONTROL_KINDS,
+    FastAction,
+    action_priority,
+    route_fast_path,
+)
+from app.ai.llm import (
+    LMStudioClient,
+    is_drop_marker,
+    strip_thinking_tags,
+    trim_to_toddler_sentences,
+)
 from app.ai.speaker_age import SpeakerProfile, classify_speaker, estimate_median_f0_hz
 from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
@@ -46,6 +57,48 @@ logger = logging.getLogger(__name__)
 
 # Single-character breath/echo filler sounds that should be silently ignored by hands-free ASR
 _FILLER_NOISE_SET = {"嗯", "啊", "呃", "哦", "唔", "唉", "额", "呵", "哼", "嘿", "喂"}
+
+# Meaningless-input gate (applied after ASR and before any LLM call)
+_REPEAT_DEDUPE_WINDOW_SEC = 8.0
+_REPEAT_SIMILARITY_THRESHOLD = 0.85
+_MEANINGLESS_FILLER_CHARS = set(
+    "嗯啊呃哦唔唉额呵哼嘿喂呀哇哈哟呦噢喔耶咿呜啦嘛呢吧呐咯嘞嗷诶欸咦嘻"
+)
+_MEANINGLESS_ONO_RE = re.compile(r"^(?:哈|嘿|呵|嘻|呜|嗷|喵|汪|咿|呀|啊|哦|嗯|呃|额|唔|唉|耶|哟)+$")
+_TODDLER_CLARIFY_WINDOW_SEC = 20.0
+_TODDLER_CLARIFY_RE = re.compile(
+    r"(?:你在说什么|你说的是什么|你说什么|什么意思|没听清|没听懂|想说什么|要说什么|再说一遍|再说一次|是哪个|哪一个|哪个呀)"
+)
+
+
+def _transcripts_similar(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) < 2 or len(b) < 2:
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= _REPEAT_SIMILARITY_THRESHOLD
+
+
+def _is_meaningless_transcript(cleaned: str) -> bool:
+    """True for pure interjections, onomatopoeia, or bare single-character noise."""
+    if not cleaned:
+        return True
+    if all(ch in _MEANINGLESS_FILLER_CHARS for ch in cleaned):
+        return True
+    if _MEANINGLESS_ONO_RE.fullmatch(cleaned):
+        return True
+    if len(cleaned) == 1 and re.fullmatch(r"[\u4e00-\u9fff]", cleaned):
+        return True
+    return False
+
+
+def _looks_like_toddler_clarification(text: str) -> bool:
+    cleaned = clean_text(text)
+    if not cleaned or len(cleaned) > 24:
+        return False
+    return bool(_TODDLER_CLARIFY_RE.search(cleaned))
 
 # Adaptive intermediate spoken filler heuristics for longer LLM / online search turns
 _FILLER_SEARCH_RE = re.compile(
@@ -126,7 +179,11 @@ class InteractionStateMachine:
 
         self.state: str = "IDLE"  # IDLE | LISTENING | THINKING | SPEAKING | PLAYING_MEDIA | RECORDING_CLIP
         self.follow_up_active: bool = False
+        self.chat_mode_active: bool = False
         self.is_speaking: bool = False
+        self._last_utterance: dict[str, tuple[str, float]] = {}
+        self._last_toddler_clarification_at: float = 0.0
+        self._last_toddler_clarification_key: str = ""
         self._echo_unlock_at: float = 0.0
         self._gate = PriorityTurnGate()
         self._active_turn_task: asyncio.Task[Any] | None = None
@@ -336,6 +393,60 @@ class InteractionStateMachine:
             if looks_like_self_echo(transcript, str(entry.get("text") or "")):
                 return True
         return False
+
+    @staticmethod
+    def _dialogue_source(source: str, speaker_kind: str) -> str:
+        if speaker_kind and ":" not in source:
+            return f"{source}:{speaker_kind}"
+        return source
+
+    def _is_wake_only_transcript(self, transcript: str) -> bool:
+        cleaned = clean_text(transcript)
+        if not cleaned:
+            return False
+        role = clean_text(str(getattr(self.config.companion, "role_name", "白猫") or "白猫"))
+        wake = clean_text(str(getattr(self.config.companion, "wake_word", "白猫白猫") or "白猫白猫"))
+        tokens = sorted({t for t in (role, wake) if t}, key=len, reverse=True)
+        if not tokens:
+            return False
+        pattern = "|".join(re.escape(t) for t in tokens)
+        return bool(re.fullmatch(rf"(?:{pattern})+", cleaned))
+
+    async def _play_ack_cue(self) -> None:
+        play_cue = getattr(self.player, "play_cue", None)
+        if not callable(play_cue):
+            return
+        try:
+            await play_cue("ack")
+        except Exception as exc:
+            logger.debug("Ack cue playback failed: %s", exc)
+
+    async def _log_dropped(
+        self,
+        *,
+        transcript: str,
+        source: str,
+        reason: str,
+        speaker_kind: str = "",
+        route: str = "dropped",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        logger.info("[GATE][%s] dropped reason=%s transcript=%r", source, reason, transcript)
+        if self.repo is None:
+            return
+        try:
+            await self.repo.log_dialogue(
+                source=self._dialogue_source(source, speaker_kind),
+                speaker_kind=speaker_kind,
+                transcript=transcript,
+                route=route,
+                reply_text="",
+                status="dropped",
+                reason=reason,
+                meta={"reason": reason, **(meta or {})},
+            )
+        except Exception:
+            logger.exception("Failed to persist dropped dialogue log")
 
     async def shutdown(self) -> None:
         tasks: list[asyncio.Task[Any]] = [
@@ -1093,8 +1204,11 @@ class InteractionStateMachine:
         cleaned_tr = clean_text(transcript)
         if not cleaned_tr or cleaned_tr in _FILLER_NOISE_SET:
             logger.info("[ASR][%s] ignored empty/filler transcript=%r", source, transcript)
+            await self._log_dropped(
+                transcript=transcript, source=source, reason="meaningless"
+            )
             await self._set_idle_if_free()
-            return {"status": "ignored_filler"}
+            return {"status": "ignored_filler", "dropped": True, "reason": "meaningless", "conversation_continue": True}
         if len(cleaned_tr) == 1:
             _, voiced_frames = estimate_median_f0_hz(pcm_float32, sample_rate)
             if voiced_frames < 3:
@@ -1104,8 +1218,11 @@ class InteractionStateMachine:
                     transcript,
                     voiced_frames,
                 )
+                await self._log_dropped(
+                    transcript=transcript, source=source, reason="meaningless"
+                )
                 await self._set_idle_if_free()
-                return {"status": "ignored_filler"}
+                return {"status": "ignored_filler", "dropped": True, "reason": "meaningless", "conversation_continue": True}
         if source != "text" and self._is_self_echo_transcript(transcript):
             logger.info("[ASR][%s] ignored self-echo transcript=%r", source, transcript)
             await self._emit("echo_filtered", {"text": transcript, "source": source})
@@ -1146,6 +1263,21 @@ class InteractionStateMachine:
             speaker.voiced_frames,
             speaker.reason,
         )
+        if self._is_wake_only_transcript(transcript):
+            await self._log_dropped(
+                transcript=transcript,
+                source=source,
+                speaker_kind=speaker.kind,
+                reason="wake_only",
+            )
+            await self._play_ack_cue()
+            return {
+                "status": "ignored_wake_only",
+                "dropped": True,
+                "reason": "wake_only",
+                "route": "dropped",
+                "conversation_continue": True,
+            }
         fast = route_fast_path(
             transcript,
             tracks,
@@ -1159,6 +1291,46 @@ class InteractionStateMachine:
                 self.memory.get_suspended_media() or self._player_suspended_media()
             ),
         )
+        cleaned_norm = clean_text(transcript)
+        if fast is None and _is_meaningless_transcript(cleaned_norm):
+            await self._log_dropped(
+                transcript=transcript,
+                source=source,
+                speaker_kind=speaker.kind,
+                reason="meaningless",
+            )
+            return {
+                "status": "ignored_meaningless",
+                "dropped": True,
+                "reason": "meaningless",
+                "route": "dropped",
+                "conversation_continue": True,
+            }
+        skip_dedupe = fast is not None and fast.kind in IMMEDIATE_CONTROL_KINDS
+        if not skip_dedupe:
+            dedupe_key = source
+            now_mono = time.monotonic()
+            last = self._last_utterance.get(dedupe_key)
+            if last is not None:
+                last_text, last_at = last
+                if now_mono - last_at <= _REPEAT_DEDUPE_WINDOW_SEC and _transcripts_similar(
+                    cleaned_norm, last_text
+                ):
+                    await self._log_dropped(
+                        transcript=transcript,
+                        source=source,
+                        speaker_kind=speaker.kind,
+                        reason="noise_repeat",
+                        meta={"similar_to": last_text},
+                    )
+                    return {
+                        "status": "ignored_repeat",
+                        "dropped": True,
+                        "reason": "noise_repeat",
+                        "route": "dropped",
+                        "conversation_continue": True,
+                    }
+            self._last_utterance[dedupe_key] = (cleaned_norm, now_mono)
         plan = {
             "transcript": transcript,
             "raw_pcm": raw_pcm,
@@ -1388,7 +1560,8 @@ class InteractionStateMachine:
             f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
             speaker_hint = f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"
         elif speaker.is_toddler:
-            speaker_hint = f"声学说话人识别：约2岁幼儿（基频约{speaker.median_f0_hz:.0f}Hz），请用温柔简短童语回应"
+            f0_note = f"（基频约{speaker.median_f0_hz:.0f}Hz）" if speaker.median_f0_hz else ""
+            speaker_hint = f"声学说话人识别：约2岁幼儿{f0_note}，请用温柔简短童语回应"
         else:
             speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
 
@@ -1543,6 +1716,66 @@ class InteractionStateMachine:
                         failed_tool.result or {},
                     )
 
+        drop_marker = is_drop_marker(final_reply_text)
+        drop_reason = "llm_drop"
+        if speaker.is_toddler and final_reply_text and not drop_marker:
+            max_sentences = max(
+                1, int(getattr(self.config.companion, "max_reply_sentences", 2))
+            )
+            if _looks_like_toddler_clarification(final_reply_text):
+                now_clar = time.monotonic()
+                if (
+                    self._last_toddler_clarification_key == source
+                    and now_clar - self._last_toddler_clarification_at
+                    <= _TODDLER_CLARIFY_WINDOW_SEC
+                ):
+                    drop_marker = True
+                else:
+                    final_reply_text = trim_to_toddler_sentences(
+                        final_reply_text, max_sentences=1
+                    )
+                    self._last_toddler_clarification_key = source
+                    self._last_toddler_clarification_at = now_clar
+            else:
+                final_reply_text = trim_to_toddler_sentences(
+                    final_reply_text, max_sentences=max_sentences
+                )
+                if self._last_toddler_clarification_key == source:
+                    self._last_toddler_clarification_at = 0.0
+        if drop_marker:
+            final_reply_text = ""
+        if drop_marker and not playback_started:
+            await self._log_dropped(
+                transcript=transcript,
+                source=source,
+                speaker_kind=speaker.kind,
+                reason=drop_reason,
+                route="llm",
+                meta={
+                    "model_id": llm_resp.model_id,
+                    "history_turns": llm_resp.history_turns,
+                    "tool_rounds": llm_resp.tool_rounds,
+                },
+            )
+            await self._set_state(
+                "LISTENING"
+                if (self.follow_up_active or self.chat_mode_active)
+                else "IDLE",
+                "已忽略无意义输入",
+            )
+            return {
+                "route": "llm",
+                "speaker": speaker.kind,
+                "transcript": transcript,
+                "reply": "",
+                "used_fallback": llm_resp.used_fallback,
+                "tools": [],
+                "dropped": True,
+                "status": "dropped",
+                "reason": drop_reason,
+                "conversation_continue": True,
+            }
+
         # Persist dialogue and working memory before any playback/speech await so a barge-in
         # or interruption during TTS never drops the turn from short-term conversation history.
         await self.repo.log_dialogue(
@@ -1620,6 +1853,8 @@ class InteractionStateMachine:
         """Return True when a completed turn should re-enter continuous listening."""
         if result.get("dismissed"):
             return False
+        if result.get("dropped"):
+            return True
         action = str(result.get("action") or "")
         if action in {
             "start_animal_game",
@@ -1633,6 +1868,7 @@ class InteractionStateMachine:
             "search_online",
             "toddler_utterance",
             "conversation_dismiss",
+            "conversation_exit_chat",
         }:
             return False
         if self.state in ("PLAYING_MEDIA", "RECORDING_CLIP"):
@@ -1668,6 +1904,7 @@ class InteractionStateMachine:
 
         if kind == "conversation_dismiss":
             self.follow_up_active = False
+            self.chat_mode_active = False
             if self.config.companion.continuous_conversation_enabled:
                 self.config.companion.continuous_conversation_enabled = False
                 if self.repo is not None:
@@ -1691,6 +1928,36 @@ class InteractionStateMachine:
                 "dismissed": True,
                 "conversation_continue": False,
                 "continuous_conversation_enabled": False,
+            }
+
+        if kind == "conversation_enter_chat":
+            already_chat = bool(self.chat_mode_active)
+            reply = ""
+            if not already_chat:
+                reply = "好，我在听。"
+                await self.speak(reply)
+            self.chat_mode_active = True
+            self.follow_up_active = True
+            return {
+                "route": "fast",
+                "action": kind,
+                "reply": reply,
+                "chat_mode": True,
+                "conversation_mode": "chat",
+                "conversation_continue": True,
+                "entered_chat": True,
+            }
+
+        if kind == "conversation_exit_chat":
+            self.chat_mode_active = False
+            self.follow_up_active = False
+            return {
+                "route": "fast",
+                "action": kind,
+                "reply": "",
+                "dismissed": True,
+                "conversation_exit": True,
+                "conversation_continue": False,
             }
 
         if kind == "start_animal_game":

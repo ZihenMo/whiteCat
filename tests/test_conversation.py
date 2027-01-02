@@ -754,3 +754,186 @@ def test_should_continue_conversation_policy(tmp_path: Path):
         sm._should_continue_conversation({"route": "fast", "action": "start_recording"})
         is False
     )
+
+
+def test_chat_mode_timeout_config_default_and_range():
+    """AC-3: chat mode idle timeout defaults to 90s and is configurable within 30-300s."""
+    cfg = AppConfig()
+    assert cfg.companion.chat_mode_timeout_sec == 90
+    cfg.companion.chat_mode_timeout_sec = 120
+    im = AudioInputManager(cfg, _FakeSM(), _FakeKWS(), _FakeVAD())  # type: ignore[arg-type]
+    assert im._chat_mode_timeout_sec() == 120.0
+    assert im._conversation_window_sec("chat") == 120.0
+    assert im._conversation_window_sec("follow_up") == float(cfg.companion.follow_up_window_sec)
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AppConfig(companion={"chat_mode_timeout_sec": 20})
+    with pytest.raises(ValidationError):
+        AppConfig(companion={"chat_mode_timeout_sec": 301})
+
+
+@pytest.mark.asyncio
+async def test_chat_mode_enters_wake_free_with_dedicated_cues_and_renews_timeout():
+    """AC-2/AC-3: CHAT mode uses chat_enter/chat_exit cues, stays wake-free and renews on speech."""
+    sm = _FakeSM()
+    vad = _FakeVAD()
+    im = _make_manager(sm, vad=vad)
+    im.start_continuous_client("c1")
+
+    await im._after_turn_result(
+        "c1",
+        {
+            "route": "fast",
+            "action": "conversation_enter_chat",
+            "chat_mode": True,
+            "conversation_mode": "chat",
+            "conversation_continue": True,
+        },
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is True
+    assert im.conversation_mode == "chat"
+    assert sm.chat_mode_active is True
+    assert sm.player.cues == ["chat_enter"]
+    assert sm.state == "LISTENING"
+    assert im._conversation_deadline is not None
+    remaining = im._conversation_deadline - time.monotonic()
+    assert 85.0 <= remaining <= 91.0
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is True
+        and data.get("mode") == "chat"
+        for event, data in sm.events
+    )
+
+    # Explicit chat mode stays active even when the optional follow-up switch is off.
+    im.config.companion.continuous_conversation_enabled = False
+    first_deadline = im._conversation_deadline
+    await asyncio.sleep(0.02)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    assert im.conversation_active is True
+    assert im._conversation_deadline is not None
+    assert im._conversation_deadline > first_deadline
+
+    # A normal chat reply keeps CHAT mode running without replaying enter/listen cues.
+    await im._after_turn_result(
+        "c1",
+        {"route": "llm", "reply": "好呀", "conversation_continue": True},
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_mode == "chat"
+    assert sm.player.cues == ["chat_enter"]
+
+    # Exit phrase is handled fast, plays the dedicated chat_exit cue and returns to standby.
+    await im._after_turn_result(
+        "c1",
+        {
+            "route": "fast",
+            "action": "conversation_exit_chat",
+            "dismissed": True,
+            "conversation_exit": True,
+            "conversation_continue": False,
+        },
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is False
+    assert im.conversation_mode == "follow_up"
+    assert sm.state == "IDLE"
+    assert sm.chat_mode_active is False
+    assert sm.player.cues == ["chat_enter", "chat_exit"]
+    assert "listen" not in sm.player.cues and "close" not in sm.player.cues
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is False
+        and data.get("reason") == "chat_exit"
+        and data.get("mode") == "chat"
+        for event, data in sm.events
+    )
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_chat_mode_timeout_plays_chat_exit_once_and_requires_rewake():
+    """AC-3: chat mode timeout plays its dedicated closing cue once and returns to wake standby."""
+    sm = _FakeSM()
+    vad = _FakeVAD()
+    im = _make_manager(sm, vad=vad)
+    im._chat_mode_timeout_sec = lambda: 0.03  # type: ignore[method-assign]
+    im.start_continuous_client("c1")
+
+    await im._arm_conversation("c1", via="wake", mode="chat", play_cue=True)
+    assert im.conversation_mode == "chat"
+    assert sm.player.cues == ["chat_enter"]
+    await asyncio.sleep(0.09)
+
+    assert im.conversation_active is False
+    assert sm.state == "IDLE"
+    assert sm.player.cues == ["chat_enter", "chat_exit"]
+    assert sm.player.cues.count("chat_exit") == 1
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is False
+        and data.get("reason") == "timeout"
+        and data.get("mode") == "chat"
+        for event, data in sm.events
+    )
+    await asyncio.sleep(0.05)
+    assert sm.player.cues.count("chat_exit") == 1
+
+    # Speech after timeout must not become a command without a fresh wake word.
+    vad.segment = np.full(8000, 0.05, dtype=np.float32)
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.sleep(0.02)
+    assert sm.utterances == []
+    assert im.conversation_active is False
+    assert im._stream_woken.get("c1") is False
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_dropped_and_wake_only_results_renew_active_window():
+    """AC-4: dropped/wake-only utterances renew the active window instead of ending it."""
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    im._follow_up_window_sec = lambda: 0.30  # type: ignore[method-assign]
+    await im._arm_conversation("c1", via="ptt")
+    first = im._conversation_deadline
+    assert first is not None
+    await asyncio.sleep(0.03)
+    await im._after_turn_result(
+        "c1",
+        {
+            "status": "ignored_wake_only",
+            "dropped": True,
+            "reason": "wake_only",
+            "conversation_continue": True,
+        },
+        via="ptt",
+        from_stream=False,
+    )
+    assert im.conversation_active is True
+    assert im._conversation_deadline is not None
+    assert im._conversation_deadline > first
+
+    second = im._conversation_deadline
+    await asyncio.sleep(0.03)
+    await im._after_turn_result(
+        "c1",
+        {
+            "status": "ignored_repeat",
+            "dropped": True,
+            "reason": "noise_repeat",
+            "conversation_continue": True,
+        },
+        via="ptt",
+        from_stream=False,
+    )
+    assert im.conversation_active is True
+    assert im._conversation_deadline is not None
+    assert im._conversation_deadline > second
+    await im._end_conversation(reason="test_cleanup", set_idle=True)

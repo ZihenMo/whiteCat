@@ -81,6 +81,7 @@ class AudioInputManager:
         self._input_duck_applied: bool = False
 
         self._conversation_active: bool = False
+        self._conversation_mode: str = "follow_up"
         self._conversation_client_id: str | None = None
         self._conversation_origin: str = ""
         self._conversation_deadline: float | None = None
@@ -111,6 +112,10 @@ class AudioInputManager:
     @property
     def follow_up_active(self) -> bool:
         return self._conversation_active
+
+    @property
+    def conversation_mode(self) -> str:
+        return self._conversation_mode
 
     # ------------------------------------------------------------------
     # Playback duck / echo conditioning helpers
@@ -271,12 +276,31 @@ class AudioInputManager:
         except (TypeError, ValueError):
             return 8.0
 
+    def _chat_mode_timeout_sec(self) -> float:
+        raw = getattr(self.config.companion, "chat_mode_timeout_sec", 90)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 90.0
+
+    def _conversation_window_sec(self, mode: str | None = None) -> float:
+        active_mode = mode or self._conversation_mode
+        if active_mode == "chat":
+            return max(0.0, self._chat_mode_timeout_sec())
+        return max(0.0, self._follow_up_window_sec())
+
     def _set_sm_follow_up_active(self, active: bool) -> None:
         if hasattr(self.sm, "follow_up_active"):
             try:
                 setattr(self.sm, "follow_up_active", active)
             except Exception:
                 pass
+
+    def _set_sm_chat_active(self, active: bool) -> None:
+        try:
+            setattr(self.sm, "chat_mode_active", active)
+        except Exception:
+            pass
 
     def _merge_gap_sec(self) -> float:
         return max(0.0, float(getattr(self.config.companion, "utterance_merge_gap_ms", 400)) / 1000.0)
@@ -400,17 +424,23 @@ class AudioInputManager:
         via: str,
         log_event: str = "start",
         play_cue: bool = False,
+        mode: str | None = None,
     ) -> None:
-        if not self._conversation_enabled():
+        resolved_mode = mode or (
+            self._conversation_mode if self._conversation_active else "follow_up"
+        )
+        if resolved_mode != "chat" and not self._conversation_enabled():
             await self._end_conversation(reason="disabled", set_idle=True)
             return
         if self._cue_playing:
-            # Never open a new follow-up window while a cue (e.g. the closing chime) is still playing.
+            # Never open a new conversation window while a cue (e.g. the closing chime) is still playing.
             async with self._cue_lock:
                 pass
         was_active = self._conversation_active
         self._conversation_active = True
+        self._conversation_mode = resolved_mode
         self._set_sm_follow_up_active(True)
+        self._set_sm_chat_active(resolved_mode == "chat")
         self._conversation_client_id = client_id
         self._conversation_origin = via
         self.vad.reset()
@@ -421,22 +451,33 @@ class AudioInputManager:
         self._pause_conversation_timer()
         if not was_active:
             await self._duck_media_for_input()
-        timeout = max(0.0, self._follow_up_window_sec())
+        timeout = max(0.0, self._conversation_window_sec(resolved_mode))
         gen = self._conversation_generation
         logger.info(
-            "[CONV] %s client=%s via=%s window=%.1fs",
+            "[CONV] %s client=%s via=%s mode=%s window=%.1fs",
             "renewed" if was_active and log_event == "start" else log_event,
             client_id,
             via,
+            resolved_mode,
             timeout,
         )
         await self.sm._emit(
             "conversation_state",
-            {"active": True, "mode": "follow_up", "via": via, "timeout_sec": timeout},
+            {
+                "active": True,
+                "mode": resolved_mode,
+                "via": via,
+                "timeout_sec": timeout,
+            },
         )
-        await self.sm._set_state("LISTENING", "跟问中...")
+        await self.sm._set_state(
+            "LISTENING", "陪聊中..." if resolved_mode == "chat" else "跟问中..."
+        )
         if play_cue:
-            await self._play_listening_cue()
+            if resolved_mode == "chat":
+                await self._play_cue("chat_enter")
+            else:
+                await self._play_listening_cue()
             if (
                 not self._conversation_active
                 or self._conversation_client_id != client_id
@@ -484,36 +525,50 @@ class AudioInputManager:
         play_close_cue: bool = False,
     ) -> None:
         was_active = self._conversation_active
+        mode = self._conversation_mode
         client = self._conversation_client_id
         if client:
             self._drop_pending_merge(client, reason=reason)
         self._conversation_active = False
+        self._conversation_mode = "follow_up"
         self._conversation_client_id = None
         self._conversation_origin = ""
         self._set_sm_follow_up_active(False)
+        self._set_sm_chat_active(False)
         self._pause_conversation_timer()
         await self._restore_input_duck()
         if not was_active and not force_emit:
             return
-        logger.info("[CONV] ended client=%s reason=%s", client or "-", reason)
-        await self.sm._emit("conversation_state", {"active": False, "reason": reason})
+        logger.info("[CONV] ended client=%s mode=%s reason=%s", client or "-", mode, reason)
+        await self.sm._emit(
+            "conversation_state", {"active": False, "reason": reason, "mode": mode}
+        )
         self.vad.reset()
         self.kws.reset()
         if play_close_cue and was_active:
-            await self._play_closing_cue()
+            if mode == "chat":
+                await self._play_cue("chat_exit")
+            else:
+                await self._play_closing_cue()
+        elif was_active and mode == "chat" and reason in ("dismissed", "chat_exit"):
+            await self._play_cue("chat_exit")
         woken = bool(client and self._stream_woken.get(client, False))
         if set_idle and self.sm.state == "LISTENING" and not woken:
-            detail = "跟问窗口已结束，等待唤醒" if reason == "timeout" else "对话已结束"
+            if reason == "timeout":
+                detail = "陪聊超时，等待唤醒" if mode == "chat" else "跟问窗口已结束，等待唤醒"
+            else:
+                detail = "对话已结束"
             await self.sm._set_state("IDLE", detail)
 
     async def refresh_conversation_policy(self) -> None:
         """Apply changed continuous-conversation settings to an active session."""
         if not self._conversation_active:
             return
-        if not self._conversation_enabled():
+        mode = self._conversation_mode
+        if mode != "chat" and not self._conversation_enabled():
             await self._end_conversation(reason="disabled", set_idle=True)
             return
-        timeout = max(0.0, self._follow_up_window_sec())
+        timeout = max(0.0, self._conversation_window_sec(mode))
         self._pause_conversation_timer()
         if timeout > 0:
             gen = self._conversation_generation
@@ -532,7 +587,7 @@ class AudioInputManager:
             "conversation_state",
             {
                 "active": True,
-                "mode": "follow_up",
+                "mode": mode,
                 "via": self._conversation_origin or "renew",
                 "timeout_sec": timeout,
             },
@@ -549,7 +604,9 @@ class AudioInputManager:
         status = str(result.get("status") or "")
         if status == "empty" or status.startswith("ignored"):
             await self._restore_input_duck()
-            if self._conversation_active and self._conversation_enabled():
+            if self._conversation_active and (
+                self._conversation_enabled() or self._conversation_mode == "chat"
+            ):
                 if from_stream and self._active_stream_client != client_id:
                     await self._end_conversation(reason="stream_stopped", set_idle=False)
                     return
@@ -563,16 +620,29 @@ class AudioInputManager:
         # The state machine / player now owns playback duck state for recognized tasks.
         self._input_duck_applied = False
         if result.get("dismissed"):
-            await self._end_conversation(reason="dismissed", set_idle=True, force_emit=True)
+            reason = "chat_exit" if result.get("conversation_exit") else "dismissed"
+            await self._end_conversation(reason=reason, set_idle=True, force_emit=True)
             return
         if from_stream and self._active_stream_client != client_id:
             await self._end_conversation(reason="stream_stopped", set_idle=False)
             return
         should_continue = bool(result.get("conversation_continue"))
-        if should_continue and self._conversation_enabled():
+        entering_chat = bool(result.get("chat_mode")) or result.get("conversation_mode") == "chat"
+        target_mode = (
+            "chat"
+            if entering_chat or (self._conversation_active and self._conversation_mode == "chat")
+            else "follow_up"
+        )
+        if should_continue and (self._conversation_enabled() or target_mode == "chat"):
+            already_chat = self._conversation_active and self._conversation_mode == "chat"
+            play_cue = not (target_mode == "chat" and already_chat)
             await self._wait_echo_cooldown()
             await self._arm_conversation(
-                client_id, via=via, log_event="start", play_cue=True
+                client_id,
+                via=via,
+                log_event="start",
+                play_cue=play_cue,
+                mode=target_mode,
             )
             return
         reason = "media" if not should_continue else "disabled"
@@ -631,9 +701,11 @@ class AudioInputManager:
 
         if self._conversation_active and self._conversation_client_id == client_id:
             self._conversation_active = False
+            self._conversation_mode = "follow_up"
             self._conversation_client_id = None
             self._conversation_origin = ""
             self._set_sm_follow_up_active(False)
+            self._set_sm_chat_active(False)
             self._pause_conversation_timer()
             gen = self._conversation_generation
             logger.info("[CONV] ended client=%s reason=stream_stopped", client_id)
@@ -759,7 +831,7 @@ class AudioInputManager:
 
         # 3. Active continuous conversation: VAD directly, no wake word needed.
         if self._conversation_active:
-            if not self._conversation_enabled():
+            if self._conversation_mode != "chat" and not self._conversation_enabled():
                 await self._end_conversation(reason="dismissed", set_idle=True)
                 return
             if self._conversation_client_id != client_id:
@@ -779,7 +851,7 @@ class AudioInputManager:
                 return
             if deadline is not None and self._chunk_has_voice(pcm_float32):
                 # Speech heard inside the window slides the deadline even before the turn completes.
-                window = max(0.0, self._follow_up_window_sec())
+                window = max(0.0, self._conversation_window_sec())
                 if window > 0:
                     self._conversation_deadline = now + window
             segments = self.vad.feed(pcm_float32)
