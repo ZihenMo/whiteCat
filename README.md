@@ -279,8 +279,8 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
   - `speaker.discard_non_owner_segments`（默认 `true`）：当前 owner 会话期间，非 owner 的语音段默认丢弃；设为 `false` 时非 owner 段在 owner 段提交后独立成轮，但仍绝不与 owner 拼接；
   - `speaker.speaker_change_threshold`（默认 `0.70`）：待合并/聚类 embedding 余弦相似度低于该值视为换人（已建档成员优先按 `voiceprint.match_threshold` 命中）；
   - `speaker.overlap_low_similarity_threshold`（默认 `0.25`）：段 embedding 与 owner、已建档成员及近期聚类相似度均低于该阈值，且音频出现削波/极端能量/宽带噪声异常时标记为 overlap。
-- **行为**：每个流式 VAD 语音段在进入待合并缓冲前先做说话人归属——优先声纹匹配已建档成员（`speaker:<id>`），无档案时按相邻段 embedding 差异做说话人变化检测（`cluster:<n>`）；**只合并同一说话人的相邻段**；检测到换人时立即把前一人缓冲 flush 为独立 turn 再处理新段；默认丢弃非 owner 段（或按配置令其独立成轮），绝不并入 owner 的 utterances；owner 由唤醒/进入会话后的第一位说话人确定，显式唤醒（含打断）会切换 owner；overlap 段与引擎已就绪但无法提取 embedding 的低置信度段直接丢弃，保留 owner 其余不重叠段；短于 `voiceprint.min_audio_sec` 的短段仅标记低置信度并沿用当前说话人，避免错误拆句。
-- **日志**：运行日志输出 `[SPEAKER][SEG]`（归属结果、`owner_claimed`、`speaker_change`、丢弃原因 `reason=non_owner|overlap|low_confidence`），便于排查多人插话场景。
+- **行为**：每个流式 VAD 语音段在进入待合并缓冲前先做说话人归属——优先声纹匹配已建档成员（`speaker:<id>`），无档案时按相邻段 embedding 差异做说话人变化检测（`cluster:<n>`）；**只合并同一说话人的相邻段**；检测到换人时立即把前一人缓冲 flush 为独立 turn 再处理新段；默认丢弃非 owner 段（或按配置令其独立成轮），绝不并入 owner 的 utterances；owner 由唤醒/进入会话后的第一位说话人确定，显式唤醒（含打断）会切换 owner；overlap 段与引擎已就绪但无法提取 embedding 的低置信度段直接丢弃，保留 owner 其余不重叠段；短于 `voiceprint.min_audio_sec` 的短段仅标记低置信度（`reason=too_short`）：存在已归属待合并缓冲时沿用当前说话人，缓冲为空或未归属时直接丢弃（`reason=unattributed_short`），不会开启无归属缓冲，也不会被后续说话人或 THINKING 期间补充合并吸收；THINKING 在途 turn 的补充合并仅在双方说话人 key 均非空且一致时才允许。
+- **日志**：运行日志输出 `[SPEAKER][SEG]`（归属结果、`owner_claimed`、`speaker_change`、丢弃原因 `reason=non_owner|overlap|low_confidence|unattributed_short`、无归属缓冲边界 `unattributed_boundary`），便于排查多人插话场景。
 
 ---
 

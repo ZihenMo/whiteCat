@@ -433,6 +433,101 @@ async def test_low_confidence_segment_without_embedding_is_dropped(caplog):
     im.stop_continuous_client("c1")
 
 
+class _BlockingFakeSM(_FakeSM):
+    """Fake state machine that holds the first turn in THINKING until cancelled."""
+
+    def __init__(self, *, repo: Any = None) -> None:
+        super().__init__(repo=repo)
+        self.cancelled = 0
+        self.first_started = asyncio.Event()
+        self.block_first = True
+
+    async def handle_audio_utterance(
+        self, pcm: np.ndarray, sample_rate: int = 16000, source: str = ""
+    ) -> dict[str, Any]:
+        self.utterances.append(
+            {"pcm": np.array(pcm, copy=True), "sample_rate": sample_rate, "source": source}
+        )
+        if self.block_first:
+            self.block_first = False
+            self.state = "THINKING"
+            self.first_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        return {"route": "llm", "reply": "好的", "conversation_continue": True}
+
+
+@pytest.mark.asyncio
+async def test_short_unattributed_segment_never_joins_owner_turn(caplog):
+    """B-1: a too_short segment with no attributed buffer must not be absorbed by the owner."""
+    caplog.set_level(logging.INFO)
+    sm = _FakeSM()
+    vad = _FakeVAD()
+    im = _manager(sm, vad, gap_ms=100)
+    await _arm(im)
+    seg_a1 = _tone(220.0, 0.72)
+    seg_b_short = _tone(440.0, 0.35)
+    seg_a2 = _tone(220.0, 0.72)
+
+    await _feed_segment(im, vad, seg_a1)
+    await _wait_utterances(sm, 1)
+    assert im._stream_owners.get("c1") == "cluster:1"
+    assert len(sm.utterances) == 1
+
+    await _feed_segment(im, vad, seg_b_short)
+    await asyncio.sleep(0.15)
+    assert len(sm.utterances) == 1
+    assert im._merge_speakers.get("c1") is None
+
+    await _feed_segment(im, vad, seg_a2)
+    await _wait_utterances(sm, 2)
+    await asyncio.sleep(0.1)
+
+    assert len(sm.utterances) == 2
+    committed = sm.utterances[1]["pcm"]
+    assert committed.size == seg_a2.size
+    assert np.allclose(committed, seg_a2)
+    assert any("reason=unattributed_short" in rec.message for rec in caplog.records)
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_short_unattributed_segment_during_thinking_does_not_restart_owner_turn(caplog):
+    """B-2: a too_short interjection must not be late-merged into the owner's in-flight turn."""
+    caplog.set_level(logging.INFO)
+    sm = _BlockingFakeSM()
+    vad = _FakeVAD()
+    im = _manager(
+        sm,
+        vad,
+        gap_ms=20,
+        configure=lambda cfg: setattr(cfg.companion, "utterance_late_merge_sec", 4.0),
+    )
+    await _arm(im)
+    seg_a = _tone(220.0, 0.72)
+    seg_b_short = _tone(440.0, 0.35)
+
+    await _feed_segment(im, vad, seg_a)
+    await asyncio.wait_for(sm.first_started.wait(), timeout=1.0)
+    assert sm.state == "THINKING"
+
+    await _feed_segment(im, vad, seg_b_short)
+    await asyncio.sleep(0.1)
+
+    assert sm.cancelled == 0
+    assert len(sm.utterances) == 1
+    assert np.allclose(sm.utterances[0]["pcm"], seg_a)
+    assert any("reason=unattributed_short" in rec.message for rec in caplog.records)
+
+    for task in list(im._stream_turn_tasks.get("c1", set())):
+        task.cancel()
+    await asyncio.gather(*im._stream_turn_tasks.get("c1", set()), return_exceptions=True)
+    im.stop_continuous_client("c1")
+
+
 def test_identify_segment_short_segments_return_unknown_low_confidence():
     cfg = AppConfig()
     engine = VoiceprintEngine(cfg, provider=_ToneProvider())

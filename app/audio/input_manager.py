@@ -1177,6 +1177,18 @@ class AudioInputManager:
             if pending_speaker is not None and pending_speaker.speaker_key
             else ""
         )
+        if not new_key:
+            # Unattributed low-confidence segments (e.g. too_short) may only inherit an
+            # existing attributed buffer; they must never start an unattributed buffer.
+            if pending is None or not pending_key:
+                logger.info(
+                    "[SPEAKER][SEG] client=%s dropped reason=unattributed_short source=%s via=%s",
+                    client_id,
+                    speaker.source or "-",
+                    via,
+                )
+                return False
+            return True
         owner_key = self._stream_owners.get(client_id)
         if new_key and owner_key is None:
             self._stream_owners[client_id] = new_key
@@ -1219,8 +1231,14 @@ class AudioInputManager:
                 via,
             )
             return False
-        if new_key and pending is not None and not pending_key:
-            self._merge_speakers[client_id] = speaker
+        if pending is not None and not pending_key:
+            logger.info(
+                "[SPEAKER][SEG] unattributed_boundary client=%s to=%s via=%s",
+                client_id,
+                new_key,
+                via,
+            )
+            self._flush_pending_merge(client_id, reason="unattributed_boundary")
         return True
 
     def _accumulate_stream_segments(
@@ -1244,30 +1262,30 @@ class AudioInputManager:
         existing = self._merge_segments.get(client_id)
         if existing:
             current_speaker = self._merge_speakers.get(client_id)
-            changed = bool(
-                speaker is not None
-                and speaker.speaker_key
-                and current_speaker is not None
-                and current_speaker.speaker_key
-                and speaker.speaker_key != current_speaker.speaker_key
+            speaker_key = speaker.speaker_key if speaker is not None else ""
+            current_key = (
+                current_speaker.speaker_key if current_speaker is not None else ""
             )
-            if changed:
+            if speaker_key and not current_key:
+                logger.info(
+                    "[SPEAKER][SEG] unattributed_boundary client=%s to=%s via=%s",
+                    client_id,
+                    speaker_key,
+                    via,
+                )
+                self._flush_pending_merge(client_id, reason="unattributed_boundary")
+                existing = None
+            elif speaker_key and current_key and speaker_key != current_key:
                 logger.info(
                     "[SPEAKER][SEG] speaker_change client=%s from=%s to=%s via=%s",
                     client_id,
-                    current_speaker.speaker_key,
-                    speaker.speaker_key,
+                    current_key,
+                    speaker_key,
                     via,
                 )
                 self._flush_pending_merge(client_id, reason="speaker_change")
                 existing = None
         if existing:
-            if (
-                speaker is not None
-                and speaker.speaker_key
-                and self._merge_speakers.get(client_id) is None
-            ):
-                self._merge_speakers[client_id] = speaker
             existing.extend(parts)
             logger.info(
                 "[MERGE][%s] appended parts=%d seg_sec=%.2f via=%s",
@@ -1436,7 +1454,7 @@ class AudioInputManager:
                 recent = self._recent_stream_turn.get(client_id) or {}
                 recent_key = str(recent.get("speaker_key") or "")
                 new_key = effective_speaker.speaker_key if effective_speaker is not None else ""
-                if not recent_key or not new_key or recent_key == new_key:
+                if recent_key and new_key and recent_key == new_key:
                     merged = await self._try_merge_recent_thinking_turn(client_id, run_parts)
                     if merged is not None:
                         run_parts, run_via = merged
