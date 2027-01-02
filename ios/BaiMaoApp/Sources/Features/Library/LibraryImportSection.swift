@@ -1,10 +1,13 @@
 import SwiftUI
+import BaiMaoCore
 
-/// 在线搜索 / 链接导入 / 多文件上传 / 扫描本地目录的占位组件；
-/// T-20270102-016 将替换本文件内容，并保持 `init(store:model:)` 签名不变。
+/// 磨耳朵导入区：在线搜索 / 粘贴链接导入卡片 + 本地上传 / 扫描本地目录卡片。
+/// 保持 `init(store:model:)` 签名，供 `LibraryView` 既有位置直接嵌入。
+@MainActor
 struct LibraryImportSection: View {
     let store: LibraryStore
     let model: AppModel
+    @State private var importStore = LibraryImportStore()
 
     init(store: LibraryStore, model: AppModel) {
         self.store = store
@@ -12,15 +15,12 @@ struct LibraryImportSection: View {
     }
 
     var body: some View {
-        LibraryCard {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("🌐 在线获取与上传")
-                    .font(.headline)
-                    .foregroundStyle(Theme.ink)
-                Text("在线获取与上传（T-20270102-016 接入）")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.inkMuted)
-            }
+        VStack(alignment: .leading, spacing: Theme.spacingM) {
+            LibraryOnlineImportCard(importStore: importStore)
+            LibraryUploadCard(importStore: importStore)
+        }
+        .onAppear {
+            importStore.attach(model: model, libraryStore: store)
         }
     }
 }
