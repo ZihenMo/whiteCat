@@ -56,6 +56,9 @@ class AudioConfig(BaseModel):
     activation_duck_ratio: float = Field(default=0.28, ge=0.05, le=0.70)
     barge_in_duck_ratio: float = Field(default=0.35, ge=0.05, le=0.80)
     working_memory_ttl_sec: int = Field(default=900, ge=60, le=3600)
+    output_watchdog_enabled: bool = True
+    output_watchdog_write_error_threshold: int = Field(default=3, ge=1, le=20)
+    output_watchdog_stall_timeout_sec: float = Field(default=4.0, ge=0.2, le=30.0)
 
 
 class LLMConfig(BaseModel):

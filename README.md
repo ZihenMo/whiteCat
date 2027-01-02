@@ -11,7 +11,8 @@
 - **音频物理隔离（防蓝牙 HFP 降级）**：
   - 输出锁死 `JBL Pulse 3` 立体声（Windows WASAPI 44.1kHz A2DP），绝不调用蓝牙内置麦克风；
   - 全局单声道硬件互斥锁：任何新交互或打断都会**彻底停止**上一段播放，杜绝多声音叠加；
-  - 默认**不循环、不列表循环**，除非明确语音指令（“单曲循环 / 列表循环”）或手动切换。
+  - 默认**不循环、不列表循环**，除非明确语音指令（“单曲循环 / 列表循环”）或手动切换；
+  - **输出可达性看门狗**：启动/切换输出设备后对目标端点做一次真实短帧探测（打开流并写入静音帧，校验流活跃且帧被消费）；配置设备未列出、仅有 HFP/虚拟驱动端点、打开/写入失败或零帧输出时标记 `output_status=unavailable` 并推送明确中文 `system_error`，不会静默回退到系统默认假装播放；播放/播报期间持续监控连续写入失败与无输出停滞，超过阈值立即中断播放、复位状态并显式上报一次故障，恢复设备/重新选择后自动重新探测可恢复播放。
 - **全本地离线语音栈 + 复用已部署大模型（零云端超时）**：
   - **本地语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD + `SenseVoice-Small` ASR，纯 CPU）+ **`Qwen3-TTS-12Hz-0.6B-CustomVoice`** 本地语音大模型（默认 `Serena` 温柔舒缓女声，原生契合古诗韵律，0ms 切换多款男女音色，彻底移除在线 Edge-TTS 与旧版 Kokoro）；对话回答采用**单次整段流式生成**（首块即播，不再逐句独立合成），保证同一回答的语调与音量一致。
   - **无语音幻觉门禁**：PTT 录音与连续对话片段在进入 ASR 前先通过 Silero VAD/能量门禁过滤静音与过短片段；对静音噪声误识别出的无浊音单字（如“我。”）直接丢弃，保持待唤醒/续听状态，不调用 ASR/LLM，也不会凭空回答。
@@ -245,9 +246,10 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 ```
 
 ### 常用排查接口
-- `GET /api/health`：查看音频输出设备、CPU 语音引擎与 Strata 大模型连通状态（区分服务未连接 / 服务可达但模型未加载 / 模型已加载就绪）
+- `GET /api/health`：查看音频输出设备与可达性（`output_device` / `output_status` / `output_available` / `output_error` / `output_device_listed` / `audio_output` 区分“设备已列出”与“当前输出可达”）、CPU 语音引擎与 Strata 大模型连通状态（区分服务未连接 / 服务可达但模型未加载 / 模型已加载就绪）
 - `GET /api/dialogues?limit=30&speaker=adult&route=llm&q=天气`：查看最近问答记录，支持按说话人（`adult` / `toddler` / `unknown`）、路由（`llm` / `fast:datetime` 等）和关键词筛选；每条包含模型、兜底标记、工具结果与耗时
-- `GET /api/audio/devices`：列出 Windows 全部音频输入/输出设备及 HFP 降级告警标记
+- `GET /api/audio/devices`：列出全部音频输入/输出设备（含 `is_hfp_warning` / `is_driver_only` / `is_valid` / `is_current` 标记）及当前输出可达状态（`current_output_status` / `current_output_available` / `current_output_listed` / `current_output_error`）
+- `POST /api/audio/test_output`：手动输出测试，在当前（或请求体 `device_name` 指定的）输出端点播放约 0.4 秒双音提示并返回真实结果（`ok` / `status` / `device` / `reason` / `duration_sec`；`duration_ms` 支持 100–2000 毫秒，非法输入返回 4xx）；不可达设备返回明确失败结构而不影响其他健康端点状态
 - `data/logs/baimao.log`：连续对话会话生命周期查看 `[CONV]` 日志（开始/续期/超时/退下/媒体结束）；全双工排队与抢占查看 `[TURN]` 日志（排队序号、优先级、P0 抢占、后台任务完成）
 
 ---
@@ -297,6 +299,21 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
   - `aec_max_delay_ms`（默认 `450`，80~1000）：参考延迟搜索上限（毫秒，覆盖蓝牙 100~300ms）；
   - `aec_erle_db`（默认 `10.0`）：工程 ERLE 目标阈值（自动化测试以 ≥12dB 为验收下限，调试日志在低于目标时提示）；
 - **验证**：`tests/test_aec.py` 覆盖 100/200/300ms 延迟 + 衰减 + 混响 + 噪声的合成回声 ERLE（≥12dB）、延迟阶跃 120→280ms 跟踪、纯音乐不触发唤醒与正常音量“白猫”+音乐触发 barge-in 的正负例（含打断后继续喂用户续说/静音块不被过期参考污染）、播报期自回声不进入 ASR/指令、配置开关回退旧门禁、无播放/参考过期旁路直通、置信门控与锁定释放、所有发声路径写入参考 PCM。
+
+---
+
+## 输出设备可达性看门狗与显式故障提示
+
+- **设备解析不静默 fallback**：`resolve_output_device()` 返回 `OutputDeviceResolution`（含 `index` / `name` / `available` / `status` / `reason`，仍兼容 `idx, name = ...` 二元解包）。配置了非空 `audio.output_device_name` 时必须匹配到已列出且非蓝牙 HFP、非虚拟/映射驱动的输出端点，否则返回 `status=unavailable` 与中文原因（如“输出设备不可达：`JBL Pulse 3` 当前未连接或已断开（未找到匹配的输出设备）”），绝不悄悄切到系统默认；留空才表示使用系统默认，且同样优先选择有效端点。`list_audio_devices()` 为每个输出补充 `is_driver_only` / `is_valid`，保留既有 `is_hfp_warning`。
+- **启动/切换自检**：`AudioPlayer` 启动（真实 `SoundDeviceSink` 或显式注入 sounddevice 模块）与 `set_output_device()` 切换后会调用 `probe_output_device()`：解析目标端点、打开 `sd.OutputStream` 并写入极短静音帧，校验流处于活跃状态、写入未报 `PortAudioError`（含 `-9986` 设备索引失效）且确实渲染了音频帧；任一失败先调用一次 PortAudio `_terminate()` + `_initialize()` 刷新陈旧句柄/设备列表并重新解析同一目标端点重试（覆盖蓝牙重连与 Windows WASAPI 热插拔），仍失败才置 `output_status=unavailable` / `output_available=false` / `output_error=<中文原因>` 并推送 `system_error`（`code=audio_output_error`），只重试同一目标设备，不静默降级到系统默认。
+- **播放/播报期看门狗**：`_run_sink_exclusively` 对每次播放启动停滞看门狗（`output_watchdog_stall_timeout_sec` 内无音频进度即判定输出流挂死/设备消失），`SoundDeviceSink` 对连续写入失败（`output_watchdog_write_error_threshold`，阈值内对同一音频块重试不丢帧）、流非活跃、写入 0 帧/未渲染帧同样判定不可达；触发后立刻中断当前播放（设置停止事件）、返回 0 并复位状态机/队列到可交互状态，通过 `system_error` 推送一次明确中文原因（相同故障按错误消息去重，不刷屏；`_output_failure_latched` 标记后再次播放不再进入“正在播放/正在播报”假象）。设备恢复后下一次播放会静默重新探测（含一次 PortAudio 重初始化），或用 `set_output_device()` / 重新选择设备成功探测后自动解除锁定、恢复播放；看门狗线程在拿到 `_sink_lock` 并通过输出就绪检查后才启动，避免把等待锁的正常播放误判为停滞。
+- **健康检查与手动测试 API**：`GET /api/health` 保留原字段并新增 `output_status` / `output_available` / `output_error` / `output_device_listed` / `output_probed` / `audio_output`；`GET /api/audio/devices` 区分“设备已列出”与“当前输出可达”并给出当前设备原因与 `is_current` / `reachable` 标记（按设备名而非缓存索引匹配，蓝牙断连导致索引复用不会误标其他端点）；`POST /api/audio/test_output` 播放极短可辨识双音并返回真实成功/失败结构，支持可选 `device_name` / `duration_ms`（100–2000ms）与非法输入 4xx 校验，测试其他设备不污染当前健康输出状态。
+- **配置**（`config.yaml` 的 `audio:` 段，默认开启且向后兼容）：
+  - `output_watchdog_enabled`（默认 `true`）：是否启用播放/播报期停滞看门狗；
+  - `output_watchdog_write_error_threshold`（默认 `3`，1–20）：连续写入失败达到该次数判定设备不可达；
+  - `output_watchdog_stall_timeout_sec`（默认 `4.0`，0.2–30.0）：播放期间无音频进度的判定阈值（秒）。
+- **验证**：`tests/test_output_watchdog.py` 覆盖配置设备缺失/HFP/虚拟驱动过滤与不静默 fallback、`/api/health` 与 `/api/audio/devices` 已列出 vs 可达字段、启动探针写失败（`-9986`）与零帧输出触发单次中文 `system_error` 且不进入播放状态、切换设备自检、播放中设备消失/停滞看门狗在阈值内中断与去重、恢复后重播、`/api/audio/test_output` 成功/不可达/非法输入校验、PortAudio 重初始化后陈旧句柄/陈旧设备列表恢复与锁存解除、索引复用不误标当前设备。
+- **已知平台限制**：真实 PortAudio `stream.write` 若卡死在底层 C 调用中，协作式 `stop_event` 无法强制其返回；停滞看门狗会在其返回后立即判定并复位状态。
 
 ---
 
@@ -382,6 +399,11 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - `echo_gate.py` 新增流式 `AdaptiveEchoCanceller`：FFT 互相关搜索并跟踪参考延迟（0~450ms，覆盖蓝牙 100~300ms），按对齐结果做 512 抽头分块 NLMS 自适应抵消（含混响拖尾），主 tap 以最小二乘增益初始化、双重说话时冻结自适应；保留 `PlaybackReference`、`suppress_playback_echo` 与文本过滤接口兼容；
     - `input_manager._condition_echo` 在 AEC 启用且已锁定时使用自适应残余，把残余信号继续送入播放/播报期的 KWS 打断路径（正常音量“白猫”可触发 barge-in），纯回声残余由能量门禁丢弃以防误唤醒；无播放参考时直通，配置关闭或 AEC 预热未锁定时回退旧门禁；每块按当前块置信门控，低置信或参考过期（超过延迟+尾音窗口/不再 append）时旁路并释放锁定，避免播放停止后旧增益反向注入用户语音；
     - `AudioConfig` 新增 `echo_cancellation_enabled`（默认 `true`）、`aec_filter_taps`、`aec_step_size`、`aec_max_delay_ms`、`aec_erle_db`；补充合成回声 ERLE、延迟阶跃跟踪、播放中唤醒正负例（含打断后续说）、自回声隔离、旁路直通与参考过期、配置回退与发声路径参考信号覆盖测试。
+20. **输出设备可达性看门狗与显式故障提示**（`app/audio/player.py`、`app/api/routes_settings.py`、`app/api/routes_playback.py`、`app/config.py`、`tests/test_output_watchdog.py`）
+    - `resolve_output_device()` 改为返回 `OutputDeviceResolution`（保留二元解包兼容），配置设备未匹配/仅 HFP/虚拟驱动时明确 `unavailable` 与中文原因，不静默 fallback 系统默认；`PlaybackSnapshot` 新增 `output_status` / `output_error` / `output_available` / `output_probed`；
+    - `AudioPlayer.probe_output_device()` 在启动与切换设备后打开真实输出流并写入极短静音帧校验活跃与帧消费，失败立即标记不可用并推送一次中文 `system_error`；`set_output_device()` 同步执行自检；
+    - `_run_sink_exclusively` 增加无进度停滞看门狗，`SoundDeviceSink` 增加连续写入失败/流中断/零帧检测，触发后中断播放、复位状态并按消息去重推送一次 `system_error`，恢复重新探测/重选设备后可继续播放；`play_output_test()` 播放短双音并返回真实结果；
+    - `/api/health` 与 `/api/audio/devices` 暴露当前输出可达性/原因及已列出标记；新增 `POST /api/audio/test_output`（可选 `device_name` / `duration_ms` 校验，合法 200、不可达结构化失败、非法输入 4xx）；`AudioConfig` 新增 `output_watchdog_enabled` / `output_watchdog_write_error_threshold` / `output_watchdog_stall_timeout_sec`。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
