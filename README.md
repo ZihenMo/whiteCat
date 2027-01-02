@@ -272,6 +272,18 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 
 ---
 
+## 按段说话人归属（多人插话不拼接成一句）
+
+- **配置**（`config.yaml` 中 `speaker` 段，缺省使用默认值）：
+  - `speaker.segment_attribution_enabled`（默认 `true`）：是否启用流式 VAD 段级说话人归属；声纹引擎未就绪（模型缺失/加载失败）时自动跳过，保持原有合并行为；
+  - `speaker.discard_non_owner_segments`（默认 `true`）：当前 owner 会话期间，非 owner 的语音段默认丢弃；设为 `false` 时非 owner 段在 owner 段提交后独立成轮，但仍绝不与 owner 拼接；
+  - `speaker.speaker_change_threshold`（默认 `0.70`）：待合并/聚类 embedding 余弦相似度低于该值视为换人（已建档成员优先按 `voiceprint.match_threshold` 命中）；
+  - `speaker.overlap_low_similarity_threshold`（默认 `0.25`）：段 embedding 与 owner、已建档成员及近期聚类相似度均低于该阈值，且音频出现削波/极端能量/宽带噪声异常时标记为 overlap。
+- **行为**：每个流式 VAD 语音段在进入待合并缓冲前先做说话人归属——优先声纹匹配已建档成员（`speaker:<id>`），无档案时按相邻段 embedding 差异做说话人变化检测（`cluster:<n>`）；**只合并同一说话人的相邻段**；检测到换人时立即把前一人缓冲 flush 为独立 turn 再处理新段；默认丢弃非 owner 段（或按配置令其独立成轮），绝不并入 owner 的 utterances；owner 由唤醒/进入会话后的第一位说话人确定，显式唤醒（含打断）会切换 owner；overlap 段与引擎已就绪但无法提取 embedding 的低置信度段直接丢弃，保留 owner 其余不重叠段；短于 `voiceprint.min_audio_sec` 的短段仅标记低置信度并沿用当前说话人，避免错误拆句。
+- **日志**：运行日志输出 `[SPEAKER][SEG]`（归属结果、`owner_claimed`、`speaker_change`、丢弃原因 `reason=non_owner|overlap|low_confidence`），便于排查多人插话场景。
+
+---
+
 ## 近期核心功能实现方案
 
 1. **深度思考隐藏与长度限制**（`app/ai/llm.py`、`app/web/js/views/settings.js`）
@@ -345,6 +357,11 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - 新增 `speakers` 表及 CRUD（样本累加更新归一化平均模板），`dialogue_logs` 增加 `speaker_id/speaker_role/speaker_name` 可迁移列；
     - 新增 `/api/speakers` 系列接口（列表/创建/追加样本/识别当前身份/删除，支持 base64 PCM16、data-URL 与 multipart WAV，非法输入 4xx）；
     - 状态机每句优先声纹识别并把身份/角色传入 LLM 与日志，按身份隔离重复输入去重缓存；LLM 系统提示按 adult/elderly/child 注入口吻模板（孩子限制 1–2 句、每句 ≤20 字）。
+
+18. **按段说话人归属与 owner lock**（`app/ai/voiceprint.py`、`app/audio/input_manager.py`、`app/config.py`、`tests/test_speaker_separation.py`、`tests/test_conversation.py`）
+    - `voiceprint` 新增 `SegmentSpeaker` 与 `identify_segment`：优先匹配已建档声纹，无档案时用相邻段 embedding 余弦相似度做换人检测；短段返回低置信度 unknown 不硬猜；低相似且伴随削波/能量/谱异常的段标记 overlap；同时提供 `speaker` 配置段（归属开关、非 owner 丢弃开关、换人阈值、overlap 相似度阈值）；
+    - `input_manager` 在合并缓冲前逐段归属：同一说话人继续合并；换人立即 flush 前一人的 turn；owner lock 记录唤醒/入会话后的当前 owner 并随显式唤醒切换；默认丢弃非 owner 段（可配置为独立成轮）；overlap 与低置信度无 embedding 段丢弃并保留 owner 其余不重叠段；输出 `[SPEAKER][SEG]` 归属/换人/丢弃日志；
+    - 测试覆盖同说话人合并、A/B 相邻不拼接、owner lock 与非 owner 丢弃/独立成轮、overlap 丢弃保留 owner 其余段、无档案 embedding 换人与阈值生效、短段低置信度，以及真实状态机流式链路中 ASR 仅收到 A 的音频。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
