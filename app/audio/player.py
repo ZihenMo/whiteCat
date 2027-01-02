@@ -48,6 +48,23 @@ class _ZeroFramesProbeError(RuntimeError):
     """Internal marker for an output stream that opened but consumed/rendered zero frames."""
 
 
+def _write_result_is_zero_frames(ret: Any) -> bool:
+    """Return True only for a literal zero frame count.
+
+    `python-sounddevice` `Stream.write()` returns the `underflowed` flag (`False` on success,
+    `True` when an underflow happened), and `bool` is an `int` subclass where `False == 0`, so
+    the bool check must come first.
+    """
+    if isinstance(ret, bool):
+        return False
+    return isinstance(ret, int) and ret == 0
+
+
+def _write_result_underflowed(ret: Any) -> bool:
+    """Return True when `Stream.write()` reported an underflow (stream still consumed data)."""
+    return isinstance(ret, bool) and ret
+
+
 def _load_sounddevice() -> Any:
     import sounddevice as sd
 
@@ -494,10 +511,16 @@ class SoundDeviceSink:
                                 ) from exc
                             time.sleep(0.01)
                     write_errors = 0
-                    if isinstance(write_result, int) and write_result == 0 and n_frames > 0:
+                    if _write_result_is_zero_frames(write_result) and n_frames > 0:
                         raise AudioOutputUnavailableError(
                             f"{_OUTPUT_UNAVAILABLE_PREFIX}{device_label} 写入未消费任何音频帧（可能已断开）",
                             device=device_label,
+                        )
+                    if _write_result_underflowed(write_result):
+                        logger.warning(
+                            "Output write underflowed on %s (frames=%d); stream remains active",
+                            device_label,
+                            n_frames,
                         )
                     reported_frames = getattr(stream, "frames_written", None)
                     if (
@@ -900,8 +923,13 @@ class AudioPlayer:
                 raise _ZeroFramesProbeError("输出流打开后未处于活跃状态")
             for _ in range(2):
                 write_ret = active_obj.write(silence)
-                if isinstance(write_ret, int) and write_ret == 0:
+                if _write_result_is_zero_frames(write_ret):
                     raise _ZeroFramesProbeError("写入未消费任何音频帧")
+                if _write_result_underflowed(write_ret):
+                    logger.warning(
+                        "Output probe write underflowed on %s; stream remains active",
+                        resolution.name,
+                    )
                 frames_written += int(silence.shape[0])
                 reported = getattr(active_obj, "frames_written", None)
                 if isinstance(reported, (int, float)) and reported <= 0:
