@@ -36,6 +36,14 @@ _STREAM_INGEST_QUEUE_LIMIT = 64
 _STREAM_RECENT_AUDIO_SEC = 2.0
 _WAKE_OVERLAP_SEC = 0.04
 _WAKE_OVERLAP_MAX_AGE_SEC = 3.0
+_AEC_REFERENCE_TAIL_SEC = 0.15
+_AEC_SILENCE_RMS = 0.004
+
+
+def _pcm_rms(pcm: np.ndarray) -> float:
+    if pcm is None or pcm.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
 
 
 def pcm16_bytes_to_float32(raw_bytes: bytes) -> np.ndarray:
@@ -91,6 +99,7 @@ class AudioInputManager:
         self._active_stream_client: str | None = None
         self._playback_ref = getattr(self.sm.player, "playback_reference", None)
         self._aec: AdaptiveEchoCanceller | None = None
+        self._last_ref_seq: int = -1
         self._input_duck_applied: bool = False
 
         self._conversation_active: bool = False
@@ -198,6 +207,54 @@ class AudioInputManager:
         if aec is not None:
             aec.reset()
 
+    def _reference_age(self, ref: Any) -> float | None:
+        getter = getattr(ref, "last_append_age", None)
+        if not callable(getter):
+            return None
+        try:
+            age = getter()
+        except Exception:
+            return None
+        return None if age is None else max(0.0, float(age))
+
+    def _reference_is_live(self, ref: Any) -> bool:
+        """True when the reference gained new playback audio since the previous chunk."""
+        seq = getattr(ref, "append_seq", None)
+        if not isinstance(seq, int):
+            return True
+        live = seq != self._last_ref_seq
+        self._last_ref_seq = seq
+        return live
+
+    def _legacy_echo_decision(
+        self,
+        pcm: np.ndarray,
+        ref_samples: np.ndarray,
+        *,
+        live: bool,
+    ) -> np.ndarray | None:
+        """Fallback delay+gain gate for chunks where the adaptive filter is not usable."""
+        estimate = suppress_playback_echo(pcm, ref_samples)
+        if estimate.gain == 0.0:
+            # Weak correlation: only drop while playback is actively appending audio
+            # (partial startup echo); stale references must not gate user speech.
+            if live and estimate.echo_dominated:
+                return None
+            return pcm
+        if estimate.echo_dominated:
+            logger.debug(
+                "[ECHO] drop ref_rms=%.4f mic_rms=%.4f res_rms=%.4f gain=%.3f lag=%d",
+                estimate.ref_rms,
+                estimate.mic_rms,
+                estimate.residual_rms,
+                estimate.gain,
+                estimate.lag_samples,
+            )
+            return None
+        if estimate.residual.size == pcm.size:
+            return estimate.residual
+        return pcm
+
     def _condition_echo(self, pcm: np.ndarray) -> np.ndarray | None:
         """Remove speaker echo using the playback reference; None means echo-only chunk."""
         ref = self._playback_ref or getattr(getattr(self.sm, "player", None), "playback_reference", None)
@@ -212,17 +269,31 @@ class AudioInputManager:
             if aec is not None:
                 aec.reset()
             return pcm
+        live = self._reference_is_live(ref)
+        max_delay_sec = (
+            aec.max_delay_samples / float(aec.sample_rate)
+            if aec is not None
+            else float(getattr(self.config.audio, "aec_max_delay_ms", 450)) / 1000.0
+        )
+        age = self._reference_age(ref)
+        if age is not None and age > max_delay_sec + _AEC_REFERENCE_TAIL_SEC:
+            # No playback audio for longer than the in-flight delay plus reverb tail:
+            # the remaining reference is stale and must not shape the mic signal.
+            if aec is not None:
+                aec.reset()
+            return pcm
+        if _pcm_rms(pcm) < _AEC_SILENCE_RMS:
+            if aec is not None:
+                aec.process(pcm, ref.recent_samples(1.0))
+            return pcm
         try:
             if aec is not None:
                 ref_samples = ref.recent_samples(1.0)
                 estimate = aec.process(pcm, ref_samples)
                 if not estimate.aec_active:
-                    legacy = suppress_playback_echo(pcm, ref_samples)
-                    if legacy.echo_dominated:
-                        return None
-                    if legacy.gain != 0.0 and legacy.residual.size == pcm.size:
-                        return legacy.residual
-                    return pcm
+                    if estimate.low_confidence:
+                        return pcm
+                    return self._legacy_echo_decision(pcm, ref_samples, live=live)
                 if estimate.echo_dominated:
                     logger.debug(
                         "[AEC] drop ref_rms=%.4f mic_rms=%.4f res_rms=%.4f lag=%d erle=%.1fdB",
@@ -245,22 +316,9 @@ class AudioInputManager:
                     return estimate.residual
                 return pcm
             ref_samples = ref.recent_samples(0.7)
-            estimate = suppress_playback_echo(pcm, ref_samples)
+            return self._legacy_echo_decision(pcm, ref_samples, live=live)
         except Exception:
             return pcm
-        if estimate.echo_dominated:
-            logger.debug(
-                "[ECHO] drop ref_rms=%.4f mic_rms=%.4f res_rms=%.4f gain=%.3f lag=%d",
-                estimate.ref_rms,
-                estimate.mic_rms,
-                estimate.residual_rms,
-                estimate.gain,
-                estimate.lag_samples,
-            )
-            return None
-        if estimate.gain != 0.0 and estimate.residual.size == pcm.size:
-            return estimate.residual
-        return pcm
 
     # ------------------------------------------------------------------
     # WebSocket Push-to-Talk (Direct to ASR, bypasses Wake Word)

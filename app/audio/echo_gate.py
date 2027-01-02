@@ -50,6 +50,7 @@ class PlaybackReference:
         self.max_age_sec = max_age_sec
         self._chunks: deque[tuple[float, np.ndarray]] = deque()
         self._lock = threading.Lock()
+        self._append_seq = 0
 
     def append(
         self,
@@ -68,8 +69,21 @@ class PlaybackReference:
         cutoff = now - self.max_age_sec
         with self._lock:
             self._chunks.append((now, arr))
+            self._append_seq += 1
             while self._chunks and self._chunks[0][0] < cutoff:
                 self._chunks.popleft()
+
+    @property
+    def append_seq(self) -> int:
+        with self._lock:
+            return self._append_seq
+
+    def last_append_age(self) -> float | None:
+        """Seconds elapsed since the most recent append, or None when nothing was appended."""
+        with self._lock:
+            if not self._chunks:
+                return None
+            return max(0.0, time.monotonic() - self._chunks[-1][0])
 
     def recent_rms(self, window_sec: float = 0.6) -> float:
         merged = self.recent_samples(window_sec)
@@ -101,6 +115,8 @@ class EchoEstimate:
     echo_dominated: bool = False
     erle_db: float = 0.0
     aec_active: bool = False
+    confidence: float = 0.0
+    low_confidence: bool = False
 
 
 def _extract_ref_segment(ref: np.ndarray, length: int, lag: int) -> np.ndarray | None:
@@ -251,6 +267,8 @@ class AdaptiveEchoCanceller:
         delay_margin: int | None = None,
         history_sec: float = 0.256,
         lock_threshold: float = 0.2,
+        min_confidence: float = 0.15,
+        low_confidence_reset_blocks: int = 6,
     ) -> None:
         self.sample_rate = max(1, int(sample_rate))
         self.filter_taps = max(16, int(filter_taps))
@@ -266,12 +284,15 @@ class AdaptiveEchoCanceller:
             self.filter_taps, int(round(history_sec * self.sample_rate))
         )
         self.lock_threshold = float(lock_threshold)
+        self.min_confidence = float(min_confidence)
+        self.low_confidence_reset_blocks = max(1, int(low_confidence_reset_blocks))
         self._lock = threading.Lock()
         self._weights = np.zeros(self.filter_taps, dtype=np.float32)
         self._mic_history = np.zeros(0, dtype=np.float32)
         self._lag: int | None = None
         self._gain = 0.0
         self._score = 0.0
+        self._low_conf_streak = 0
 
     @property
     def lag_samples(self) -> int:
@@ -283,11 +304,15 @@ class AdaptiveEchoCanceller:
 
     def reset(self) -> None:
         with self._lock:
-            self._weights.fill(0.0)
-            self._mic_history = np.zeros(0, dtype=np.float32)
-            self._lag = None
-            self._gain = 0.0
-            self._score = 0.0
+            self._release_lock_locked()
+
+    def _release_lock_locked(self) -> None:
+        self._weights.fill(0.0)
+        self._mic_history = np.zeros(0, dtype=np.float32)
+        self._lag = None
+        self._gain = 0.0
+        self._score = 0.0
+        self._low_conf_streak = 0
 
     def process(self, mic: np.ndarray, ref: np.ndarray) -> EchoEstimate:
         mic_arr = np.asarray(mic, dtype=np.float32).reshape(-1)
@@ -341,7 +366,35 @@ class AdaptiveEchoCanceller:
                     self._score = float(score)
 
             if self._lag is None or self._lag > self.max_delay_samples:
+                self._low_conf_streak = 0
                 return estimate
+
+            # Confidence is measured on the current block at the locked lag: a block
+            # whose mic energy is mostly voice/silence must never be shaped by a stale
+            # gain, even if the recent history still contains old echo.
+            seg = _extract_ref_segment(ref_arr, mic_arr.size, self._lag)
+            confidence = 0.0
+            block_gain = 0.0
+            if seg is not None:
+                mic64 = mic_arr.astype(np.float64)
+                seg64 = seg.astype(np.float64)
+                mic_energy = float(np.dot(mic64, mic64))
+                seg_energy = float(np.dot(seg64, seg64))
+                if mic_energy > 1e-12 and seg_energy > 1e-12:
+                    corr = float(np.dot(mic64, seg64))
+                    confidence = min(1.0, (corr * corr) / (seg_energy * mic_energy))
+                    block_gain = corr / seg_energy
+            estimate.confidence = confidence
+            if confidence < self.lock_threshold or confidence < self.min_confidence:
+                self._low_conf_streak += 1
+                estimate.low_confidence = True
+                estimate.lag_samples = self._lag
+                if self._low_conf_streak >= self.low_confidence_reset_blocks:
+                    self._release_lock_locked()
+                return estimate
+            self._low_conf_streak = 0
+            if abs(block_gain) <= 20.0:
+                self._gain = float(block_gain)
 
             margin = self.delay_margin
             align_lag = max(0, self._lag - margin)

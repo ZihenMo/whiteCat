@@ -288,14 +288,15 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 - **实现**（`app/audio/echo_gate.py`、`app/audio/input_manager.py`）：
   - `AdaptiveEchoCanceller`：FFT 互相关在最近 256ms 麦克风历史上搜索 0~450ms 参考延迟（覆盖蓝牙 100~300ms 及无线链路延迟）并跟踪阶跃/缓慢漂移；按延迟对齐后用 512 抽头时域分块 NLMS（`aec_filter_taps`、`aec_step_size`）自适应估计并抵消残余回声与早期反射；首个主 tap 用最小二乘增益初始化加快收敛，检测到残余接近麦克风能量（双重说话）时冻结自适应以保留用户语音；
   - `_condition_echo`：有播放参考时把 AEC 残余信号交给播放/播报期间的 KWS 打断路径；纯回声残余仍由能量门禁丢弃（避免自回声触发 KWS/ASR）；无参考信号或播放静默时 AEC 旁路直通；参考历史不足以覆盖完整延迟范围或尚未锁定延迟时回退旧 `suppress_playback_echo` 门禁；`PlaybackReference` 现有全部经 `_run_sink_exclusively` 的发声路径（提示音/整段 TTS/流式 TTS/填充音/音乐）均写入参考 PCM；
-  - 性能：16kHz 单声道、512 样本块下 AEC 约 1ms/块（约 3.5% 单核），不阻塞事件循环；
+  - 置信门控与参考新鲜度：每块在锁定延迟处按**当前块**与对齐参考的归一化相关重新计算置信，低置信（< 锁定阈值）时绝不用旧增益相减而直接旁路，连续 N 块低置信后释放锁定；`PlaybackReference` 记录最近 append 时间与序号，超过 `aec_max_delay_ms + 150ms` 尾音余量或参考不再更新（播放停止/暂停/打断）时旁路并复位 AEC，避免把过期参考反向注入静音或打断后的用户语音；
+  - 性能：16kHz 单声道、512 样本块，AEC 在流式音频消费协程内同步执行（毫秒级/块），不引入异步线程切换；
 - **配置**（`config.yaml` 的 `audio:` 段，默认开启，可关闭回退旧行为）：
   - `echo_cancellation_enabled`（默认 `true`）：是否启用软件 AEC；`false` 时回退旧 `suppress_playback_echo` 延迟 + 增益门禁；
   - `aec_filter_taps`（默认 `512`，64~2048）：NLMS 自适应滤波器抽头数；
   - `aec_step_size`（默认 `0.35`，0.01~1.0）：NLMS 步长；
   - `aec_max_delay_ms`（默认 `450`，80~1000）：参考延迟搜索上限（毫秒，覆盖蓝牙 100~300ms）；
   - `aec_erle_db`（默认 `10.0`）：工程 ERLE 目标阈值（自动化测试以 ≥12dB 为验收下限，调试日志在低于目标时提示）；
-- **验证**：`tests/test_aec.py` 覆盖 100/200/300ms 延迟 + 衰减 + 混响 + 噪声的合成回声 ERLE（≥12dB）、延迟阶跃 120→280ms 跟踪、纯音乐不触发唤醒与正常音量“白猫”+音乐触发 barge-in 的正负例、播报期自回声不进入 ASR/指令、配置开关回退旧门禁、无播放旁路直通、所有发声路径写入参考 PCM。
+- **验证**：`tests/test_aec.py` 覆盖 100/200/300ms 延迟 + 衰减 + 混响 + 噪声的合成回声 ERLE（≥12dB）、延迟阶跃 120→280ms 跟踪、纯音乐不触发唤醒与正常音量“白猫”+音乐触发 barge-in 的正负例（含打断后继续喂用户续说/静音块不被过期参考污染）、播报期自回声不进入 ASR/指令、配置开关回退旧门禁、无播放/参考过期旁路直通、置信门控与锁定释放、所有发声路径写入参考 PCM。
 
 ---
 
@@ -379,8 +380,8 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - 测试覆盖同说话人合并、A/B 相邻不拼接、owner lock 与非 owner 丢弃/独立成轮、overlap 丢弃保留 owner 其余段、无档案 embedding 换人与阈值生效、短段低置信度，以及真实状态机流式链路中 ASR 仅收到 A 的音频。
 19. **软件 AEC：播放中正常音量唤醒与打断**（`app/audio/echo_gate.py`、`app/audio/input_manager.py`、`app/config.py`、`tests/test_aec.py`）
     - `echo_gate.py` 新增流式 `AdaptiveEchoCanceller`：FFT 互相关搜索并跟踪参考延迟（0~450ms，覆盖蓝牙 100~300ms），按对齐结果做 512 抽头分块 NLMS 自适应抵消（含混响拖尾），主 tap 以最小二乘增益初始化、双重说话时冻结自适应；保留 `PlaybackReference`、`suppress_playback_echo` 与文本过滤接口兼容；
-    - `input_manager._condition_echo` 在 AEC 启用且已锁定时使用自适应残余，把残余信号继续送入播放/播报期的 KWS 打断路径（正常音量“白猫”可触发 barge-in），纯回声残余由能量门禁丢弃以防误唤醒；无播放参考时直通，配置关闭或 AEC 预热未锁定时回退旧门禁；
-    - `AudioConfig` 新增 `echo_cancellation_enabled`（默认 `true`）、`aec_filter_taps`、`aec_step_size`、`aec_max_delay_ms`、`aec_erle_db`；补充合成回声 ERLE、延迟阶跃跟踪、播放中唤醒正负例、自回声隔离、旁路直通、配置回退与发声路径参考信号覆盖测试。
+    - `input_manager._condition_echo` 在 AEC 启用且已锁定时使用自适应残余，把残余信号继续送入播放/播报期的 KWS 打断路径（正常音量“白猫”可触发 barge-in），纯回声残余由能量门禁丢弃以防误唤醒；无播放参考时直通，配置关闭或 AEC 预热未锁定时回退旧门禁；每块按当前块置信门控，低置信或参考过期（超过延迟+尾音窗口/不再 append）时旁路并释放锁定，避免播放停止后旧增益反向注入用户语音；
+    - `AudioConfig` 新增 `echo_cancellation_enabled`（默认 `true`）、`aec_filter_taps`、`aec_step_size`、`aec_max_delay_ms`、`aec_erle_db`；补充合成回声 ERLE、延迟阶跃跟踪、播放中唤醒正负例（含打断后续说）、自回声隔离、旁路直通与参考过期、配置回退与发声路径参考信号覆盖测试。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
