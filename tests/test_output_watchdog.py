@@ -60,7 +60,8 @@ class _FakeOutputStream:
         self.sd = sd
         self.kwargs = kwargs
         self.active = False
-        self.frames_written = 0
+        if not sd.omit_frames_written:
+            self.frames_written = 0
         self.write_calls = 0
         self.device = kwargs.get("device")
 
@@ -79,7 +80,11 @@ class _FakeOutputStream:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.active = False
 
-    def write(self, data: Any) -> int | None:
+    def _record_frames(self, data: Any) -> None:
+        if hasattr(self, "frames_written"):
+            self.frames_written += int(np.asarray(data).shape[0])
+
+    def write(self, data: Any) -> bool | int | None:
         self.write_calls += 1
         behavior = self.sd.stream_behavior
         if behavior == "write_error":
@@ -91,8 +96,11 @@ class _FakeOutputStream:
         if behavior == "inactive_frames":
             self.active = False
             return None
-        self.frames_written += int(np.asarray(data).shape[0])
-        return None
+        self._record_frames(data)
+        if behavior == "underflow":
+            return True
+        # Real python-sounddevice Stream.write() returns the underflowed flag: False = success.
+        return False
 
 
 class _FakeSoundDevice:
@@ -103,11 +111,13 @@ class _FakeSoundDevice:
         default_out: int | None = 0,
         default_in: int | None = -1,
         stream_behavior: str = "ok",
+        omit_frames_written: bool = False,
     ) -> None:
         self.devices = devices
         self.default = SimpleNamespace(device=(default_in, default_out))
         self.hostapis = [{"name": "Core Audio"}, {"name": "Windows WASAPI"}]
         self.stream_behavior = stream_behavior
+        self.omit_frames_written = omit_frames_written
         self.opened_streams: list[_FakeOutputStream] = []
         self.PortAudioError = _FakePortAudioError
 
@@ -790,3 +800,125 @@ def test_devices_api_does_not_mark_wrong_endpoint_when_index_is_reused(
         devices = client.get("/api/audio/devices").json()
         assert devices["current_output_available"] is False
         assert all(d["is_current"] is False for d in devices["outputs"])
+
+
+def test_probe_treats_sounddevice_write_false_as_success():
+    events, on_event = _collect_events()
+    fake = _FakeSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)")], default_out=0, stream_behavior="ok"
+    )
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(
+        cfg,
+        sink=NullAudioSink(),
+        on_event=on_event,
+        sounddevice_module=fake,
+        auto_probe=True,
+    )
+    assert fake.opened_streams
+    assert all(s.write_calls >= 2 for s in fake.opened_streams)
+    assert player.snapshot.output_status == "ok"
+    assert player.snapshot.output_available is True
+    assert player.snapshot.output_probed is True
+    assert player.snapshot.output_error == ""
+    assert player._output_failure_latched is False
+    assert [d for evt, d in events if evt == "system_error"] == []
+
+    result = player.probe_output_device()
+    assert result["ok"] is True
+    assert result["status"] == "ok"
+    assert result["frames_written"] > 0
+    assert result["device"] == "扬声器 (JBL Pulse 3)"
+    assert result["reason"] == "" and result["error"] == ""
+
+
+def test_probe_underflow_true_is_not_failure_and_zero_int_still_fails():
+    fake = _FakeSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)")], default_out=0, stream_behavior="underflow"
+    )
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(
+        cfg,
+        sink=NullAudioSink(),
+        sounddevice_module=fake,
+        auto_probe=False,
+    )
+    underflow_result = player.probe_output_device()
+    assert underflow_result["ok"] is True
+    assert underflow_result["status"] == "ok"
+    assert underflow_result["frames_written"] > 0
+    assert "未消费任何音频帧" not in underflow_result["reason"]
+    assert player.snapshot.output_status == "ok"
+    assert player.snapshot.output_available is True
+
+    # A literal integer 0 return still means zero frames consumed and must be reported unavailable.
+    fake.stream_behavior = "zero_frames"
+    zero_result = player.probe_output_device()
+    assert zero_result["ok"] is False
+    assert zero_result["status"] == "unavailable"
+    assert "输出设备不可达" in zero_result["reason"]
+    assert "音频帧" in zero_result["reason"]
+    assert "未消费任何音频帧" in zero_result["reason"]
+    assert player.snapshot.output_status == "unavailable"
+    assert player.snapshot.output_available is False
+
+
+def test_probe_write_exception_reports_chinese_reason_and_missing_frames_written_succeeds():
+    fake = _FakeSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)")], default_out=0, stream_behavior="write_error"
+    )
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(
+        cfg,
+        sink=NullAudioSink(),
+        sounddevice_module=fake,
+        auto_probe=False,
+    )
+    failed = player.probe_output_device()
+    assert failed["ok"] is False
+    assert failed["status"] == "unavailable"
+    assert "输出设备不可达" in failed["reason"]
+    assert "JBL Pulse 3" in failed["reason"]
+    assert "OutputStream" in failed["reason"] or "Invalid device" in failed["reason"]
+
+    # macOS/CoreAudio OutputStream has no frames_written attribute; success must not depend on it.
+    driftless = _FakeSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)")],
+        default_out=0,
+        stream_behavior="ok",
+        omit_frames_written=True,
+    )
+    player2 = AudioPlayer(
+        cfg,
+        sink=NullAudioSink(),
+        sounddevice_module=driftless,
+        auto_probe=False,
+    )
+    ok_result = player2.probe_output_device()
+    assert ok_result["ok"] is True
+    assert ok_result["status"] == "ok"
+    assert ok_result["frames_written"] > 0
+    assert player2.snapshot.output_status == "ok"
+
+
+def test_sounddevice_sink_playback_accepts_bool_false_write_result():
+    fake = _FakeSoundDevice([_device(0, "扬声器 (JBL Pulse 3)")], default_out=0)
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(cfg, sounddevice_module=fake, auto_probe=True)
+    assert player.snapshot.output_status == "ok"
+    played = asyncio.run(
+        player.play_tts_pcm(
+            np.full(4000, 0.1, dtype=np.float32),
+            16000,
+            lead_in_ms=0,
+            tail_ms=0,
+        )
+    )
+    assert played > 0.0
+    assert player.snapshot.output_status == "ok"
+    assert player.snapshot.output_available is True
+    assert player._output_failure_latched is False
