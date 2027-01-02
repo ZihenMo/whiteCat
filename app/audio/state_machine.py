@@ -7,17 +7,19 @@ import inspect
 import logging
 import random
 import re
+import secrets
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import numpy as np
 
-from app.ai.agent_tools import fetch_weather, web_search
+from app.ai.agent_tools import fetch_weather, run_opencode_task, web_search
 from app.ai.asr import SenseVoiceASR, save_pcm_to_wav
 from app.ai.fast_router import (
     IMMEDIATE_CONTROL_KINDS,
@@ -50,6 +52,7 @@ from app.audio.work_queue import (
     PRIORITY_CONTROL,
     PRIORITY_DIALOGUE,
     PRIORITY_NOTIFICATION,
+    BackgroundTaskRecord,
     PriorityTurnGate,
     WorkingMemory,
 )
@@ -79,6 +82,20 @@ _TODDLER_CLARIFY_WINDOW_SEC = 20.0
 _TODDLER_CLARIFY_RE = re.compile(
     r"(?:你在说什么|你说的是什么|你说什么|什么意思|没听清|没听懂|想说什么|要说什么|再说一遍|再说一次|是哪个|哪一个|哪个呀)"
 )
+_OPENCODE_CONFIRM_RE = re.compile(
+    r"^(?:对|对的|对对|是的|是|好|好的|好吧|嗯|嗯嗯|可以|行|改吧|改一下|修吧|开始吧|确认|确认吧|执行吧|提交吧|动手吧)"
+    r"(?:呀|吧|啊|了)?$"
+)
+_OPENCODE_CANCEL_RE = re.compile(
+    r"^(?:算了|不用了|不要了|不改了|不修了|取消|取消吧|先不弄了|不用改了|别改了)(?:呀|吧|啊|了)?$"
+)
+_OPENCODE_RESTART_RE = re.compile(
+    r"^(?:请|麻烦)?(?:帮我|给我)?(?:重新)?(?:启动|重启)(?:一下)?(?:白猫|白猫程序|白猫服务)(?:吧|呀|啊|了)?$"
+)
+
+
+def _local_timestamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _transcripts_similar(a: str, b: str) -> bool:
@@ -218,6 +235,10 @@ class InteractionStateMachine:
         self._recent_tts: deque[dict[str, Any]] = deque(maxlen=6)
         self.animal_game = AnimalGameSession()
         self._animal_game_task: asyncio.Task[None] | None = None
+        # Injected for tests; production runs the real local CLI runner.
+        self.opencode_runner = run_opencode_task
+        self.restart_callback: Callable[[], Any] | None = None
+        self._opencode_active_task_id: int | None = None
 
         # Manual toddler recording state
         self._recording_chunks: list[np.ndarray] = []
@@ -1376,19 +1397,27 @@ class InteractionStateMachine:
                 "route": "dropped",
                 "conversation_continue": True,
             }
-        fast = route_fast_path(
-            transcript,
-            tracks,
-            role_name=self.config.companion.role_name,
-            is_recording=(self.state == "RECORDING_CLIP"),
-            animal_game_active=self.animal_game.active,
-            match_animal_fn=self.sfx.match_animal,
-            speaker_kind=speaker.kind,
-            has_pending_action=bool(self.memory.get_pending_action()),
-            has_suspended_media=bool(
-                self.memory.get_suspended_media() or self._player_suspended_media()
-            ),
-        )
+        await self._expire_opencode_pending_action()
+        opencode_action = self._match_opencode_control_action(transcript)
+        fast: FastAction | None = None
+        if opencode_action is not None and opencode_action.kind == "restart_baimao":
+            fast = opencode_action
+        if fast is None:
+            fast = route_fast_path(
+                transcript,
+                tracks,
+                role_name=self.config.companion.role_name,
+                is_recording=(self.state == "RECORDING_CLIP"),
+                animal_game_active=self.animal_game.active,
+                match_animal_fn=self.sfx.match_animal,
+                speaker_kind=speaker.kind,
+                has_pending_action=bool(self.memory.get_pending_action()),
+                has_suspended_media=bool(
+                    self.memory.get_suspended_media() or self._player_suspended_media()
+                ),
+            )
+        if fast is None:
+            fast = opencode_action
         cleaned_norm = clean_text(transcript)
         if fast is None and _is_meaningless_transcript(cleaned_norm):
             await self._log_dropped(
@@ -1407,7 +1436,9 @@ class InteractionStateMachine:
                 "route": "dropped",
                 "conversation_continue": True,
             }
-        skip_dedupe = fast is not None and fast.kind in IMMEDIATE_CONTROL_KINDS
+        skip_dedupe = fast is not None and (
+            fast.kind in IMMEDIATE_CONTROL_KINDS or fast.kind == "restart_baimao"
+        )
         if not skip_dedupe:
             if speaker.source == "voiceprint":
                 dedupe_key = f"{source}:{speaker.identity_key}"
@@ -1614,7 +1645,11 @@ class InteractionStateMachine:
             self._active_turn_reply_text = ""
             try:
                 res = await self._execute_fast_action(
-                    fast, transcript, raw_pcm=raw_pcm, sample_rate=sample_rate
+                    fast,
+                    transcript,
+                    raw_pcm=raw_pcm,
+                    sample_rate=sample_rate,
+                    speaker=speaker,
                 )
             except asyncio.CancelledError:
                 reply_text = str(self._active_turn_reply_text or fast.params.get("reply") or "")
@@ -1825,6 +1860,21 @@ class InteractionStateMachine:
                         failed_tool.arguments,
                         failed_tool.result or {},
                     )
+        opencode_call = next(
+            (
+                c
+                for c in reversed(llm_resp.tool_calls)
+                if c.name == "delegate_to_opencode_task" and isinstance(c.result, dict)
+            ),
+            None,
+        )
+        if opencode_call is not None:
+            opencode_speech = str(opencode_call.result.get("speak_text") or "").strip()
+            if opencode_speech and (
+                opencode_call.result.get("ok") is False
+                or opencode_call.result.get("needs_confirmation")
+            ):
+                final_reply_text = opencode_speech
 
         drop_marker = is_drop_marker(final_reply_text)
         drop_reason = "llm_drop"
@@ -2018,6 +2068,7 @@ class InteractionStateMachine:
         *,
         raw_pcm: np.ndarray | None,
         sample_rate: int,
+        speaker: SpeakerProfile | None = None,
     ) -> dict[str, Any]:
         kind = action.kind
         params = action.params
@@ -2112,19 +2163,35 @@ class InteractionStateMachine:
             return {"route": "fast", "action": kind, "reply": reply}
 
         if kind == "confirm_pending_action":
-            return await self._confirm_pending_action()
+            return await self._confirm_pending_action(speaker=speaker)
 
         if kind == "cancel_pending_action":
+            pending = self.memory.get_pending_action()
             self.memory.clear_pending_action()
+            cancelled_opencode = False
+            if pending and pending.get("kind") == "opencode_task":
+                task_id = int(pending.get("task_id") or 0)
+                if task_id and self.repo is not None:
+                    await self.repo.update_opencode_task(
+                        task_id,
+                        status="cancelled",
+                        result_summary="用户取消",
+                        finished_at=_local_timestamp(),
+                    )
+                cancelled_opencode = True
             await self._emit("working_memory", self.memory.to_public_dict())
-            reply = "好的，先不放了。"
+            reply = "好的，已取消 opencode 任务。" if cancelled_opencode else "好的，先不放了。"
             await self.speak(reply)
             return {
                 "route": "fast",
                 "action": kind,
                 "reply": reply,
                 "cancelled": True,
+                "opencode": cancelled_opencode,
             }
+
+        if kind == "restart_baimao":
+            return await self._trigger_baimao_restart()
 
         if kind == "resume_suspended_media":
             return await self._resume_suspended_media_action()
@@ -2269,13 +2336,17 @@ class InteractionStateMachine:
             except Exception:
                 pass
 
-    async def _confirm_pending_action(self) -> dict[str, Any]:
+    async def _confirm_pending_action(
+        self, speaker: SpeakerProfile | None = None
+    ) -> dict[str, Any]:
         pending = self.memory.get_pending_action()
         self.memory.clear_pending_action()
         await self._emit("working_memory", self.memory.to_public_dict())
         if not pending:
             await self._set_state("IDLE")
             return {"route": "fast", "action": "confirm_pending_action", "ok": False}
+        if pending.get("kind") == "opencode_task":
+            return await self._confirm_opencode_task(pending, speaker=speaker)
         if pending.get("kind") == "play_track":
             track = pending.get("track") or {}
             if not track:
@@ -2296,6 +2367,594 @@ class InteractionStateMachine:
             }
         await self._set_state("IDLE")
         return {"route": "fast", "action": "confirm_pending_action", "ok": False}
+
+    # ------------------------------------------------------------------
+    # Guarded opencode voice bridge (admin gate + read-back confirmation)
+    # ------------------------------------------------------------------
+
+    def _opencode_bridge_cfg(self) -> Any:
+        companion = getattr(self.config, "companion", None)
+        return getattr(companion, "opencode_bridge", None)
+
+    @staticmethod
+    def _opencode_confirm_sentence(
+        repo_key: str, task: str, diagnosis_only: bool, no_commit: bool
+    ) -> str:
+        if diagnosis_only:
+            mode = "只诊断、不修改代码"
+        elif no_commit:
+            mode = "修改代码但不提交 git"
+        else:
+            mode = "修复代码并本地提交"
+        return f"我理解你要修的是：{task}（仓库：{repo_key}，模式：{mode}），对吗？"
+
+    def _check_opencode_admin(
+        self,
+        speaker: SpeakerProfile | None,
+        args: dict[str, Any],
+        transcript: str,
+    ) -> tuple[bool, str]:
+        cfg = self._opencode_bridge_cfg()
+        configured_pass = str(getattr(cfg, "passphrase", "") or "")
+        provided_pass = str(args.get("passphrase") or "").strip()
+        if configured_pass:
+            if provided_pass and secrets.compare_digest(
+                provided_pass.encode("utf-8"), configured_pass.encode("utf-8")
+            ):
+                return True, "passphrase"
+            if not provided_pass and transcript:
+                if configured_pass in transcript and (
+                    "口令" in transcript or "暗号" in transcript
+                ):
+                    return True, "passphrase"
+        if speaker is None:
+            return False, "no_speaker"
+        role_cat = normalize_speaker_role(speaker.role) or normalize_speaker_role(speaker.kind)
+        if speaker.is_toddler or role_cat == "child":
+            return False, "child_speaker"
+        admin_ids: set[int] = set()
+        for raw_id in getattr(cfg, "admin_speaker_ids", []) or []:
+            try:
+                admin_ids.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+        if admin_ids:
+            if speaker.speaker_id is not None and int(speaker.speaker_id) in admin_ids:
+                return True, "admin_speaker_id"
+            return False, "not_admin_speaker"
+        allowed_roles: set[str] = set()
+        for raw_role in getattr(cfg, "admin_roles", []) or []:
+            mapped = normalize_speaker_role(str(raw_role))
+            if mapped:
+                allowed_roles.add(mapped)
+        if role_cat and role_cat in allowed_roles:
+            return True, f"admin_role:{role_cat}"
+        return False, "not_admin_role"
+
+    async def _opencode_is_busy(self) -> bool:
+        if self._opencode_active_task_id is not None:
+            return True
+        if self.repo is None:
+            return False
+        try:
+            active = await self.repo.get_active_opencode_task()
+        except Exception:
+            active = None
+        return active is not None
+
+    def _match_opencode_control_action(self, transcript: str) -> FastAction | None:
+        cleaned = clean_text(transcript)
+        if not cleaned:
+            return None
+        pending = self.memory.get_pending_action()
+        if pending and pending.get("kind") == "opencode_task":
+            if _OPENCODE_CANCEL_RE.match(cleaned):
+                return FastAction(kind="cancel_pending_action")
+            if _OPENCODE_CONFIRM_RE.match(cleaned):
+                return FastAction(kind="confirm_pending_action")
+        if _OPENCODE_RESTART_RE.match(cleaned):
+            return FastAction(kind="restart_baimao")
+        return None
+
+    async def _expire_opencode_pending_action(self) -> bool:
+        cfg = self._opencode_bridge_cfg()
+        timeout_sec = float(getattr(cfg, "confirm_timeout_sec", 60.0))
+        expired = False
+        pending = self.memory.get_pending_action()
+        if pending and pending.get("kind") == "opencode_task":
+            created = float(pending.get("created_monotonic") or 0.0)
+            if created <= 0.0 or time.monotonic() - created > timeout_sec:
+                self.memory.clear_pending_action()
+                task_id = int(pending.get("task_id") or 0)
+                if task_id and self.repo is not None:
+                    await self.repo.update_opencode_task(
+                        task_id,
+                        status="cancelled",
+                        result_summary="确认超时，已自动取消",
+                        finished_at=_local_timestamp(),
+                    )
+                expired = True
+                await self._emit("working_memory", self.memory.to_public_dict())
+        if self.repo is not None:
+            try:
+                rows = await self.repo.list_opencode_tasks(
+                    limit=20, status="pending_confirmation"
+                )
+            except Exception:
+                rows = []
+            for row in rows:
+                created_at = str(row.get("created_at") or "").strip()
+                if not created_at:
+                    continue
+                try:
+                    created_dt = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                if (datetime.now() - created_dt).total_seconds() > timeout_sec:
+                    await self.repo.update_opencode_task(
+                        int(row["id"]),
+                        status="cancelled",
+                        result_summary="确认超时，已自动取消",
+                        finished_at=_local_timestamp(),
+                    )
+                    expired = True
+        return expired
+
+    async def _handle_delegate_opencode_task(
+        self,
+        args: dict[str, Any],
+        speaker: SpeakerProfile | None,
+        transcript: str,
+    ) -> dict[str, Any]:
+        cfg = self._opencode_bridge_cfg()
+        if cfg is None or not bool(getattr(cfg, "enabled", False)):
+            return {
+                "ok": False,
+                "error": "opencode_bridge_disabled",
+                "speak_text": "opencode 语音桥没有开启，暂时不能改代码。",
+            }
+        repo_key = str(args.get("repo") or "").strip()
+        repos = dict(getattr(cfg, "repos", {}) or {})
+        repo_path_raw = str(repos.get(repo_key) or "").strip() if repo_key else ""
+        if not repo_key or not repo_path_raw:
+            return {
+                "ok": False,
+                "error": "repo_not_allowed",
+                "repo": repo_key,
+                "speak_text": f"仓库“{repo_key or '未指定'}”不在允许列表里，不能执行。",
+            }
+        allowed, admin_reason = self._check_opencode_admin(speaker, args, transcript)
+        if not allowed:
+            logger.info(
+                "[OPENCODE] rejected non-admin request reason=%s speaker_id=%s role=%s",
+                admin_reason,
+                getattr(speaker, "speaker_id", None),
+                getattr(speaker, "role", ""),
+            )
+            return {
+                "ok": False,
+                "error": "not_admin",
+                "reason": admin_reason,
+                "speak_text": "只有管理员经过确认后，才能让 opencode 修改代码。",
+            }
+        if await self._opencode_is_busy():
+            return {
+                "ok": False,
+                "error": "opencode_busy",
+                "speak_text": "opencode 正在执行上一个任务，请等它完成后再试。",
+            }
+        task = str(args.get("task") or args.get("description") or "").strip()
+        if not task:
+            return {
+                "ok": False,
+                "error": "empty_task",
+                "speak_text": "要修什么还没说清楚，请再说一次。",
+            }
+        task = task[:1000]
+        diagnosis_only = bool(args.get("diagnosis_only", False))
+        no_commit = bool(args.get("no_commit", False))
+
+        existing_pending = self.memory.get_pending_action()
+        if existing_pending and existing_pending.get("kind") == "opencode_task":
+            old_id = int(existing_pending.get("task_id") or 0)
+            if old_id and self.repo is not None:
+                await self.repo.update_opencode_task(
+                    old_id,
+                    status="cancelled",
+                    result_summary="被新的 opencode 请求覆盖",
+                    finished_at=_local_timestamp(),
+                )
+
+        repo_path = str(self.config.resolve_path(repo_path_raw))
+        confirm_text = self._opencode_confirm_sentence(
+            repo_key, task, diagnosis_only, no_commit
+        )
+        task_id = await self.repo.create_opencode_task(
+            requester_speaker_id=speaker.speaker_id if speaker else None,
+            requester_role=speaker.role if speaker else "",
+            requester_name=speaker.name if speaker else "",
+            requester_kind=speaker.kind if speaker else "",
+            transcript=transcript or "",
+            task=task,
+            confirmation_text=confirm_text,
+            repo_key=repo_key,
+            repo_path=repo_path,
+            diagnosis_only=diagnosis_only,
+            no_commit=no_commit,
+            status="pending_confirmation",
+        )
+        self.memory.set_pending_action(
+            {
+                "kind": "opencode_task",
+                "task_id": task_id,
+                "repo": repo_key,
+                "repo_path": repo_path,
+                "task": task,
+                "diagnosis_only": diagnosis_only,
+                "no_commit": no_commit,
+                "transcript": transcript,
+                "speaker_id": speaker.speaker_id if speaker else None,
+                "speaker_role": speaker.role if speaker else "",
+                "speaker_name": speaker.name if speaker else "",
+                "created_monotonic": time.monotonic(),
+            }
+        )
+        await self._emit("working_memory", self.memory.to_public_dict())
+        await self._emit(
+            "opencode_task_pending",
+            {
+                "task_id": task_id,
+                "repo": repo_key,
+                "task": task,
+                "diagnosis_only": diagnosis_only,
+                "no_commit": no_commit,
+                "confirmation_text": confirm_text,
+            },
+        )
+        return {
+            "ok": True,
+            "status": "pending_confirmation",
+            "needs_confirmation": True,
+            "task_id": task_id,
+            "repo": repo_key,
+            "task": task,
+            "diagnosis_only": diagnosis_only,
+            "no_commit": no_commit,
+            "confirmation_text": confirm_text,
+            "speak_text": confirm_text,
+        }
+
+    async def _confirm_opencode_task(
+        self,
+        pending: dict[str, Any],
+        *,
+        speaker: SpeakerProfile | None = None,
+    ) -> dict[str, Any]:
+        task_id = int(pending.get("task_id") or 0)
+        repo_key = str(pending.get("repo") or "")
+        task = str(pending.get("task") or "")
+
+        async def _reject(reason: str, reply: str, error: str) -> dict[str, Any]:
+            if task_id and self.repo is not None:
+                await self.repo.update_opencode_task(
+                    task_id,
+                    status="cancelled",
+                    result_summary=reason,
+                    finished_at=_local_timestamp(),
+                )
+            await self.speak(reply)
+            return {
+                "route": "fast",
+                "action": "confirm_pending_action",
+                "ok": False,
+                "task_id": task_id,
+                "error": error,
+                "reply": reply,
+            }
+
+        if speaker is not None:
+            role_cat = normalize_speaker_role(speaker.role) or normalize_speaker_role(
+                speaker.kind
+            )
+            if speaker.is_toddler or role_cat == "child":
+                return await _reject(
+                    "儿童确认被拒绝",
+                    "opencode 任务只能由家里的大人确认。",
+                    "child_confirm_rejected",
+                )
+
+        cfg = self._opencode_bridge_cfg()
+        if cfg is None or not bool(getattr(cfg, "enabled", False)):
+            return await _reject(
+                "opencode 语音桥已关闭",
+                "opencode 语音桥没有开启，任务已取消。",
+                "opencode_bridge_disabled",
+            )
+        repos = dict(getattr(cfg, "repos", {}) or {})
+        repo_path_raw = str(repos.get(repo_key) or "").strip() if repo_key else ""
+        if not repo_key or not repo_path_raw:
+            return await _reject(
+                f"仓库 {repo_key} 已不在允许列表",
+                f"仓库“{repo_key}”不在允许列表里，任务已取消。",
+                "repo_not_allowed",
+            )
+        if await self._opencode_is_busy():
+            return await _reject(
+                "已有任务在运行，确认被拒绝",
+                "opencode 正在执行上一个任务，请等它完成后再试。",
+                "opencode_busy",
+            )
+        repo_path = str(pending.get("repo_path") or self.config.resolve_path(repo_path_raw))
+        if self.repo is not None:
+            await self.repo.update_opencode_task(
+                task_id,
+                status="running",
+                repo_path=repo_path,
+                confirmed_at=_local_timestamp(),
+            )
+        self._opencode_active_task_id = task_id
+        task_key = f"opencode:{task_id}"
+        run_pending = dict(pending)
+        run_pending["repo_path"] = repo_path
+        handle = asyncio.create_task(
+            self._run_opencode_task_bg(task_id, run_pending),
+            name=f"baimao-opencode-{task_id}",
+        )
+        self._background_tasks[task_key] = handle
+        handle.add_done_callback(lambda _t, key=task_key: self._background_tasks.pop(key, None))
+        self.memory.background_tasks[task_key] = BackgroundTaskRecord(
+            id=task_key,
+            label=f"opencode：{task[:24]}",
+            status="running",
+        )
+        await self._emit("working_memory", self.memory.to_public_dict())
+        await self._emit(
+            "opencode_task_started",
+            {"task_id": task_id, "repo": repo_key, "task": task},
+        )
+        reply = "好的，已交给 opencode 处理，完成后我会告诉你。"
+        await self.speak(reply)
+        return {
+            "route": "fast",
+            "action": "confirm_pending_action",
+            "ok": True,
+            "task_id": task_id,
+            "status": "running",
+            "reply": reply,
+        }
+
+    @staticmethod
+    def _format_opencode_completion_speech(
+        *,
+        status: str,
+        summary: str,
+        repo_key: str,
+        task: str,
+        changed_files: list[str],
+        tests_passed: bool | None,
+    ) -> str:
+        if status == "succeeded":
+            detail = summary or "任务已完成"
+            if tests_passed is True and "测试通过" not in detail:
+                detail += "，测试通过"
+            elif tests_passed is False and "测试未通过" not in detail:
+                detail += "，测试未通过"
+            return f"opencode 任务完成了：{detail}。需要重启白猫的话，请明确说“重启白猫”。"
+        if status == "timeout":
+            return f"opencode 任务超时了：{summary or '执行超时'}。"
+        return f"opencode 任务失败：{summary or task or repo_key}。"
+
+    async def _run_opencode_task_bg(self, task_id: int, pending: dict[str, Any]) -> None:
+        cfg = self._opencode_bridge_cfg()
+        repo_key = str(pending.get("repo") or "")
+        repo_path = str(pending.get("repo_path") or "")
+        task = str(pending.get("task") or "")
+        diagnosis_only = bool(pending.get("diagnosis_only", False))
+        no_commit = bool(pending.get("no_commit", False))
+        log_path = self.config.data_path / "logs" / f"opencode_task_{task_id}.log"
+        try:
+            raw_result = await self.opencode_runner(
+                repo_path=repo_path,
+                task=task,
+                repo_key=repo_key,
+                diagnosis_only=diagnosis_only,
+                no_commit=no_commit,
+                command=str(getattr(cfg, "command", "opencode") or "opencode"),
+                timeout_sec=float(getattr(cfg, "timeout_sec", 300.0)),
+                log_path=str(log_path),
+                worktree_root=str(self.config.data_path / "opencode_worktrees"),
+                branch_prefix=str(
+                    getattr(cfg, "branch_prefix", "baimao/opencode") or "baimao/opencode"
+                ),
+            )
+            result = (
+                raw_result
+                if isinstance(raw_result, dict)
+                else {
+                    "ok": False,
+                    "status": "failed",
+                    "summary": "opencode 返回了无法解析的结果",
+                }
+            )
+        except asyncio.CancelledError:
+            if task_id and self.repo is not None:
+                try:
+                    await self.repo.update_opencode_task(
+                        task_id,
+                        status="cancelled",
+                        result_summary="任务被中断",
+                        finished_at=_local_timestamp(),
+                    )
+                except Exception:
+                    pass
+            self._opencode_active_task_id = None
+            raise
+        except Exception as exc:
+            logger.warning("opencode task runner failed: %s", exc)
+            result = {
+                "ok": False,
+                "status": "failed",
+                "summary": f"opencode 任务执行异常：{exc}",
+                "error": type(exc).__name__,
+                "changed_files": [],
+                "tests_passed": None,
+                "log_path": str(log_path),
+            }
+
+        status = str(result.get("status") or ("succeeded" if result.get("ok") else "failed"))
+        if status not in ("succeeded", "failed", "timeout"):
+            status = "succeeded" if result.get("ok") else "failed"
+        summary = str(result.get("summary") or "").strip()
+        if not summary:
+            summary = "任务已完成" if status == "succeeded" else "opencode 任务失败"
+        error = str(result.get("error") or "")
+        changed_files = [str(f) for f in (result.get("changed_files") or [])]
+        tests_passed = result.get("tests_passed")
+        if tests_passed is not None:
+            tests_passed = bool(tests_passed)
+        log_path_str = str(result.get("log_path") or log_path)
+        finished_at = _local_timestamp()
+        if task_id and self.repo is not None:
+            try:
+                await self.repo.update_opencode_task(
+                    task_id,
+                    status=status,
+                    result_summary=summary,
+                    error=error,
+                    changed_files=changed_files,
+                    tests_passed=tests_passed,
+                    log_path=log_path_str,
+                    finished_at=finished_at,
+                )
+            except Exception:
+                logger.exception("Failed to persist opencode task result")
+        task_key = f"opencode:{task_id}"
+        self.memory.background_tasks[task_key] = BackgroundTaskRecord(
+            id=task_key,
+            label=f"opencode：{task[:24]}",
+            status="done" if status == "succeeded" else "failed",
+            result={"status": status, "summary": summary},
+            error=error,
+        )
+        notify_text = self._format_opencode_completion_speech(
+            status=status,
+            summary=summary,
+            repo_key=repo_key,
+            task=task,
+            changed_files=changed_files,
+            tests_passed=tests_passed,
+        )
+        self.memory.add_notification(
+            {
+                "type": "opencode_task",
+                "task_id": task_id,
+                "status": status,
+                "summary": summary,
+                "ok": status == "succeeded",
+                "speak_text": notify_text,
+                "at": time.time(),
+            }
+        )
+        await self._emit(
+            "opencode_task_finished",
+            {
+                "task_id": task_id,
+                "ok": status == "succeeded",
+                "status": status,
+                "repo": repo_key,
+                "task": task,
+                "summary": summary,
+                "changed_files": changed_files,
+                "tests_passed": tests_passed,
+                "log_path": log_path_str,
+                "speak_text": notify_text,
+            },
+        )
+        self._schedule_notification_speech(notify_text)
+        self._opencode_active_task_id = None
+        await self._emit("working_memory", self.memory.to_public_dict())
+
+    def _find_restart_script(self) -> Path | None:
+        root = getattr(self.config, "project_root", None)
+        if root is None:
+            return None
+        candidates = [
+            Path(root) / "scripts" / "restart.sh",
+            Path(root) / "restart.sh",
+            Path(root) / "scripts" / "restart.bat",
+            Path(root) / "restart.bat",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+
+    async def _trigger_baimao_restart(self) -> dict[str, Any]:
+        await self._emit("restart_requested", {"source": "voice_explicit"})
+        invoked = False
+        error = ""
+        callback = self.restart_callback
+        if callable(callback):
+            try:
+                outcome = callback()
+                if inspect.isawaitable(outcome):
+                    await outcome
+                invoked = True
+            except Exception as exc:
+                error = str(exc)
+                logger.warning("Restart callback failed: %s", exc)
+        else:
+            script = self._find_restart_script()
+            if script is not None:
+                try:
+                    argv = (
+                        ("bash", str(script))
+                        if script.suffix.lower() == ".sh"
+                        else (str(script),)
+                    )
+                    await asyncio.create_subprocess_exec(
+                        *argv,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    invoked = True
+                except Exception as exc:
+                    error = str(exc)
+                    logger.warning("Failed to launch restart script: %s", exc)
+            else:
+                error = "restart_script_not_found"
+        if invoked:
+            reply = "好的，正在重启白猫，请稍等。"
+        else:
+            reply = "没找到可用的重启流程，无法重启白猫。"
+            await self._emit(
+                "system_error", {"code": "restart_unavailable", "message": reply}
+            )
+        await self.speak(reply)
+        return {
+            "route": "fast",
+            "action": "restart_baimao",
+            "ok": invoked,
+            "reply": reply,
+            "error": error,
+        }
+
+    async def wait_for_opencode_tasks(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            bg = [t for t in self._background_tasks.values() if not t.done()]
+            notif = [t for t in self._notification_tasks if not t.done()]
+            if bg or notif or self._opencode_active_task_id is not None:
+                pending = [*bg, *notif]
+                if pending:
+                    await asyncio.wait(
+                        pending, timeout=max(0.01, deadline - time.monotonic())
+                    )
+                else:
+                    await asyncio.sleep(0.01)
+                continue
+            return
 
     async def _resume_suspended_media_action(self) -> dict[str, Any]:
         media = self.memory.get_suspended_media()
@@ -2640,6 +3299,9 @@ class InteractionStateMachine:
 
         if name == "manage_track":
             return await self._handle_manage_track_tool(args, before_play=before_play)
+
+        if name == "delegate_to_opencode_task":
+            return await self._handle_delegate_opencode_task(args, speaker, transcript)
 
         if name == "create_reminder":
             return await self._handle_create_reminder_tool(args, speaker)

@@ -315,6 +315,36 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 - **验证**：`tests/test_output_watchdog.py` 覆盖配置设备缺失/HFP/虚拟驱动过滤与不静默 fallback、`/api/health` 与 `/api/audio/devices` 已列出 vs 可达字段、启动探针写失败（`-9986`）与零帧输出触发单次中文 `system_error` 且不进入播放状态、切换设备自检、播放中设备消失/停滞看门狗在阈值内中断与去重、恢复后重播、`/api/audio/test_output` 成功/不可达/非法输入校验、PortAudio 重初始化后陈旧句柄/陈旧设备列表恢复与锁存解除、索引复用不误标当前设备。
 - **已知平台限制**：真实 PortAudio `stream.write` 若卡死在底层 C 调用中，协作式 `stop_event` 无法强制其返回；停滞看门狗会在其返回后立即判定并复位状态。
 
+## opencode 语音桥（受控语音委派开发任务）
+
+- **配置**（`config.yaml` 的 `companion.opencode_bridge` 段，默认关闭；`enabled: false` 时工具直接拒绝并语音说明未开启）：
+
+```yaml
+companion:
+  opencode_bridge:
+    enabled: false                  # 默认关闭，确认安全边界后再开启
+    repos:                          # 仓库白名单：语音里的仓库 key -> 本机仓库路径
+      aibot: "/Users/you/Documents/Projects/AiBot"
+    command: "opencode"             # 本机 opencode CLI 路径或命令名
+    admin_speaker_ids: [1, 2]       # 可选声纹档案 ID 管理员白名单；配置后仅这些 ID 有效
+    admin_roles: ["adult", "adult_male", "adult_female", "elderly"]
+    passphrase: ""                  # 可选管理员口令（口述“口令 xxx”或工具参数 passphrase）
+    timeout_sec: 300                # 子进程执行超时（5~3600 秒），超时自动清理进程组
+    confirm_timeout_sec: 60         # 回读确认超时（5~600 秒），超时自动取消
+    max_concurrent: 1               # 并发固定为 1，第二个请求会被拒绝
+    branch_prefix: "baimao/opencode"
+```
+
+- **工具与触发边界**：新增 `delegate_to_opencode_task(repo, task, diagnosis_only?, no_commit?, passphrase?)`，仅在成年用户明确点名 opencode、要求白猫修复/重构自己的代码或明确说“报个 bug”时由 LLM 调用；普通问答、闲聊、点歌、讲故事、查天气绝不调用。系统提示词明确要求“未确认前不得声称已提交或已修好”，管理员/白名单/确认均由运行时强制拦截，模型无法绕过。
+- **安全边界（缺一不可）**：
+  1. **管理员门禁**：说话人声纹身份需命中 `admin_speaker_ids`（配置后仅这些 ID 有效）或 `admin_roles` 允许的成年/老人角色；孩子（`child`/`toddler`）与未知说话人一律拒绝，或提供匹配的 `passphrase`（口述口令/工具参数）；拒绝时不创建任务、不启动子进程，并语音给出中文原因。
+  2. **仓库白名单**：`repo` 必须是 `repos` 中配置的 key，未命中直接拒绝；执行前在 `data/opencode_worktrees/` 下创建独立 git 分支 worktree，不影响主分支，并在提示中禁止 `git push`/部署/重启服务。
+  3. **回读确认**：首次请求只生成 `pending_action(kind=opencode_task)` 与待确认记录，并语音回读“我理解你要修的是：……，对吗？”；只有明确确认（对/是的/改吧/好的）才真正提交，取消（算了/不用了）或确认超时自动取消且绝不执行；孩子确认会被拒绝。
+  4. **异步执行与并发=1**：确认后后台任务运行 `opencode run <受限提示>`，带显式超时与独立进程组清理（macOS `killpg` / Windows 进程组），日志写入 `data/logs/opencode_task_<id>.log`（对 token/password/sk-* 等凭据做脱敏）；同一时间最多一个任务，忙碌时拒绝新请求；`opencode` 不存在或 worktree 创建失败返回明确中文错误。
+  5. **完成通知与重启**：成功/失败/超时分别更新任务状态并语音播报摘要（修改文件列表、测试通过/未通过或中文错误），成功后询问是否需要重启；只有明确说“重启白猫”才触发重启流程（`restart_callback` 或 `scripts/restart.sh`/`restart.bat`），绝不自动重启；未找到重启脚本时显式报错。
+- **审计**：新增 `opencode_tasks` 表（旧库初始化自动迁移创建），记录时间、请求人 `speaker_id/role/name`、原始命令、确认文本、仓库 key/路径、模式（`diagnosis_only`/`no_commit`）、状态（`pending_confirmation/queued/running/succeeded/failed/timeout/cancelled`）、结果摘要、错误、变更文件、测试结果与日志路径；`dialogue_logs` 保留交互记录；`Repository` 提供创建/更新/查询/列表/活跃任务接口。
+- **验证**：`tests/test_opencode_bridge.py` 使用假 subprocess 与临时目录覆盖配置默认与 YAML 兼容、关闭拒绝不启动子进程、孩子/未知/口令/声纹管理员门禁、回读确认/取消/超时、成功/失败/超时异步通知与状态复位、并发=1、仓库白名单、DB 迁移与审计字段、仅显式“重启白猫”触发回调、worktree 隔离/超时杀进程/日志脱敏；`tests/test_agent_brain.py` 断言系统提示词与工具 schema 边界。
+
 ---
 
 ## 近期核心功能实现方案
@@ -404,6 +434,12 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - `AudioPlayer.probe_output_device()` 在启动与切换设备后打开真实输出流并写入极短静音帧校验活跃与帧消费，失败立即标记不可用并推送一次中文 `system_error`；`set_output_device()` 同步执行自检；
     - `_run_sink_exclusively` 增加无进度停滞看门狗，`SoundDeviceSink` 增加连续写入失败/流中断/零帧检测，触发后中断播放、复位状态并按消息去重推送一次 `system_error`，恢复重新探测/重选设备后可继续播放；`play_output_test()` 播放短双音并返回真实结果；
     - `/api/health` 与 `/api/audio/devices` 暴露当前输出可达性/原因及已列出标记；新增 `POST /api/audio/test_output`（可选 `device_name` / `duration_ms` 校验，合法 200、不可达结构化失败、非法输入 4xx）；`AudioConfig` 新增 `output_watchdog_enabled` / `output_watchdog_write_error_threshold` / `output_watchdog_stall_timeout_sec`。
+
+21. **opencode 语音桥：受控语音委派开发任务**（`app/config.py`、`app/ai/agent_tools.py`、`app/ai/llm.py`、`app/audio/state_machine.py`、`app/db/database.py`、`app/db/models.py`、`tests/test_opencode_bridge.py`、`tests/test_agent_brain.py`）
+    - `CompanionConfig.opencode_bridge` 默认关闭，包含仓库白名单、opencode 命令、管理员声纹 ID/角色与口令、执行/确认超时与 `max_concurrent=1`；
+    - `app/ai/agent_tools.py` 新增 `run_opencode_task`：独立 git worktree 分支执行 `opencode run`、显式超时并清理进程组、采集 `git status` 变更与测试通过标记、日志脱敏与中文摘要，命令不可用时明确返回“opencode 不可用”；
+    - 状态机新增 `delegate_to_opencode_task` 工具处理：关闭拒绝、管理员门禁（孩子/未知拒绝、声纹 ID/角色/口令命中）、仓库白名单校验、并发=1、回读确认 `pending_action` 与超时取消、确认后异步执行、完成通知语音汇报并询问是否重启白猫；仅明确“重启白猫”才调用重启回调/脚本；
+    - 新增 `opencode_tasks` 审计表与仓储 CRUD，记录请求人、原始命令、确认文本、仓库、状态、结果摘要、日志路径等。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)

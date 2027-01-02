@@ -18,6 +18,24 @@ class ServerConfig(BaseModel):
     ssl_keyfile: str = ""
 
 
+class OpenCodeBridgeConfig(BaseModel):
+    """Guarded voice -> local opencode CLI delegation settings (disabled by default)."""
+
+    enabled: bool = False
+    # Repository whitelist: key used by the voice tool -> local repository path.
+    repos: dict[str, str] = Field(default_factory=dict)
+    command: str = "opencode"
+    admin_speaker_ids: list[int] = Field(default_factory=list)
+    admin_roles: list[str] = Field(
+        default_factory=lambda: ["adult", "adult_male", "adult_female", "elderly"]
+    )
+    passphrase: str = ""
+    timeout_sec: float = Field(default=300.0, ge=5.0, le=3600.0)
+    confirm_timeout_sec: float = Field(default=60.0, ge=5.0, le=600.0)
+    max_concurrent: int = Field(default=1, ge=1, le=1)
+    branch_prefix: str = "baimao/opencode"
+
+
 class CompanionConfig(BaseModel):
     role_name: str = "白猫"
     wake_word: str = "白猫白猫"
@@ -38,6 +56,7 @@ class CompanionConfig(BaseModel):
     utterance_semantic_threshold: float = Field(default=0.50, ge=0.05, le=0.95)
     utterance_semantic_incomplete_wait_ms: int = Field(default=600, ge=100, le=5000)
     utterance_late_merge_sec: float = Field(default=4.0, ge=0.0, le=10.0)
+    opencode_bridge: OpenCodeBridgeConfig = Field(default_factory=OpenCodeBridgeConfig)
 
 
 class AudioConfig(BaseModel):

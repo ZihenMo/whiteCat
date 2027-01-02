@@ -151,6 +151,38 @@ CREATE TABLE IF NOT EXISTS reminder_events (
 
 CREATE INDEX IF NOT EXISTS idx_reminder_events_reminder_id ON reminder_events(reminder_id);
 CREATE INDEX IF NOT EXISTS idx_reminder_events_status ON reminder_events(status);
+
+CREATE TABLE IF NOT EXISTS opencode_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    requester_speaker_id INTEGER,
+    requester_role TEXT NOT NULL DEFAULT '',
+    requester_name TEXT NOT NULL DEFAULT '',
+    requester_kind TEXT NOT NULL DEFAULT '',
+    transcript TEXT NOT NULL DEFAULT '',
+    task TEXT NOT NULL DEFAULT '',
+    confirmation_text TEXT NOT NULL DEFAULT '',
+    repo_key TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    diagnosis_only INTEGER NOT NULL DEFAULT 0,
+    no_commit INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_confirmation'
+        CHECK(status IN (
+            'pending_confirmation', 'queued', 'running',
+            'succeeded', 'failed', 'timeout', 'cancelled'
+        )),
+    result_summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    tests_passed INTEGER NOT NULL DEFAULT -1,
+    log_path TEXT NOT NULL DEFAULT '',
+    confirmed_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_opencode_tasks_status ON opencode_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_opencode_tasks_created_at ON opencode_tasks(created_at);
 """
 
 _DIALOGUE_LOG_COLUMNS = {
