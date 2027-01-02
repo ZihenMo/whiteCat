@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from app.audio.player import list_audio_devices
 
@@ -19,6 +19,19 @@ class PlaybackControlRequest(BaseModel):
 
 class TextCommandRequest(BaseModel):
     text: str
+
+
+class TestOutputRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    device_name: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("device_name", "device", "name", "output_device"),
+    )
+    duration_ms: int = Field(
+        default=400,
+        validation_alias=AliasChoices("duration_ms", "duration", "ms"),
+    )
 
 
 @router.get("/playback/state")
@@ -114,8 +127,57 @@ async def run_text_command(body: TextCommandRequest, request: Request) -> dict[s
 async def get_audio_devices(request: Request) -> dict[str, Any]:
     rt = request.app.state.runtime
     devices = list_audio_devices()
+    output_status = rt.player.get_output_status()
+    current_index = output_status.get("device_index")
+    outputs: list[dict[str, Any]] = []
+    for item in devices.get("outputs", []):
+        entry = dict(item)
+        is_current = (
+            current_index is not None and int(item.get("index", -1)) == int(current_index)
+        )
+        entry["is_current"] = is_current
+        if is_current:
+            entry["reachable"] = bool(output_status["available"])
+            entry["error"] = output_status["error"]
+        outputs.append(entry)
     return {
         "current_output": rt.player.snapshot.output_device,
+        "current_output_status": output_status["status"],
+        "current_output_available": output_status["available"],
+        "current_output_listed": output_status["listed"],
+        "current_output_error": output_status["error"],
+        "current_output_probed": output_status["probed"],
+        "current_output_info": output_status,
         "current_local_mic": rt.input_manager.local_mic_name,
-        **devices,
+        "outputs": outputs,
+        "inputs": devices.get("inputs", []),
     }
+
+
+@router.post("/audio/test_output")
+async def test_audio_output(
+    request: Request,
+    body: TestOutputRequest | None = None,
+) -> dict[str, Any]:
+    """Play a very short recognizable prompt on the current (or specified) output and report the truth."""
+    rt = request.app.state.runtime
+    device_name: str | None = None
+    duration_ms = 400
+    if body is not None:
+        if body.device_name is not None:
+            cleaned = body.device_name.strip()
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="输出设备名称不能为空")
+            if len(cleaned) > 120:
+                raise HTTPException(status_code=400, detail="输出设备名称过长（最多 120 字）")
+            device_name = cleaned
+        try:
+            duration_ms = int(body.duration_ms)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="duration_ms 必须是整数") from exc
+        if duration_ms < 100 or duration_ms > 2000:
+            raise HTTPException(status_code=400, detail="duration_ms 需在 100–2000 毫秒之间")
+    result = await rt.player.play_output_test(device_name=device_name, duration_ms=duration_ms)
+    if not result.get("ok") and not result.get("message"):
+        result["message"] = str(result.get("reason") or "输出设备不可达")
+    return result

@@ -41,12 +41,19 @@ async def health(request: Request) -> dict[str, Any]:
         llm_detail = f"配置模型 {configured_model} 尚未加载"
     else:
         llm_detail = f"已加载 {len(models)} 个模型"
+    output_status = rt.player.get_output_status()
     return {
         "status": "ok",
         "version": __version__,
         "lan_ip": lan_ip,
         "interaction_state": rt.state_machine.state,
         "output_device": rt.player.snapshot.output_device,
+        "output_status": output_status["status"],
+        "output_available": output_status["available"],
+        "output_error": output_status["error"],
+        "output_device_listed": output_status["listed"],
+        "output_probed": output_status["probed"],
+        "audio_output": output_status,
         "volume": rt.player.volume,
         "max_volume_cap": rt.player.max_volume_cap,
         "working_memory": rt.state_machine.get_working_memory_state(),
