@@ -472,26 +472,27 @@ class SoundDeviceSink:
                             scaled[:ramp_len] *= ramp
 
                     np.clip(scaled, -1.0, 1.0, out=scaled)
-                    try:
-                        write_result = stream.write(scaled)
-                    except Exception as exc:
-                        if not _is_output_hardware_error(exc):
-                            raise
-                        write_errors += 1
-                        logger.warning(
-                            "Output write failed (%d/%d) on %s: %s",
-                            write_errors,
-                            write_error_threshold,
-                            device_label,
-                            exc,
-                        )
-                        if write_errors >= write_error_threshold:
-                            raise AudioOutputUnavailableError(
-                                _describe_hardware_error(exc, device_label),
-                                device=device_label,
-                            ) from exc
-                        time.sleep(0.01)
-                        continue
+                    while True:
+                        try:
+                            write_result = stream.write(scaled)
+                            break
+                        except Exception as exc:
+                            if not _is_output_hardware_error(exc):
+                                raise
+                            write_errors += 1
+                            logger.warning(
+                                "Output write failed (%d/%d) on %s: %s",
+                                write_errors,
+                                write_error_threshold,
+                                device_label,
+                                exc,
+                            )
+                            if write_errors >= write_error_threshold:
+                                raise AudioOutputUnavailableError(
+                                    _describe_hardware_error(exc, device_label),
+                                    device=device_label,
+                                ) from exc
+                            time.sleep(0.01)
                     write_errors = 0
                     if isinstance(write_result, int) and write_result == 0 and n_frames > 0:
                         raise AudioOutputUnavailableError(
@@ -786,10 +787,10 @@ class AudioPlayer:
     def _emit_output_error_once(self, message: str, *, code: str = "audio_output_error") -> None:
         if not message:
             return
+        self._output_failure_latched = True
         if message == self._last_emitted_output_error:
             return
         self._last_emitted_output_error = message
-        self._output_failure_latched = True
         logger.warning("[OUTPUT-WATCHDOG] %s", message)
         self._dispatch_event(
             "system_error",
@@ -849,45 +850,30 @@ class AudioPlayer:
             "reason": resolution.reason,
         }
 
-    def probe_output_device(
-        self,
-        device_name: str | None = None,
-        *,
-        reset_dedupe: bool = True,
-        emit_error: bool = True,
-    ) -> dict[str, Any]:
-        """Open the resolved output stream and render a very short silence frame to prove reachability."""
-        started = time.monotonic()
-        update_current = device_name is None
-        target_name = self._configured_output_name if update_current else str(device_name).strip()
-        resolution = resolve_output_device(target_name, sd_module=self._sd_module)
-        result: dict[str, Any] = {
-            "ok": False,
-            "status": "unavailable",
-            "device": resolution.name,
-            "device_index": resolution.index,
-            "reason": "",
-            "error": "",
-            "frames_written": 0,
-            "duration_ms": 0,
-        }
+    def _reinitialize_portaudio(self) -> bool:
+        """Reset PortAudio once to refresh stale handles/device lists after Bluetooth or hot-plug changes."""
+        try:
+            sd = self._sd_module if self._sd_module is not None else _load_sounddevice()
+            terminate = getattr(sd, "_terminate", None)
+            initialize = getattr(sd, "_initialize", None)
+            if not (callable(terminate) and callable(initialize)):
+                return False
+            logger.warning("Re-initializing PortAudio backend to refresh output device handles")
+            terminate()
+            initialize()
+            return True
+        except Exception as exc:
+            logger.warning("PortAudio re-init failed: %s", exc)
+            return False
 
+    def _probe_output_stream_once(self, resolution: OutputDeviceResolution) -> dict[str, Any]:
+        """Open one output stream and render a short silence frame to prove reachability."""
+        outcome: dict[str, Any] = {"ok": False, "reason": "", "frames_written": 0}
         if not resolution.available:
-            reason = resolution.reason or (
+            outcome["reason"] = resolution.reason or (
                 f"{_OUTPUT_UNAVAILABLE_PREFIX}{resolution.name} 当前未连接或已断开"
             )
-            result.update(reason=reason, error=reason, duration_ms=int((time.monotonic() - started) * 1000))
-            if update_current:
-                self._output_resolution = resolution
-                self._output_device_index = resolution.index
-                self._output_device_name = resolution.name
-                if emit_error:
-                    self._record_output_failure(reason)
-                else:
-                    self._apply_output_unavailable(reason)
-                    self._output_failure_latched = True
-                    self.snapshot.output_probed = True
-            return result
+            return outcome
 
         frames_written = 0
         stream: Any | None = None
@@ -926,29 +912,13 @@ class AudioPlayer:
                 raise _ZeroFramesProbeError("未能输出任何音频帧")
         except Exception as exc:
             if isinstance(exc, _ZeroFramesProbeError):
-                reason = (
+                outcome["reason"] = (
                     f"{_OUTPUT_UNAVAILABLE_PREFIX}{resolution.name} 未能输出任何音频帧"
                     f"（{exc}，可能已断开或落到虚拟/独占端点）"
                 )
             else:
-                reason = _describe_hardware_error(exc, resolution.name)
-            result.update(
-                status="unavailable",
-                reason=reason,
-                error=reason,
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
-            if update_current:
-                self._output_resolution = resolution
-                self._output_device_index = resolution.index
-                self._output_device_name = resolution.name
-                if emit_error:
-                    self._record_output_failure(reason)
-                else:
-                    self._apply_output_unavailable(reason)
-                    self._output_failure_latched = True
-                    self.snapshot.output_probed = True
-            return result
+                outcome["reason"] = _describe_hardware_error(exc, resolution.name)
+            return outcome
         finally:
             if stream is not None:
                 try:
@@ -964,6 +934,64 @@ class AudioPlayer:
                 except Exception:
                     pass
 
+        outcome["ok"] = True
+        outcome["frames_written"] = frames_written
+        return outcome
+
+    def probe_output_device(
+        self,
+        device_name: str | None = None,
+        *,
+        reset_dedupe: bool = True,
+        emit_error: bool = True,
+    ) -> dict[str, Any]:
+        """Open the resolved output stream and render a very short silence frame to prove reachability.
+
+        Bluetooth sleep/reconnect and WASAPI hot-plug can leave PortAudio with stale handles or a
+        stale device list (-9986 / !obj). On failure, reset PortAudio once and retry the same
+        configured endpoint; only fall back to reporting unavailable when the retry also fails.
+        """
+        started = time.monotonic()
+        update_current = device_name is None
+        target_name = self._configured_output_name if update_current else str(device_name).strip()
+        resolution = resolve_output_device(target_name, sd_module=self._sd_module)
+        outcome = self._probe_output_stream_once(resolution)
+        if not outcome["ok"] and self._reinitialize_portaudio():
+            resolution = resolve_output_device(target_name, sd_module=self._sd_module)
+            outcome = self._probe_output_stream_once(resolution)
+
+        result: dict[str, Any] = {
+            "ok": False,
+            "status": "unavailable",
+            "device": resolution.name,
+            "device_index": resolution.index,
+            "reason": "",
+            "error": "",
+            "frames_written": int(outcome.get("frames_written") or 0),
+            "duration_ms": 0,
+        }
+
+        if not outcome["ok"]:
+            reason = outcome["reason"] or (
+                f"{_OUTPUT_UNAVAILABLE_PREFIX}{resolution.name} 当前未连接或已断开"
+            )
+            result.update(
+                reason=reason,
+                error=reason,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+            if update_current:
+                self._output_resolution = resolution
+                self._output_device_index = resolution.index
+                self._output_device_name = resolution.name
+                if emit_error:
+                    self._record_output_failure(reason)
+                else:
+                    self._apply_output_unavailable(reason)
+                    self._output_failure_latched = True
+                    self.snapshot.output_probed = True
+            return result
+
         if update_current:
             if reset_dedupe:
                 self._mark_output_ok(resolution)
@@ -977,6 +1005,7 @@ class AudioPlayer:
                 self.snapshot.output_available = True
                 self.snapshot.output_probed = True
                 self._output_failure_latched = False
+                self._last_emitted_output_error = ""
         result.update(
             ok=True,
             status="ok",
@@ -984,7 +1013,7 @@ class AudioPlayer:
             device_index=resolution.index,
             reason="",
             error="",
-            frames_written=frames_written,
+            frames_written=int(outcome.get("frames_written") or 0),
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         return result
@@ -1238,20 +1267,17 @@ class AudioPlayer:
                     stop_event.set()
                     return
 
-        if watchdog_enabled and stall_timeout > 0:
-            watchdog_thread = threading.Thread(
-                target=_watchdog, name="audio-output-watchdog", daemon=True
-            )
-            watchdog_thread.start()
-
         with self._sink_lock:
             if stop_event.is_set():
-                stop_watch.set()
                 return 0.0
             if guard_output and not self._ensure_output_ready():
-                stop_watch.set()
                 return 0.0
             activity[0] = time.monotonic()
+            if watchdog_enabled and stall_timeout > 0:
+                watchdog_thread = threading.Thread(
+                    target=_watchdog, name="audio-output-watchdog", daemon=True
+                )
+                watchdog_thread.start()
             try:
                 played = self.sink.play_pcm_chunks(
                     _tap(),

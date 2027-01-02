@@ -123,14 +123,36 @@ async def run_text_command(body: TextCommandRequest, request: Request) -> dict[s
     return await rt.state_machine.handle_text_command(body.text)
 
 
+def _resolve_current_index(
+    outputs: list[dict[str, Any]], output_status: dict[str, Any]
+) -> int | None:
+    """Match the current endpoint by name so a stale cached index cannot mark a wrong device."""
+    current_name = str(output_status.get("device") or "").strip()
+    if not current_name:
+        device_index = output_status.get("device_index")
+        return int(device_index) if device_index is not None else None
+    name_indices = [
+        int(item.get("index", -1))
+        for item in outputs
+        if str(item.get("name", "")) == current_name
+    ]
+    if not name_indices:
+        return None
+    device_index = output_status.get("device_index")
+    if device_index is not None and int(device_index) in name_indices:
+        return int(device_index)
+    return name_indices[0]
+
+
 @router.get("/audio/devices")
 async def get_audio_devices(request: Request) -> dict[str, Any]:
     rt = request.app.state.runtime
     devices = list_audio_devices()
     output_status = rt.player.get_output_status()
-    current_index = output_status.get("device_index")
+    raw_outputs = list(devices.get("outputs", []))
+    current_index = _resolve_current_index(raw_outputs, output_status)
     outputs: list[dict[str, Any]] = []
-    for item in devices.get("outputs", []):
+    for item in raw_outputs:
         entry = dict(item)
         is_current = (
             current_index is not None and int(item.get("index", -1)) == int(current_index)

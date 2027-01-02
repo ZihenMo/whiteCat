@@ -649,3 +649,144 @@ def test_test_output_endpoint_success_unreachable_and_validation(
         assert client.post("/api/audio/test_output", json={"device_name": "   "}).status_code == 400
         assert client.post("/api/audio/test_output", json={"unknown": 1}).status_code == 422
         assert client.post("/api/audio/test_output", json=[]).status_code == 422
+
+
+class _ReconnectingSoundDevice(_FakeSoundDevice):
+    """Stale PortAudio handles after Bluetooth/WASAPI reconnect: broken until _initialize()."""
+
+    def __init__(
+        self,
+        devices: list[dict[str, Any]],
+        *,
+        default_out: int | None = 0,
+        stream_behavior: str = "ok",
+        healthy_devices: list[dict[str, Any]] | None = None,
+        healthy_behavior: str = "ok",
+    ) -> None:
+        super().__init__(devices, default_out=default_out, stream_behavior=stream_behavior)
+        self.terminate_calls = 0
+        self.initialize_calls = 0
+        self.reinit_recovers = False
+        self._healthy_devices = list(healthy_devices if healthy_devices is not None else devices)
+        self._healthy_behavior = healthy_behavior
+
+    def _terminate(self) -> None:
+        self.terminate_calls += 1
+
+    def _initialize(self) -> None:
+        self.initialize_calls += 1
+        if self.reinit_recovers:
+            self.devices = list(self._healthy_devices)
+            self.stream_behavior = self._healthy_behavior
+            self.reinit_recovers = False
+
+
+def test_probe_reinitializes_portaudio_once_and_recovers_playback():
+    events, on_event = _collect_events()
+    fake = _ReconnectingSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)")],
+        default_out=0,
+        stream_behavior="open_error",
+        healthy_behavior="ok",
+    )
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(cfg, on_event=on_event, sounddevice_module=fake, auto_probe=True)
+
+    # Startup probe failed, tried exactly one PortAudio reset, then reported once.
+    assert player.snapshot.output_status == "unavailable"
+    assert player.snapshot.output_available is False
+    assert player._output_failure_latched is True
+    assert fake.terminate_calls == 1
+    assert fake.initialize_calls == 1
+    assert len([d for evt, d in events if evt == "system_error"]) == 1
+
+    # Bluetooth reconnects but PortAudio still holds stale handles until re-initialized.
+    fake.reinit_recovers = True
+    played = asyncio.run(
+        player.play_tts_pcm(
+            np.full(4000, 0.1, dtype=np.float32),
+            16000,
+            lead_in_ms=0,
+            tail_ms=0,
+        )
+    )
+    assert played > 0.0
+    assert fake.terminate_calls == 2
+    assert fake.initialize_calls == 2
+    assert player.snapshot.output_status == "ok"
+    assert player.snapshot.output_available is True
+    assert player._output_failure_latched is False
+    assert len([d for evt, d in events if evt == "system_error"]) == 1
+
+    # A new failure with the same wording after recovery must notify again (dedupe was reset).
+    fake.stream_behavior = "open_error"
+    played_again = asyncio.run(
+        player.play_tts_pcm(
+            np.full(4000, 0.1, dtype=np.float32),
+            16000,
+            lead_in_ms=0,
+            tail_ms=0,
+        )
+    )
+    assert played_again == 0.0
+    assert player.snapshot.output_status == "unavailable"
+    assert player._output_failure_latched is True
+    assert len([d for evt, d in events if evt == "system_error"]) == 2
+
+
+def test_probe_reinitializes_portaudio_when_device_list_is_stale():
+    events, on_event = _collect_events()
+    fake = _ReconnectingSoundDevice(
+        [],
+        default_out=None,
+        stream_behavior="ok",
+        healthy_devices=[_device(0, "扬声器 (JBL Pulse 3)")],
+        healthy_behavior="ok",
+    )
+    cfg = AppConfig()
+    cfg.audio.output_device_name = "扬声器 (JBL Pulse 3)"
+    player = AudioPlayer(
+        cfg,
+        sink=NullAudioSink(),
+        on_event=on_event,
+        sounddevice_module=fake,
+        auto_probe=False,
+    )
+    assert player.snapshot.output_status == "unavailable"
+
+    # The speaker is back, but PortAudio still returns an empty device list until refreshed.
+    fake.reinit_recovers = True
+    result = player.probe_output_device()
+    assert result["ok"] is True
+    assert result["status"] == "ok"
+    assert result["frames_written"] > 0
+    assert result["device"] == "扬声器 (JBL Pulse 3)"
+    assert fake.initialize_calls == 1
+    assert fake.terminate_calls == 1
+    assert player.snapshot.output_status == "ok"
+    assert player.snapshot.output_available is True
+    assert player._output_failure_latched is False
+    assert [d for evt, d in events if evt == "system_error"] == []
+
+
+def test_devices_api_does_not_mark_wrong_endpoint_when_index_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fake = _FakeSoundDevice(
+        [_device(0, "扬声器 (JBL Pulse 3)"), _device(1, "MacBook Pro扬声器")],
+        default_out=0,
+    )
+    _install_sd(monkeypatch, fake)
+    client, app = _api_client(tmp_path, output_device_name="扬声器 (JBL Pulse 3)")
+    with client:
+        player = app.state.runtime.player
+        assert player._output_device_index == 0
+        # Bluetooth disconnect + re-enumeration reuses index 0 for a different endpoint.
+        fake.devices = [_device(0, "MacBook Pro扬声器")]
+        player._record_output_failure(
+            "输出设备不可达：扬声器 (JBL Pulse 3) 当前未连接或已断开"
+        )
+        devices = client.get("/api/audio/devices").json()
+        assert devices["current_output_available"] is False
+        assert all(d["is_current"] is False for d in devices["outputs"])
