@@ -346,7 +346,7 @@ async def test_dialogue_history_isolated_by_speaker_and_injected_in_order(tmp_pa
     assert resp.history_turns == 2
 
 
-def test_fast_router_answers_date_and_time_without_llm():
+def test_time_context_formatting_and_datetime_deferred_to_llm():
     fixed = datetime(2026, 12, 28, 23, 5)
     assert weekday_zh(fixed) == "星期一"
     assert format_date_reply(fixed) == "今天是2026年12月28日，星期一。"
@@ -358,48 +358,38 @@ def test_fast_router_answers_date_and_time_without_llm():
     assert "后天：2026年12月30日 星期三" in ref
     assert format_lunar_for_prompt(datetime(2026, 12, 29)) == "农历：丙午年（马年）冬月廿一"
 
-    act = route_fast_path("白猫，今天星期几？", [], now=fixed)
-    assert act is not None and act.kind == "datetime"
-    assert act.params["reply"] == "今天是2026年12月28日，星期一。"
-
-    act2 = route_fast_path("现在几点了呀", [], now=fixed)
-    assert act2 is not None and act2.kind == "datetime"
-    assert "晚上11点5分" in act2.params["reply"]
-
-    act3 = route_fast_path("明天几号", [], now=fixed)
-    assert act3 is not None and "2026年12月29日" in act3.params["reply"]
-    assert "星期二" in act3.params["reply"]
-
-    act4 = route_fast_path("今天是什么日期", [], now=fixed)
-    assert act4 is not None and "2026年12月28日" in act4.params["reply"]
-    act5 = route_fast_path("今年是哪一年", [], now=fixed)
-    assert act5 is not None and act5.params["reply"] == "今年是2026年。"
-    act6 = route_fast_path("今天农历几号", [], now=fixed)
-    assert act6 is not None and "冬月二十" in act6.params["reply"]
-    act7 = route_fast_path("今年是什么生肖", [], now=fixed)
-    assert act7 is not None and "马" in act7.params["reply"]
-
-    assert route_fast_path("今天天气怎么样", [], now=fixed) is None
-    assert route_fast_path("今天吃什么", [], now=fixed) is None
-    assert route_fast_path("现在时间不够", [], now=fixed) is None
+    # Date/time questions are now answered by the LLM using injected clock context, not fast path.
+    for phrase in (
+        "白猫，今天星期几？",
+        "现在几点了呀",
+        "明天几号",
+        "今天是什么日期",
+        "今年是哪一年",
+        "今天农历几号",
+        "今年是什么生肖",
+        "今天天气怎么样",
+        "今天吃什么",
+        "现在时间不够",
+    ):
+        assert route_fast_path(phrase, [], now=fixed) is None, phrase
 
 
 @pytest.mark.asyncio
-async def test_state_machine_datetime_fast_path_zero_llm_calls_and_logs_route(tmp_path):
-    class _SpyLLM:
+async def test_state_machine_datetime_question_goes_to_llm_and_logs_route(tmp_path):
+    class _ScriptedLLM:
         def __init__(self) -> None:
             self.calls: list[str] = []
 
         async def chat_with_tools(self, user_text: str, **kwargs) -> LLMResponse:
             self.calls.append(user_text)
-            raise AssertionError("LLM should not be called for date fast path")
+            return LLMResponse(reply_text="今天是2026年12月28日，星期一。", model_id="test-model")
 
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     cfg.ensure_directories()
     await init_database(cfg.db_path, seed_poems=False)
     repo = Repository(cfg.db_path)
-    spy = _SpyLLM()
+    spy = _ScriptedLLM()
     sm = InteractionStateMachine(
         config=cfg,
         repo=repo,
@@ -412,13 +402,12 @@ async def test_state_machine_datetime_fast_path_zero_llm_calls_and_logs_route(tm
     )
 
     res = await sm.handle_text_command("今天星期几")
-    assert res["route"] == "fast"
-    assert res["action"] == "datetime"
+    assert res["route"] == "llm"
     assert "星期" in res["reply"]
-    assert spy.calls == []
+    assert spy.calls == ["今天星期几"]
 
     logs = await repo.list_dialogues(limit=5)
-    assert logs[0]["route"] == "fast:datetime"
+    assert logs[0]["route"] == "llm"
     assert logs[0]["reply_text"] == res["reply"]
     assert logs[0]["speaker_kind"] == "unknown"
 

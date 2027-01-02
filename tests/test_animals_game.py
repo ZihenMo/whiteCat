@@ -42,24 +42,21 @@ def test_animal_matcher_handles_names_and_toddler_onomatopoeia(tmp_path: Path):
     assert sfx.match_animal("奶牛")["id"] == "cow"
 
 
-def test_fast_router_handles_animal_sfx_and_simple_game_commands(tmp_path: Path):
-    """Verifies start/stop game and direct animal SFX work locally without LLM."""
+def test_fast_router_hands_animal_sfx_and_game_commands_to_llm_tools(tmp_path: Path):
+    """Animal SFX and game start/stop are LLM tools now; the fast router defers with None."""
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     sfx = SfxLibrary(cfg)
 
-    assert route_fast_path("玩猜动物游戏", [], match_animal_fn=sfx.match_animal).kind == "start_animal_game"
-    assert route_fast_path("猜猜我是谁", [], match_animal_fn=sfx.match_animal).kind == "start_animal_game"
-
-    sfx_act = route_fast_path("学大象叫", [], match_animal_fn=sfx.match_animal)
-    assert sfx_act.kind == "play_animal_sfx"
-    assert sfx_act.params["animal"]["id"] == "elephant"
-
-    how_act = route_fast_path("小狗怎么叫", [], match_animal_fn=sfx.match_animal)
-    assert how_act.kind == "play_animal_sfx"
-    assert how_act.params["animal"]["id"] == "dog"
-
-    assert route_fast_path("不玩了", [], animal_game_active=True).kind == "animal_game_stop"
+    for phrase in (
+        "玩猜动物游戏",
+        "猜猜我是谁",
+        "学大象叫",
+        "小狗怎么叫",
+        "不玩了",
+    ):
+        assert route_fast_path(phrase, [], match_animal_fn=sfx.match_animal) is None, phrase
+    assert route_fast_path("不玩了", [], animal_game_active=True) is None
 
 
 class _SilentTTS:

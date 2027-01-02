@@ -8,6 +8,7 @@ import logging
 import random
 import re
 import secrets
+import shutil
 import threading
 import time
 from collections import deque
@@ -25,6 +26,7 @@ from app.ai.fast_router import (
     IMMEDIATE_CONTROL_KINDS,
     FastAction,
     action_priority,
+    is_playback_question_or_meta,
     route_fast_path,
 )
 from app.ai.llm import (
@@ -92,6 +94,27 @@ _OPENCODE_CANCEL_RE = re.compile(
 _OPENCODE_RESTART_RE = re.compile(
     r"^(?:请|麻烦)?(?:帮我|给我)?(?:重新)?(?:启动|重启)(?:一下)?(?:白猫|白猫程序|白猫服务)(?:吧|呀|啊|了)?$"
 )
+
+# Random closing-hint pool used when the LLM is unavailable or misses the short wait window.
+_POEM_CLOSING_FALLBACK_TEMPLATES: tuple[str, ...] = (
+    "《{title}》读完啦，想再听一遍可以跟白猫说哦。",
+    "《{title}》念完啦，{child}还想听哪一首呀？",
+    "《{title}》听完了，宝宝真认真，要不要再听一次？",
+    "好听的《{title}》结束啦，{child}想不想再来一遍？",
+    "《{title}》讲完啦，{child}有什么想说的吗？",
+)
+_POEM_CLOSING_WAIT_TIMEOUT_SEC = 0.8
+_POEM_CACHE_DIR_NAME = "tts_poems_v2"
+_LEGACY_POEM_CACHE_DIR_NAME = "tts_poems"
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
 
 
 def _local_timestamp() -> str:
@@ -708,12 +731,56 @@ class InteractionStateMachine:
             out.append(buf)
         return out or [combined]
 
+    def _poem_closing_fallback(self, title: str) -> str:
+        child = str(getattr(self.config.companion, "child_name", "") or "宝宝")
+        safe_title = (title or "").strip() or "这首诗"
+        template = random.choice(_POEM_CLOSING_FALLBACK_TEMPLATES)
+        return template.format(title=safe_title, child=child)
+
+    def _start_poem_closing_task(self, title: str, author: str) -> asyncio.Task[str] | None:
+        gen_fn = getattr(self.llm, "generate_poem_closing_hint", None)
+        if not callable(gen_fn):
+            return None
+        try:
+            task = asyncio.create_task(gen_fn(title, author))
+        except Exception:
+            return None
+        task.add_done_callback(_consume_task_exception)
+        return task
+
+    async def _resolve_poem_closing_text(
+        self,
+        task: asyncio.Task[str] | None,
+        title: str,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        hint = ""
+        if task is not None:
+            wait_timeout = (
+                _POEM_CLOSING_WAIT_TIMEOUT_SEC if timeout is None else float(timeout)
+            )
+            try:
+                hint = await asyncio.wait_for(task, timeout=max(0.0, wait_timeout))
+            except asyncio.TimeoutError:
+                if not task.done():
+                    task.cancel()
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                raise
+            except Exception:
+                hint = ""
+        clean_hint = str(hint or "").strip()
+        if clean_hint:
+            return clean_hint
+        return self._poem_closing_fallback(title)
+
     async def recite_track_via_tts(self, track: dict[str, Any]) -> float:
         """Recite a poem seamlessly: 0ms from disk cache, or pipelined couplet-by-couplet on new voice!
 
         Holds IS_SPEAKING across the entire sequence so echo/breath never triggers mid-poem,
-        plays the warm start chime immediately on cache miss so switching voices never feels stuck,
-        and caches the stitched WAV to disk once complete so repeated listens start in 0ms.
+        caches only static verse audio, and appends a dynamic closing hint generated in parallel.
         """
         import hashlib
         import wave
@@ -730,14 +797,17 @@ class InteractionStateMachine:
 
         intro = f"{title}，{author}。" if author else f"{title}。"
         verse_text = f"{intro}{lyrics}" if lyrics else intro
-        closing_text = f"{title}念完啦，想再听一遍可以说再听一遍。"
-        outro_text = f"{imagery}{closing_text}" if imagery else closing_text
         display_text = f"{verse_text}{imagery}" if imagery else verse_text
 
-        cache_dir = self.config.cache_dir / "tts_poems"
+        closing_task = self._start_poem_closing_task(title, author)
+
+        cache_dir = self.config.cache_dir / _POEM_CACHE_DIR_NAME
         cache_dir.mkdir(parents=True, exist_ok=True)
+        legacy_cache_dir = self.config.cache_dir / _LEGACY_POEM_CACHE_DIR_NAME
+        if legacy_cache_dir.exists():
+            shutil.rmtree(legacy_cache_dir, ignore_errors=True)
         voice_key = getattr(self.tts, "speaker", None) or self.tts.detail
-        sig_src = f"v6_qwen3|{self.tts.name}|{voice_key}|{poem_target_cps}|{verse_text}|{outro_text}"
+        sig_src = f"v7_qwen3|{self.tts.name}|{voice_key}|{poem_target_cps}|{verse_text}|{imagery}"
         cache_hash = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
         cache_wav = cache_dir / f"poem_{track.get('id', 'x')}_{cache_hash}.wav"
 
@@ -747,6 +817,37 @@ class InteractionStateMachine:
         await self._set_state("SPEAKING", f"朗诵：{title}")
         resume_sec = max(0.0, float(track.get("_resume_position_sec") or 0.0))
         tts_entry = self._register_tts_text(display_text)
+
+        async def _play_dynamic_closing(base_pos: float) -> float:
+            if self.player._media_stop.is_set():
+                return 0.0
+            closing_text = await self._resolve_poem_closing_text(closing_task, title)
+            if not closing_text or self.player._media_stop.is_set():
+                return 0.0
+            closing_entry = self._register_tts_text(closing_text)
+            try:
+                closing_pcm, closing_sr = await self.tts.synthesize(
+                    closing_text, speed=1.0, poetic=False
+                )
+                if closing_pcm.size == 0 or self.player._media_stop.is_set():
+                    return 0.0
+                played = await self.player.play_tts_pcm(
+                    closing_pcm,
+                    closing_sr,
+                    stop_existing_media=False,
+                    lead_in_ms=0.0,
+                    tail_ms=120.0,
+                    track_position=True,
+                    position_base_sec=base_pos,
+                )
+                end_pos = base_pos + closing_pcm.size / float(closing_sr)
+                self.player.snapshot.duration_sec = max(
+                    self.player.snapshot.duration_sec, end_pos
+                )
+                return played
+            finally:
+                self._finish_tts_text(closing_entry)
+
         try:
             # 1. Fast path: instant 0ms playback on disk cache hit (with breakpoint seek)!
             if cache_wav.exists() and cache_wav.stat().st_size > 1000:
@@ -765,24 +866,68 @@ class InteractionStateMachine:
                 play_pcm = full_pcm[start_sample:]
                 if resume_sec > 0.05:
                     await self.player._emit_state()
-                return await self.player.play_tts_pcm(
+                total_dur = await self.player.play_tts_pcm(
                     play_pcm,
                     sr,
                     stop_existing_media=False,
                     track_position=True,
                     position_base_sec=start_sample / float(sr),
                 )
+                if not self.player._media_stop.is_set():
+                    total_dur += await _play_dynamic_closing(total_sec)
+                return total_dur
 
             # 2. Cache miss (e.g. newly switched voice): play start chime immediately & pipeline couplets!
             couplets = self._split_poem_couplets(intro, lyrics)
             stages: list[tuple[str, float, bool]] = [(c, poem_target_cps, True) for c in couplets]
-            stages.append((outro_text, 1.0, False))
+            if imagery:
+                stages.append((imagery, 1.0, False))
+            last_verse_idx = max(i for i, (_, _, is_poetic) in enumerate(stages) if is_poetic)
+
+            def _build_static_pcm(
+                stage_sr: int, stage_verses: list[np.ndarray], stage_imagery: np.ndarray
+            ) -> np.ndarray:
+                start_cue, sc_sr = generate_cue("poem_start", sample_rate=stage_sr)
+                end_cue, ec_sr = generate_cue("poem_end", sample_rate=stage_sr)
+                if sc_sr != stage_sr:
+                    start_cue = _resample_linear(start_cue, sc_sr, stage_sr)
+                if ec_sr != stage_sr:
+                    end_cue = _resample_linear(end_cue, ec_sr, stage_sr)
+                interleaved_verses: list[np.ndarray] = []
+                for v_i, v_pcm in enumerate(stage_verses):
+                    interleaved_verses.append(v_pcm)
+                    if v_i < len(stage_verses) - 1:
+                        interleaved_verses.append(np.zeros(int(stage_sr * 0.22), dtype=np.float32))
+                segments = [
+                    start_cue,
+                    np.zeros(int(stage_sr * 0.20), dtype=np.float32),
+                    *interleaved_verses,
+                    np.zeros(int(stage_sr * 0.45), dtype=np.float32),
+                    end_cue,
+                ]
+                if stage_imagery.size > 0:
+                    segments.extend(
+                        [np.zeros(int(stage_sr * 0.25), dtype=np.float32), stage_imagery]
+                    )
+                return apply_cosine_fades(
+                    np.concatenate(segments), stage_sr, fade_in_ms=20.0, fade_out_ms=240.0
+                )
+
+            def _write_static_cache(full_pcm: np.ndarray, stage_sr: int) -> None:
+                if full_pcm.size > stage_sr and float(np.max(np.abs(full_pcm))) > 0.005:
+                    pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+                    with wave.open(str(cache_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(stage_sr)
+                        wf.writeframes(pcm_i16.tobytes())
 
             if resume_sec > 0.05:
-                # Rare uncached-resume path: build the full stitched poem once, then seek.
+                # Rare uncached-resume path: build the static cached poem once, then seek.
                 await self._emit("baimao_reply", {"text": f"继续朗诵《{title}》… {display_text}"})
-                stage_pcms: list[np.ndarray] = []
                 sr = 24000
+                verse_pcms_resume: list[np.ndarray] = []
+                imagery_pcm_resume = np.zeros(0, dtype=np.float32)
                 for idx, (stage_text, stage_speed, stage_poetic) in enumerate(stages):
                     seg_pcm, seg_sr = await self.tts.synthesize(
                         stage_text, speed=stage_speed, poetic=stage_poetic
@@ -791,53 +936,28 @@ class InteractionStateMachine:
                         sr = seg_sr
                     elif seg_sr != sr:
                         seg_pcm = _resample_linear(seg_pcm, seg_sr, sr)
-                    stage_pcms.append(seg_pcm)
-                verse_pcms = stage_pcms[:-1]
-                outro_pcm = stage_pcms[-1] if stage_pcms else np.zeros(0, dtype=np.float32)
-                start_cue, sc_sr = generate_cue("poem_start", sample_rate=sr)
-                end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
-                if sc_sr != sr:
-                    start_cue = _resample_linear(start_cue, sc_sr, sr)
-                    end_cue = _resample_linear(end_cue, ec_sr, sr)
-                interleaved: list[np.ndarray] = []
-                for v_i, v_pcm in enumerate(verse_pcms):
-                    interleaved.append(v_pcm)
-                    if v_i < len(verse_pcms) - 1:
-                        interleaved.append(np.zeros(int(sr * 0.22), dtype=np.float32))
-                segments = [
-                    start_cue,
-                    np.zeros(int(sr * 0.20), dtype=np.float32),
-                    *interleaved,
-                    np.zeros(int(sr * 0.45), dtype=np.float32),
-                    end_cue,
-                ]
-                if outro_pcm.size > 0:
-                    segments.extend(
-                        [np.zeros(int(sr * 0.25), dtype=np.float32), outro_pcm]
-                    )
-                full_pcm = apply_cosine_fades(
-                    np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
-                )
-                if full_pcm.size > sr:
-                    pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
-                    with wave.open(str(cache_wav), "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(sr)
-                        wf.writeframes(pcm_i16.tobytes())
+                    if stage_poetic:
+                        verse_pcms_resume.append(seg_pcm)
+                    else:
+                        imagery_pcm_resume = seg_pcm
+                full_pcm = _build_static_pcm(sr, verse_pcms_resume, imagery_pcm_resume)
+                _write_static_cache(full_pcm, sr)
                 total_sec = full_pcm.size / float(sr)
                 self.player.snapshot.duration_sec = total_sec
                 start_sample = min(full_pcm.size, max(0, int(round(resume_sec * sr))))
                 if start_sample >= full_pcm.size:
                     return 0.0
                 await self._emit("baimao_reply", {"text": display_text})
-                return await self.player.play_tts_pcm(
+                total_dur = await self.player.play_tts_pcm(
                     full_pcm[start_sample:],
                     sr,
                     stop_existing_media=False,
                     track_position=True,
                     position_base_sec=start_sample / float(sr),
                 )
+                if not self.player._media_stop.is_set():
+                    total_dur += await _play_dynamic_closing(total_sec)
+                return total_dur
 
             await self._emit("baimao_reply", {"text": f"正在用当前音色准备《{title}》… {display_text}"})
 
@@ -850,7 +970,7 @@ class InteractionStateMachine:
             sr = 24000
             track_pos = 0.0
             verse_pcms: list[np.ndarray] = []
-            outro_pcm = np.zeros(0, dtype=np.float32)
+            imagery_pcm = np.zeros(0, dtype=np.float32)
             completed_all = True
 
             try:
@@ -894,9 +1014,7 @@ class InteractionStateMachine:
 
                     if is_poetic:
                         verse_pcms.append(pcm)
-                        # Natural breath between couplets; play end_cue right after the final verse couplet
-                        is_last_verse = idx == len(stages) - 2
-                        if is_last_verse:
+                        if idx == last_verse_idx:
                             end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
                             if ec_sr != sr:
                                 end_cue = _resample_linear(end_cue, ec_sr, sr)
@@ -924,7 +1042,7 @@ class InteractionStateMachine:
                             self.player.snapshot.duration_sec, track_pos
                         )
                     else:
-                        outro_pcm = pcm
+                        imagery_pcm = pcm
                         total_dur += await self.player.play_tts_pcm(
                             pcm,
                             sr,
@@ -946,37 +1064,13 @@ class InteractionStateMachine:
                 if next_task is not None and not next_task.done():
                     next_task.cancel()
 
-            # Persist full stitched WAV to disk cache only when un-interrupted so next play is 0ms!
+            # Persist static verse audio (start cue + verses + end cue + static imagery) only.
             if completed_all and verse_pcms and not self.player._media_stop.is_set():
-                start_cue, sc_sr = generate_cue("poem_start", sample_rate=sr)
-                end_cue, ec_sr = generate_cue("poem_end", sample_rate=sr)
-                if sc_sr != sr:
-                    start_cue = _resample_linear(start_cue, sc_sr, sr)
-                    end_cue = _resample_linear(end_cue, ec_sr, sr)
-                interleaved_verses: list[np.ndarray] = []
-                for v_i, v_pcm in enumerate(verse_pcms):
-                    interleaved_verses.append(v_pcm)
-                    if v_i < len(verse_pcms) - 1:
-                        interleaved_verses.append(np.zeros(int(sr * 0.22), dtype=np.float32))
-                segments = [
-                    start_cue,
-                    np.zeros(int(sr * 0.20), dtype=np.float32),
-                    *interleaved_verses,
-                    np.zeros(int(sr * 0.45), dtype=np.float32),
-                    end_cue,
-                ]
-                if outro_pcm.size > 0:
-                    segments.extend([np.zeros(int(sr * 0.25), dtype=np.float32), outro_pcm])
-                full_pcm = apply_cosine_fades(
-                    np.concatenate(segments), sr, fade_in_ms=20.0, fade_out_ms=240.0
-                )
-                if full_pcm.size > sr and float(np.max(np.abs(full_pcm))) > 0.005:
-                    pcm_i16 = (np.clip(full_pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
-                    with wave.open(str(cache_wav), "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(sr)
-                        wf.writeframes(pcm_i16.tobytes())
+                full_pcm = _build_static_pcm(sr, verse_pcms, imagery_pcm)
+                _write_static_cache(full_pcm, sr)
+
+            if not self.player._media_stop.is_set():
+                total_dur += await _play_dynamic_closing(track_pos)
 
             return total_dur
         except asyncio.CancelledError:
@@ -985,6 +1079,8 @@ class InteractionStateMachine:
             await self._report_playback_or_tts_error(exc, context=f"朗诵《{title}》")
             return 0.0
         finally:
+            if closing_task is not None and not closing_task.done():
+                closing_task.cancel()
             self._finish_tts_text(tts_entry)
             self.is_speaking = False
             self._echo_unlock_at = time.monotonic() + max(0.50, self.config.audio.echo_cooldown_ms / 1000.0)
@@ -1746,7 +1842,10 @@ class InteractionStateMachine:
                 "playback_control",
                 "play_animal_sfx",
                 "start_animal_game",
+                "stop_animal_game",
                 "start_recording_mode",
+                "stop_recording_mode",
+                "conversation_control",
             }:
                 # Keep filler running during online search; fade it out right before playback/control starts
                 if name != "play_track":
@@ -1992,6 +2091,19 @@ class InteractionStateMachine:
             "used_fallback": llm_resp.used_fallback,
             "tools": tool_results,
         }
+        for call in llm_resp.tool_calls:
+            if not isinstance(call.result, dict):
+                continue
+            for flag_key in (
+                "dismissed",
+                "conversation_exit",
+                "chat_mode",
+                "conversation_mode",
+                "entered_chat",
+                "continuous_conversation_enabled",
+            ):
+                if flag_key in call.result:
+                    llm_result[flag_key] = call.result[flag_key]
         llm_result["conversation_continue"] = self._should_continue_conversation(llm_result)
         return llm_result
 
@@ -2025,6 +2137,8 @@ class InteractionStateMachine:
             return False
         if result.get("dropped"):
             return True
+        if result.get("chat_mode") or result.get("conversation_mode") == "chat":
+            return True
         action = str(result.get("action") or "")
         if action in {
             "start_animal_game",
@@ -2032,6 +2146,7 @@ class InteractionStateMachine:
             "play_animal_sfx",
             "stop_recording",
             "start_recording",
+            "stop_recording_mode",
             "play_weekly",
             "play_track",
             "play_artist_queue",
@@ -2039,7 +2154,10 @@ class InteractionStateMachine:
             "toddler_utterance",
             "conversation_dismiss",
             "conversation_exit_chat",
+            "conversation_control",
         }:
+            if action == "conversation_control" and result.get("chat_mode"):
+                return True
             return False
         if self.state in ("PLAYING_MEDIA", "RECORDING_CLIP"):
             return False
@@ -2053,13 +2171,76 @@ class InteractionStateMachine:
                 "play_background_music",
                 "play_track",
                 "start_recording_mode",
+                "stop_recording_mode",
                 "start_animal_game",
+                "stop_animal_game",
                 "play_animal_sfx",
             }:
                 return False
+            if name == "conversation_control":
+                tool_res = tool.get("result") if isinstance(tool.get("result"), dict) else {}
+                if tool_res.get("dismissed") or tool_res.get("conversation_exit"):
+                    return False
+                if tool_res.get("chat_mode") or tool_res.get("conversation_mode") == "chat":
+                    return True
+                tool_action = str(tool_res.get("action") or "")
+                if tool_action in ("exit_chat", "dismiss"):
+                    return False
+                if tool_action == "enter_chat":
+                    return True
         if result.get("route") == "llm":
             return bool(result.get("reply"))
         return True
+
+    async def _set_conversation_state(
+        self, action: str, *, announce_enter: bool = True
+    ) -> dict[str, Any]:
+        """Apply enter_chat/exit_chat/dismiss transitions shared by fast path and LLM tools."""
+        if action == "enter_chat":
+            already_chat = bool(self.chat_mode_active)
+            reply = ""
+            if not already_chat and announce_enter:
+                reply = "好，我在听。"
+                await self.speak(reply)
+            self.chat_mode_active = True
+            self.follow_up_active = True
+            return {
+                "reply": reply,
+                "chat_mode": True,
+                "conversation_mode": "chat",
+                "conversation_continue": True,
+                "entered_chat": True,
+            }
+        if action == "exit_chat":
+            self.chat_mode_active = False
+            self.follow_up_active = False
+            return {
+                "reply": "",
+                "dismissed": True,
+                "conversation_exit": True,
+                "conversation_continue": False,
+            }
+        if action == "dismiss":
+            self.follow_up_active = False
+            self.chat_mode_active = False
+            if self.config.companion.continuous_conversation_enabled:
+                self.config.companion.continuous_conversation_enabled = False
+                if self.repo is not None:
+                    try:
+                        await self.repo.set_settings({"continuous_conversation_enabled": False})
+                    except Exception:
+                        logger.exception("Failed to persist continuous conversation off")
+                await self._emit(
+                    "settings_updated",
+                    {"settings": {"continuous_conversation_enabled": False}},
+                )
+            return {
+                "reply": "",
+                "dismissed": True,
+                "conversation_continue": False,
+                "continuous_conversation_enabled": False,
+            }
+        return {"reply": "", "reason": f"unknown_conversation_action:{action}"}
 
     async def _execute_fast_action(
         self,
@@ -2074,61 +2255,34 @@ class InteractionStateMachine:
         params = action.params
 
         if kind == "conversation_dismiss":
-            self.follow_up_active = False
-            self.chat_mode_active = False
-            if self.config.companion.continuous_conversation_enabled:
-                self.config.companion.continuous_conversation_enabled = False
-                if self.repo is not None:
-                    try:
-                        await self.repo.set_settings({"continuous_conversation_enabled": False})
-                    except Exception:
-                        logger.exception("Failed to persist continuous conversation off")
-                await self._emit(
-                    "settings_updated",
-                    {"settings": {"continuous_conversation_enabled": False}},
-                )
+            state_res = await self._set_conversation_state("dismiss")
             reply = random.choice([None, "是！", "喵呜～"])
             if reply:
                 await self.speak(reply)
             else:
                 await self._set_state("IDLE", "白猫已退下，等待唤醒")
+            state_res.pop("reply", None)
             return {
                 "route": "fast",
                 "action": kind,
                 "reply": reply or "",
-                "dismissed": True,
-                "conversation_continue": False,
-                "continuous_conversation_enabled": False,
+                **state_res,
             }
 
         if kind == "conversation_enter_chat":
-            already_chat = bool(self.chat_mode_active)
-            reply = ""
-            if not already_chat:
-                reply = "好，我在听。"
-                await self.speak(reply)
-            self.chat_mode_active = True
-            self.follow_up_active = True
+            state_res = await self._set_conversation_state("enter_chat", announce_enter=True)
             return {
                 "route": "fast",
                 "action": kind,
-                "reply": reply,
-                "chat_mode": True,
-                "conversation_mode": "chat",
-                "conversation_continue": True,
-                "entered_chat": True,
+                **state_res,
             }
 
         if kind == "conversation_exit_chat":
-            self.chat_mode_active = False
-            self.follow_up_active = False
+            state_res = await self._set_conversation_state("exit_chat")
             return {
                 "route": "fast",
                 "action": kind,
-                "reply": "",
-                "dismissed": True,
-                "conversation_exit": True,
-                "conversation_continue": False,
+                **state_res,
             }
 
         if kind == "start_animal_game":
@@ -3245,6 +3399,13 @@ class InteractionStateMachine:
     ) -> dict[str, Any]:
         if name == "playback_control":
             act = str(args.get("action") or "pause")
+            if is_playback_question_or_meta(transcript):
+                return {
+                    "ok": False,
+                    "action": act,
+                    "reason": "not_explicit_playback_command",
+                    "hint": "用户在提问/讨论，不要调用播放控制，请直接用中文口语回答",
+                }
             await self._set_duck_level(1.0, "playback_control")
             ctrl_res = await self._apply_playback_control(act)
             if act == "next" and isinstance(ctrl_res, dict) and ctrl_res.get("needs_llm_next"):
@@ -3351,6 +3512,28 @@ class InteractionStateMachine:
 
         if name == "start_animal_game":
             return await self.start_animal_game()
+
+        if name == "stop_animal_game":
+            res = await self.stop_animal_game()
+            return {"action": "animal_game_stop", **res}
+
+        if name == "stop_recording_mode":
+            moment = await self.stop_recording_mode(announce=False)
+            return {
+                "ok": moment is not None,
+                "action": "stop_recording",
+                "saved": moment is not None,
+                "moment": moment,
+            }
+
+        if name == "conversation_control":
+            control_action = str(args.get("action") or "").strip().lower()
+            if control_action not in {"enter_chat", "exit_chat", "dismiss"}:
+                return {"ok": False, "reason": f"unknown_conversation_action:{control_action}"}
+            state_res = await self._set_conversation_state(
+                control_action, announce_enter=False
+            )
+            return {"ok": True, "action": control_action, **state_res}
 
         if name == "get_weather":
             city = str(args.get("city") or "").strip()

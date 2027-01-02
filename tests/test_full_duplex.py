@@ -118,11 +118,12 @@ async def _build_sm(
     player: AudioPlayer | None = None,
     fetcher: Any = None,
     events: list[tuple[str, dict[str, Any]]] | None = None,
+    seed_poems: bool = False,
 ) -> tuple[InteractionStateMachine, Repository, AppConfig]:
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     cfg.ensure_directories()
-    await init_database(cfg.db_path, seed_poems=False)
+    await init_database(cfg.db_path, seed_poems=seed_poems)
     repo = Repository(cfg.db_path)
 
     async def _on_event(event: str, data: dict[str, Any]) -> None:
@@ -270,41 +271,44 @@ async def test_state_machine_queues_p2_and_lets_p1_fast_action_run_first(tmp_pat
     events: list[tuple[str, dict[str, Any]]] = []
     llm = _ScriptedLLM()
     player = AudioPlayer(AppConfig(), sink=NullAudioSink())
-    interrupts = 0
-    original_interrupt = player.interrupt
+    sm, _, _ = await _build_sm(
+        tmp_path, llm=llm, player=player, events=events, seed_poems=True
+    )
+    preempt_calls = 0
+    original_preempt = sm._preempt_active_turn
 
-    async def _count_interrupt() -> None:
-        nonlocal interrupts
-        interrupts += 1
-        await original_interrupt()
+    async def _count_preempt() -> None:
+        nonlocal preempt_calls
+        preempt_calls += 1
+        await original_preempt()
 
-    player.interrupt = _count_interrupt  # type: ignore[method-assign]
-    sm, _, _ = await _build_sm(tmp_path, llm=llm, player=player, events=events)
+    sm._preempt_active_turn = _count_preempt  # type: ignore[method-assign]
 
     first = asyncio.create_task(sm.handle_text_command("今天天气怎么样"))
     await asyncio.wait_for(llm.first_entered.wait(), timeout=1.0)
 
     second = asyncio.create_task(sm.handle_text_command("讲个故事吧"))
     await asyncio.sleep(0.02)
-    third = asyncio.create_task(sm.handle_text_command("现在几点"))
+    third = asyncio.create_task(sm.handle_text_command("鹅鹅鹅"))
     await asyncio.sleep(0.05)
 
     queued = sm.memory.get_pending_turns()
     transcripts = [item["transcript"] for item in queued]
-    assert "讲个故事吧" in transcripts and "现在几点" in transcripts
+    assert "讲个故事吧" in transcripts and "鹅鹅鹅" in transcripts
     assert any(event == "task_queued" for event, _ in events)
 
     llm.release_first.set()
     res1, res2, res3 = await asyncio.gather(first, second, third)
     assert res1["route"] == "llm"
     assert res2["route"] == "llm"
-    assert res3["route"] == "fast" and res3["action"] == "datetime"
+    assert res3["route"] == "fast" and res3["action"] == "toddler_utterance"
     assert llm.calls == ["今天天气怎么样", "讲个故事吧"]
-    assert interrupts == 0
+    assert preempt_calls == 0
 
     started = [data["transcript"] for event, data in events if event == "task_started"]
-    assert started == ["现在几点", "讲个故事吧"]
+    assert started == ["鹅鹅鹅", "讲个故事吧"]
     assert player.snapshot.duck == pytest.approx(1.0)
+    await player.interrupt()
     await sm.shutdown()
 
 

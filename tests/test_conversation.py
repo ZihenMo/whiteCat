@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 from app.ai.fast_router import route_fast_path
-from app.ai.llm import LLMResponse
+from app.ai.llm import LLMResponse, ToolInvocation
 from app.ai.voiceprint import VoiceprintEngine
 from app.audio.input_manager import AudioInputManager
 from app.audio.player import AudioPlayer, NullAudioSink
@@ -140,7 +140,7 @@ def _pcm16(seconds: float = 0.2, sr: int = 16000) -> bytes:
     return (np.ones(int(seconds * sr), dtype=np.int16) * 1200).tobytes()
 
 
-def test_dismiss_phrases_route_to_fast_conversation_dismiss():
+def test_dismiss_phrases_defer_to_llm_conversation_control():
     for phrase in [
         "退下吧",
         "白猫退下吧",
@@ -155,14 +155,12 @@ def test_dismiss_phrases_route_to_fast_conversation_dismiss():
         "休息吧",
         "休息一下",
     ]:
-        action = route_fast_path(phrase, [])
-        assert action is not None, phrase
-        assert action.kind == "conversation_dismiss", phrase
+        assert route_fast_path(phrase, []) is None, phrase
     assert route_fast_path("别退下", []) is None
 
 
 @pytest.mark.asyncio
-async def test_dismiss_random_reply_and_ending_without_llm(tmp_path: Path, monkeypatch, caplog):
+async def test_dismiss_via_llm_tool_persists_switch_and_returns_to_standby(tmp_path: Path, caplog):
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
     cfg.ensure_directories()
@@ -180,20 +178,38 @@ async def test_dismiss_random_reply_and_ending_without_llm(tmp_path: Path, monke
             self.spoken.append(text)
             return np.zeros(1600, dtype=np.float32), 16000
 
-    class _SpyLLM:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def _on_event(event: str, data: dict[str, Any]) -> None:
+        events.append((event, data))
+
+    class _DismissToolLLM:
         def __init__(self) -> None:
             self.calls: list[str] = []
 
         async def probe_models(self) -> list[str]:
             return ["qwen4-35b-a3b"]
 
-        async def chat_with_tools(self, user_text: str, **_: Any) -> LLMResponse:
+        async def chat_with_tools(self, user_text: str, **kwargs: Any) -> LLMResponse:
             self.calls.append(user_text)
-            return LLMResponse(reply_text="不应该调用模型")
+            res = await kwargs["tool_executor"]("conversation_control", {"action": "dismiss"})
+            return LLMResponse(
+                reply_text="好的，我先退下啦。",
+                tool_calls=[
+                    ToolInvocation(
+                        name="conversation_control",
+                        arguments={"action": "dismiss"},
+                        result=res,
+                        round_index=1,
+                    )
+                ],
+                model_id="test-model",
+                tool_rounds=1,
+            )
 
     repo = Repository(cfg.db_path)
     tts = _StubTTS()
-    llm = _SpyLLM()
+    llm = _DismissToolLLM()
     sm = InteractionStateMachine(
         config=cfg,
         repo=repo,
@@ -203,27 +219,32 @@ async def test_dismiss_random_reply_and_ending_without_llm(tmp_path: Path, monke
         asr=_FakeASR(),  # type: ignore[arg-type]
         tts=tts,  # type: ignore[arg-type]
         llm=llm,  # type: ignore[arg-type]
+        on_event=_on_event,
     )
+    sm.chat_mode_active = True
+    sm.follow_up_active = True
 
     caplog.set_level(logging.INFO)
-    outcomes: list[str] = []
-    for choice in [None, "是！", "喵呜～"]:
-        monkeypatch.setattr("app.audio.state_machine.random.choice", lambda seq, c=choice: c)
-        res = await sm.handle_text_command("退下吧")
-        outcomes.append(res["reply"])
-        assert res["route"] == "fast"
-        assert res["action"] == "conversation_dismiss"
-        assert res["dismissed"] is True
-        assert res["conversation_continue"] is False
-        assert sm.state == "IDLE"
-
-    assert outcomes == ["", "是！", "喵呜～"]
-    assert tts.spoken == ["是！", "喵呜～"]
-    assert llm.calls == []
+    res = await sm.handle_text_command("退下吧")
+    assert res["route"] == "llm"
+    assert res["dismissed"] is True
+    assert res["conversation_continue"] is False
+    assert sm.chat_mode_active is False
+    assert sm.follow_up_active is False
+    assert sm.state == "IDLE"
+    assert llm.calls == ["退下吧"]
+    assert tts.spoken == ["好的，我先退下啦。"]
     assert cfg.companion.continuous_conversation_enabled is False
     saved = await repo.get_all_settings()
     assert saved["continuous_conversation_enabled"] is False
-    assert any("[ROUTE=fast] action=conversation_dismiss" in rec.message for rec in caplog.records)
+    assert any(
+        evt == "settings_updated"
+        and data.get("settings", {}).get("continuous_conversation_enabled") is False
+        for evt, data in events
+    )
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["route"] == "llm"
+    assert logs[0]["transcript"] == "退下吧"
 
 
 @pytest.mark.asyncio
@@ -755,6 +776,54 @@ def test_should_continue_conversation_policy(tmp_path: Path):
         sm._should_continue_conversation({"route": "fast", "action": "start_recording"})
         is False
     )
+    # LLM conversation_control lifecycle flags and new action tools.
+    assert (
+        sm._should_continue_conversation(
+            {"route": "llm", "reply": "", "chat_mode": True, "conversation_mode": "chat"}
+        )
+        is True
+    )
+    assert (
+        sm._should_continue_conversation(
+            {"route": "llm", "reply": "", "dismissed": True, "conversation_exit": True}
+        )
+        is False
+    )
+    assert (
+        sm._should_continue_conversation(
+            {
+                "route": "llm",
+                "reply": "",
+                "tools": [
+                    {
+                        "tool": "conversation_control",
+                        "result": {"ok": True, "action": "enter_chat", "chat_mode": True},
+                    }
+                ],
+            }
+        )
+        is True
+    )
+    assert (
+        sm._should_continue_conversation(
+            {
+                "route": "llm",
+                "reply": "好的",
+                "tools": [{"tool": "stop_recording_mode", "result": {"ok": True}}],
+            }
+        )
+        is False
+    )
+    assert (
+        sm._should_continue_conversation(
+            {
+                "route": "llm",
+                "reply": "好的",
+                "tools": [{"tool": "stop_animal_game", "result": {"ok": True}}],
+            }
+        )
+        is False
+    )
 
 
 def test_chat_mode_timeout_config_default_and_range():
@@ -855,6 +924,66 @@ async def test_chat_mode_enters_wake_free_with_dedicated_cues_and_renews_timeout
         and data.get("mode") == "chat"
         for event, data in sm.events
     )
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_after_turn_result_honors_nested_conversation_control_tool_flags():
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    im.start_continuous_client("c1")
+
+    await im._after_turn_result(
+        "c1",
+        {
+            "route": "llm",
+            "reply": "好呀，我们聊聊天。",
+            "conversation_continue": True,
+            "tools": [
+                {
+                    "tool": "conversation_control",
+                    "result": {
+                        "ok": True,
+                        "action": "enter_chat",
+                        "chat_mode": True,
+                        "conversation_mode": "chat",
+                        "conversation_continue": True,
+                    },
+                }
+            ],
+        },
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is True
+    assert im.conversation_mode == "chat"
+    assert sm.chat_mode_active is True
+    assert sm.player.cues == ["chat_enter"]
+
+    await im._after_turn_result(
+        "c1",
+        {
+            "route": "llm",
+            "reply": "",
+            "conversation_continue": False,
+            "tools": [
+                {
+                    "tool": "conversation_control",
+                    "result": {
+                        "ok": True,
+                        "action": "dismiss",
+                        "dismissed": True,
+                        "conversation_continue": False,
+                    },
+                }
+            ],
+        },
+        via="wake",
+        from_stream=True,
+    )
+    assert im.conversation_active is False
+    assert sm.chat_mode_active is False
+    assert sm.follow_up_active is False
     im.stop_continuous_client("c1")
 
 

@@ -17,15 +17,15 @@
   - **本地语音流水线**：`sherpa-onnx`（自定义中文唤醒词“白猫白猫”+ Silero VAD + `SenseVoice-Small` ASR，纯 CPU）+ **`Qwen3-TTS-12Hz-0.6B-CustomVoice`** 本地语音大模型（默认 `Serena` 温柔舒缓女声，原生契合古诗韵律，0ms 切换多款男女音色，彻底移除在线 Edge-TTS 与旧版 Kokoro）；对话回答采用**单次整段流式生成**（首块即播，不再逐句独立合成），保证同一回答的语调与音量一致。
   - **无语音幻觉门禁**：PTT 录音与连续对话片段在进入 ASR 前先通过 Silero VAD/能量门禁过滤静音与过短片段；对静音噪声误识别出的无浊音单字（如“我。”）直接丢弃，保持待唤醒/续听状态，不调用 ASR/LLM，也不会凭空回答。
   - **单层端点判定（说完尽快进 ASR）**：Silero VAD 静音确认默认 `350ms`（`companion.utterance_min_silence_ms`，运行时传入 `VadEngine`）；Smart Turn 语义端点就绪且判定“已说完”时 VAD 吐段后立即提交，不再叠加任何等待；判定“未完成”时只等一次续接窗口（默认 `600ms`，`utterance_semantic_incomplete_wait_ms`），窗口内续接语音合并为同一句；语义模型不可用时只等一次短间隙（默认 `400ms`，`utterance_merge_gap_ms`）合并相邻段，不再出现 VAD + 合并双层叠加。
-  - **本地快车道护缓存**：播控、本周磨耳朵、直接点播、宝宝背诗识别与录音开关零 LLM 调用，**不冲掉 OpenCode 的 KV Cache**；
+  - **本地硬指令白名单护缓存**：仅严格整句的播放控制（暂停/停止/继续/上一首/下一首/明确重播/音量/循环模式）、待确认/取消/恢复暂停媒体与宝宝背诗识别留在零 LLM 快车道；点播、朗诵、磨耳朵、日期时间、动物音效/游戏、录音、陪聊进入/退出/退下等语义输入统一交给 LLM + 工具完成，**不冲掉 OpenCode 的 KV Cache**；
   - **大人 & 宝宝双模式问答**：直接复用 Windows PC 上通过 **Strata**（或 LM Studio）部署的 `Qwen4-35B-A3b`（关闭 `<think>` 思考链，热态 Tool Calling 约 470ms），大人正常提问给出自然清晰的口语回答，宝宝互动则温和简短。
-  - **Agent 大脑与实时信息工具**：系统消息每轮注入当前本地日期/星期/时间（“今天星期几 / 现在几点”由快车道 0 次 LLM 调用直接作答）；按声学说话人隔离的多轮记忆力（近 24 小时最近 3 轮，大人与宝宝互不串台）；只读信息工具 `get_weather`（Open-Meteo 免 Key）、`web_search`（DuckDuckGo → Bing 自动回退，可配 Tavily Key）、`get_local_status`（当前播放/本周歌单/今日统计），工具结果回灌模型后直接口播，失败不编造；动作类工具仍走即时执行短路以保持低延迟。
+  - **Agent 大脑与实时信息工具**：系统消息每轮注入当前本地日期/星期/时间（“今天星期几 / 现在几点”由 LLM 按注入的日期语境直接作答）；按声学说话人隔离的多轮记忆力（近 24 小时最近 3 轮，大人与宝宝互不串台）；只读信息工具 `get_weather`（Open-Meteo 免 Key）、`web_search`（DuckDuckGo → Bing 自动回退，可配 Tavily Key）、`get_local_status`（当前播放/本周歌单/今日统计），工具结果回灌模型后直接口播，失败不编造；动作类工具仍走即时执行短路以保持低延迟。
   - **可复盘问答日志**：`dialogue_logs` 记录说话人、路由、模型、是否兜底、异常、每轮工具结果与耗时、历史轮数/工具轮数，并同步写入轮转文件 `data/logs/baimao.log`，方便每次改进后核对问答质量。
   - **自适应中间态语音反馈与即时淡出**：快车道与短句闲聊零废话；对搜歌/查天气/长思考等高延迟任务，在短暂宽限期（搜歌约 `0.45s`、长问答约 `0.90s`）后异步播报自然短语（如“我马上找，等等哦”“嗯，我想想哦”），一旦正文回答或歌曲就绪立即执行约 `110ms` 平滑淡出切入，不等中间态说完（`AudioPlayer.play_filler_stream` / `InteractionStateMachine._start_thinking_filler`）。
   - **智能切歌、歌词同步与曲库自我修正**：单曲队列下说“下一首”优先切换同歌手/同分类未播本地曲目并自动扩展队列，本地无同歌手其他歌曲时自动交由大模型按当前歌手续播，避免单曲死循环；支持网易云/LRCLIB 按歌名+歌手+时长精准匹配 LRC 同步歌词并在首页两行滚动展示；支持语音自我修正（`manage_track` 换版本/改名/删误存，自动跳过已否决的 Live/错版链接）。
 - **2 岁磨耳朵固定歌单与成长留声机**：
   - 预置 20 首 2 岁启蒙古诗与默认 6 首“本周主听清单”；
-  - 古诗支持**真人音频优先 + 慢速语音朗读兜底**（朗诵比正常语速慢 20%，含自然句间停顿、余弦淡入淡出与轻柔起止提示音）；
+  - 古诗支持**真人音频优先 + 慢速语音朗读兜底**（朗诵比正常语速慢 20%，含自然句间停顿、余弦淡入淡出与轻柔起止提示音）；每次朗诵结束动态生成一句适龄收尾提示语（LLM 优先、随机短语池兜底），古诗缓存只保存静态正文；
   - 自动统计有效听学次数；宝宝主动开口念出诗句（如“鹅鹅鹅”）时自动匹配曲目、记录里程碑并顺手保存这段 WAV 原声；支持语音或按钮手录宝宝语音。
 - **本地 + B站儿童向安全检索与响度标准化缓存**：
   - 点播优先本地拼音模糊匹配（容错平翘舌/鼻边音及儿童口齿）；
@@ -72,7 +72,7 @@ AiBot/
 │   ├── db/                         # SQLite 异步仓储（tracks/playlists/play_logs/toddler_moments/dialogue_logs/reminders）
 │   ├── reminders/                  # 提醒策略 Planner 与 ReminderService（创建/确认/计划/每日播报）
 │   ├── audio/                      # 单声道音频播放引擎、合成提示音、统一输入管线与状态机
-│   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice、Qwen3-TTS-0.6B、本地快车道、Strata 客户端
+│   ├── ai/                         # sherpa-onnx KWS/VAD/SenseVoice、Qwen3-TTS-0.6B、严格硬指令快车道、Strata 客户端
 │   ├── media/                      # 拼音与诗句模糊匹配、本地曲库扫描、B站安全检索与响度标准化缓存
 │   ├── api/                        # REST 路由与 /ws/client 双向音频/事件通道
 │   └── web/                        # 移动端优先 PWA（原生 ES Modules，零 Node 构建依赖）
@@ -440,6 +440,13 @@ companion:
     - `app/ai/agent_tools.py` 新增 `run_opencode_task`：独立 git worktree 分支执行 `opencode run`、显式超时并清理进程组、采集 `git status` 变更与测试通过标记、日志脱敏与中文摘要，命令不可用时明确返回“opencode 不可用”；
     - 状态机新增 `delegate_to_opencode_task` 工具处理：关闭拒绝、管理员门禁（孩子/未知拒绝、声纹 ID/角色/口令命中）、仓库白名单校验、并发=1、回读确认 `pending_action` 与超时取消、确认后异步执行、完成通知语音汇报并询问是否重启白猫；仅明确“重启白猫”才调用重启回调/脚本；
     - 新增 `opencode_tasks` 审计表与仓储 CRUD，记录请求人、原始命令、确认文本、仓库、状态、结果摘要、日志路径等。
+
+22. **古诗结尾动态化与 LLM 主导意图识别**（`app/audio/state_machine.py`、`app/ai/llm.py`、`app/ai/fast_router.py`、`app/audio/input_manager.py`、`tests/test_poem_closing_and_intent.py`）
+    - **古诗动态收尾**：删除写死的“想再听一遍可以说再听一遍”；朗诵开始时异步调用 `LMStudioClient.generate_poem_closing_hint`（不带工具、随机风格提示、≤40 字）并在正文结束后短超时等待，LLM 缺失/失败/超时则从不少于 4 条随机短语池兜底；收尾语以 `poetic=False, speed=1.0` 单独合成播放，播放前注册回声检测，不写入古诗正文缓存；
+    - **静态缓存与旧缓存迁移**：古诗缓存只保存开始提示音 + 诗句 + 结束提示音（+ 静态 `imagery_note`），签名升至 `v7_qwen3` 并改用 `cache/tts_poems_v2/`；首次使用时安全删除旧 `cache/tts_poems/` 生成 WAV；第二次朗诵正文 0ms 命中缓存但动态收尾语仍重新生成并播放；续播只针对正文缓存；
+    - **严格硬指令白名单**：`fast_router` 只用 `fullmatch` 保留播放控制、待确认/取消/恢复暂停媒体与宝宝诗句反向匹配；点播/朗诵/按作者队列/磨耳朵/日期时间/动物音效与游戏/录音/陪聊进入退出退下全部返回 `None` 交由 LLM + 工具；
+    - **补齐动作工具**：新增 `stop_recording_mode`、`stop_animal_game`、`conversation_control(enter_chat|exit_chat|dismiss)` 并注册到工具 schema 与动作工具集合；`_dispatch_plan` 将 `dismissed` / `conversation_exit` / `chat_mode` / `conversation_mode` 等标志合并到 LLM 结果顶层，`AudioInputManager._after_turn_result` 同时兼容嵌套 `conversation_control` 结果的会话生命周期判定；
+    - **“再听一遍”双层防误触**：共享判定 `is_playback_question_or_meta` 对问号与提问/讨论线索返回 True；fast path 在硬控制匹配前拦截，LLM 工具执行层对提问/讨论语境拒绝 `playback_control`（返回 `ok:false` + 中文 hint 回灌模型），工具描述与系统提示明确禁止在提问/讨论中调用播放控制。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
