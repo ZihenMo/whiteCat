@@ -1,9 +1,5 @@
 import Foundation
 
-private struct MomentsTracksPayload: Decodable {
-    let tracks: [TrackDTO]
-}
-
 public extension APIClient {
     /// GET /api/moments?starred_only=<true|false>&limit=N。
     func fetchMoments(starredOnly: Bool = false, limit: Int = 50) async throws -> MomentsResponse {
@@ -46,11 +42,5 @@ public extension APIClient {
     /// 拼接留声机音频地址：`{baseURL}/api/moments/{id}/audio`（保留基础路径前缀）。
     func momentAudioURL(id: Int, baseURL: URL) -> URL {
         ServerConfig.httpURL(baseURL: baseURL, path: "/api/moments/\(id)/audio")
-    }
-
-    /// GET /api/tracks，供留声机手动录制曲目下拉使用。
-    func fetchTracks() async throws -> [TrackDTO] {
-        let response: MomentsTracksPayload = try await get("/api/tracks")
-        return response.tracks
     }
 }

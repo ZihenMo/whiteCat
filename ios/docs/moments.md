@@ -7,10 +7,10 @@
 | 路径 | 职责 |
 | --- | --- |
 | `BaiMaoCore/Sources/BaiMaoCore/Moments/MomentsModels.swift` | 留声机/统计 DTO：`MomentDTO`、`MomentsResponse`、`StartRecordingRequest`、`StopRecordingResponse`、`UpdateMomentRequest`、`DeleteMomentResponse`、`TopTrackDTO`、`StatsSummaryDTO`；字段容错（bool/int、数字/字符串、null/空串、未知字段忽略） |
-| `BaiMaoCore/Sources/BaiMaoCore/Moments/MomentsAPI.swift` | `extension APIClient`：`fetchMoments`、`startRecording`、`stopRecording`、`updateMoment`、`deleteMoment`、`fetchStatsSummary`、`momentAudioURL`、`fetchTracks` |
+| `BaiMaoCore/Sources/BaiMaoCore/Moments/MomentsAPI.swift` | `extension APIClient`：`fetchMoments`、`startRecording`、`stopRecording`、`updateMoment`、`deleteMoment`、`fetchStatsSummary`、`momentAudioURL`（曲目下拉复用 `LibraryAPI.fetchTracks()`） |
 | `BaiMaoCore/Sources/BaiMaoCore/Moments/MomentsLogic.swift` | 文案/格式化/过滤纯逻辑：`formatSeconds`、`formatMinutes`、`momentTitle`、`momentTypeLabel`、`momentTypeBadgeKind`、`momentSubtitle`、`hasAudioClip`、`recordingHint`、`recordButtonTitle`、`trackPickerTitle`、`visibleTopTracks`、`statsTopTrackBadge`、空态/确认文案 |
 | `BaiMaoCore/Tests/BaiMaoCoreTests/Moments/MomentsModelsTests.swift` | DTO 真实字段样本解码（含 null/空串/整型 bool/未知字段/未知类型） |
-| `BaiMaoCore/Tests/BaiMaoCoreTests/Moments/MomentsAPITests.swift` | `URLProtocol` stub 断言 7 个接口路径/query/method/body、响应解码、4xx detail 错误、`momentAudioURL` 绝对/带路径 base 拼接、`fetchTracks` |
+| `BaiMaoCore/Tests/BaiMaoCoreTests/Moments/MomentsAPITests.swift` | `URLProtocol` stub 断言 7 个接口路径/query/method/body、响应解码、4xx detail 错误、`momentAudioURL` 绝对/带路径 base 拼接、`fetchTracks()` 曲目列表 |
 | `BaiMaoCore/Tests/BaiMaoCoreTests/Moments/MomentsLogicTests.swift` | 全部文案与规则边界覆盖 |
 | `BaiMaoApp/Sources/Features/Moments/MomentsStore.swift` | `@MainActor @Observable` 页级 Store：并发刷新（列表/统计/曲库）、筛选切换、手动录制、星标、删除、事件刷新节流、Toast |
 | `BaiMaoApp/Sources/Features/Moments/MomentsView.swift` | 页面：成长概览卡片、手动录宝宝卡片、宝宝原声时间线卡片、删除确认对话框、事件订阅与生命周期 |
@@ -47,7 +47,7 @@
 | `deleteMoment(id:)` | `DELETE /api/moments/{id}` | 响应 `{"deleted": true, "id": N}` |
 | `fetchStatsSummary(days:)` | `GET /api/stats/summary?days=7` | 字段对齐 `Repository.get_stats_summary`：`window_days`、`recent_effective_plays`、`recent_listened_minutes`、`recent_unique_tracks`、`total_moments`、`recent_moments`、`top_tracks` |
 | `momentAudioURL(id:baseURL:)` | 纯 URL 计算：`{baseURL}/api/moments/{id}/audio` | 保留 base 路径前缀（`ServerConfig.httpURL(baseURL:path:)`），供 `AVPlayer` 使用 |
-| `fetchTracks()` | `GET /api/tracks` | 录制卡片曲目下拉，返回 `tracks` 解码为 `[TrackDTO]` |
+| `fetchTracks()` | `GET /api/tracks` | 录制卡片曲目下拉，复用 `LibraryAPI.fetchTracks()`（`GET /api/tracks` 无参默认请求），返回 `tracks` 解码为 `[TrackDTO]` |
 
 错误处理：非 2xx 由 `APIClient` 抛出 `APIError.server(status:detail:)`，`errorDescription` 优先返回 FastAPI `{"detail": "..."}`；`MomentsStore` 将中文原因通过 `model.toast.show` 显式展示，不静默失败。
 
