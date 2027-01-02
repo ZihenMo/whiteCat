@@ -26,6 +26,9 @@ class CompanionConfig(BaseModel):
     auto_save_utterance_clips: bool = True
     max_reply_sentences: int = 2
     continuous_conversation_enabled: bool = True
+    # Short follow-up window after a reply during which no wake word is required.
+    follow_up_window_sec: int = Field(default=8, ge=3, le=15)
+    # Legacy long-session timeout kept for settings/config compatibility; the follow-up window no longer uses it.
     continuous_conversation_timeout_sec: int = Field(default=60, ge=0, le=3600)
     utterance_min_silence_ms: int = Field(default=350, ge=50, le=3000)
     utterance_merge_gap_ms: int = Field(default=400, ge=0, le=3000)

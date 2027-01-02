@@ -125,6 +125,7 @@ class InteractionStateMachine:
         self.on_event = on_event
 
         self.state: str = "IDLE"  # IDLE | LISTENING | THINKING | SPEAKING | PLAYING_MEDIA | RECORDING_CLIP
+        self.follow_up_active: bool = False
         self.is_speaking: bool = False
         self._echo_unlock_at: float = 0.0
         self._gate = PriorityTurnGate()
@@ -1227,6 +1228,7 @@ class InteractionStateMachine:
         except Exception:
             logger.warning("Hard stop interrupt failed", exc_info=True)
         self.is_speaking = False
+        self.follow_up_active = False
         self._echo_unlock_at = 0.0
         if self.state != "RECORDING_CLIP":
             await self._set_state("IDLE", "已停止")
@@ -1665,6 +1667,7 @@ class InteractionStateMachine:
         params = action.params
 
         if kind == "conversation_dismiss":
+            self.follow_up_active = False
             if self.config.companion.continuous_conversation_enabled:
                 self.config.companion.continuous_conversation_enabled = False
                 if self.repo is not None:
