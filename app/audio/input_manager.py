@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections import deque
@@ -11,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from app.ai.turn_detector import SemanticTurnDetector
+from app.ai.voiceprint import SegmentSpeaker, identify_segment
 from app.ai.wake_vad import (
     VadEngine,
     WakeWordEngine,
@@ -51,12 +53,18 @@ class AudioInputManager:
         vad: VadEngine,
         *,
         turn_detector: Any | None = None,
+        voiceprint_engine: Any | None = None,
     ) -> None:
         self.config = config
         self.sm = state_machine
         self.kws = kws
         self.vad = vad
         self.turn_detector = turn_detector if turn_detector is not None else SemanticTurnDetector(config)
+        self._voiceprint_engine = (
+            voiceprint_engine
+            if voiceprint_engine is not None
+            else getattr(state_machine, "voiceprint", None)
+        )
         self._semantic_failed: bool = False
 
         self._ptt_buffers: dict[str, list[np.ndarray]] = {}
@@ -98,6 +106,9 @@ class AudioInputManager:
         self._merge_versions: dict[str, int] = {}
         self._merge_events: dict[str, asyncio.Event] = {}
         self._recent_stream_turn: dict[str, dict[str, Any]] = {}
+        self._merge_speakers: dict[str, SegmentSpeaker] = {}
+        self._speaker_caches: dict[str, dict[str, Any]] = {}
+        self._stream_owners: dict[str, str] = {}
         self._cue_playing: bool = False
 
         self._local_stream: Any = None
@@ -533,6 +544,7 @@ class AudioInputManager:
         client = self._conversation_client_id
         if client:
             self._drop_pending_merge(client, reason=reason)
+            self._reset_speaker_state(client, clear_cache=True)
         self._conversation_active = False
         self._conversation_mode = "follow_up"
         self._conversation_client_id = None
@@ -660,7 +672,9 @@ class AudioInputManager:
         previous = self._active_stream_client
         if previous and previous != client_id:
             self._drop_pending_merge(previous, reason="client_changed")
+            self._reset_speaker_state(previous, clear_cache=True)
         self._drop_pending_merge(client_id, reason="stream_started")
+        self._reset_speaker_state(client_id, clear_cache=True)
         self._recent_stream_turn.pop(client_id, None)
         self._active_stream_client = client_id
         self._stream_woken[client_id] = False
@@ -684,6 +698,7 @@ class AudioInputManager:
 
     def stop_continuous_client(self, client_id: str) -> None:
         self._drop_pending_merge(client_id, reason="stream_stopped")
+        self._reset_speaker_state(client_id, clear_cache=True)
         self._recent_stream_turn.pop(client_id, None)
         if self._active_stream_client == client_id:
             self._active_stream_client = None
@@ -893,9 +908,14 @@ class AudioInputManager:
             self._stream_woken_at.pop(client_id, None)
             self._clear_wake_overlap(client_id)
             await self._restore_input_duck()
-            pending, pending_via = self._take_pending_merge(client_id, extra=flushed)
+            pending, pending_via, pending_speaker = self._take_pending_merge(client_id, extra=flushed)
             if pending:
-                self._begin_stream_turn(client_id, np.concatenate(pending), via=pending_via or "wake")
+                self._begin_stream_turn(
+                    client_id,
+                    np.concatenate(pending),
+                    via=pending_via or "wake",
+                    speaker=pending_speaker,
+                )
             else:
                 if self.sm.state == "LISTENING":
                     await self.sm._set_state("IDLE")
@@ -1001,6 +1021,7 @@ class AudioInputManager:
     def _drop_pending_merge(self, client_id: str, *, reason: str = "") -> None:
         had_pending = client_id in self._merge_segments
         self._merge_segments.pop(client_id, None)
+        self._merge_speakers.pop(client_id, None)
         self._merge_started_at.pop(client_id, None)
         self._merge_deadline.pop(client_id, None)
         self._merge_via.pop(client_id, None)
@@ -1014,8 +1035,9 @@ class AudioInputManager:
 
     def _take_pending_merge(
         self, client_id: str, *, extra: list[np.ndarray] | None = None
-    ) -> tuple[list[np.ndarray], str]:
+    ) -> tuple[list[np.ndarray], str, SegmentSpeaker | None]:
         segments = self._merge_segments.pop(client_id, [])
+        speaker = self._merge_speakers.pop(client_id, None)
         if extra:
             segments = [*segments, *[seg for seg in extra if seg is not None and seg.size > 0]]
         self._merge_started_at.pop(client_id, None)
@@ -1026,7 +1048,198 @@ class AudioInputManager:
         task = self._merge_tasks.pop(client_id, None)
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
-        return segments, via
+        return segments, via, speaker
+
+    def _speaker_cfg(self) -> Any:
+        return getattr(self.config, "speaker", None)
+
+    def _reset_speaker_state(self, client_id: str, *, clear_cache: bool = True) -> None:
+        self._stream_owners.pop(client_id, None)
+        if clear_cache:
+            self._speaker_caches.pop(client_id, None)
+            self._merge_speakers.pop(client_id, None)
+
+    def _attribution_enabled(self) -> bool:
+        cfg = self._speaker_cfg()
+        if cfg is not None and not bool(getattr(cfg, "segment_attribution_enabled", True)):
+            return False
+        engine = self._voiceprint_engine
+        return engine is not None and bool(getattr(engine, "is_ready", False))
+
+    async def _load_speaker_profiles(self) -> list[dict[str, Any]]:
+        repo = getattr(self.sm, "repo", None)
+        lister = getattr(repo, "list_speakers", None)
+        if not callable(lister):
+            return []
+        try:
+            result = lister()
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:
+            logger.warning(
+                "Failed to load speaker profiles for segment attribution", exc_info=True
+            )
+            return []
+        return [item for item in (result or []) if isinstance(item, dict)]
+
+    def _identify_segment_speaker(
+        self,
+        client_id: str,
+        segment: np.ndarray,
+        *,
+        profiles: list[dict[str, Any]],
+        via: str,
+    ) -> SegmentSpeaker:
+        cache = self._speaker_caches.setdefault(client_id, {})
+        engine = self._voiceprint_engine
+        pending_speaker = self._merge_speakers.get(client_id)
+        previous_key = (
+            pending_speaker.speaker_key
+            if pending_speaker is not None and pending_speaker.speaker_key
+            else None
+        )
+        if not previous_key:
+            recent = self._recent_stream_turn.get(client_id)
+            if recent and recent.get("speaker_key"):
+                previous_key = str(recent["speaker_key"])
+        cfg = self._speaker_cfg()
+        change_threshold = float(getattr(cfg, "speaker_change_threshold", 0.70))
+        overlap_threshold = float(getattr(cfg, "overlap_low_similarity_threshold", 0.25))
+        match_threshold = float(
+            getattr(getattr(self.config, "voiceprint", None), "match_threshold", 0.60)
+        )
+        result = identify_segment(
+            segment,
+            self.config.audio.sample_rate,
+            engine=engine,
+            profiles=profiles,
+            cache=cache,
+            threshold=match_threshold,
+            change_threshold=change_threshold,
+            overlap_threshold=overlap_threshold,
+            previous_key=previous_key,
+            min_audio_sec=float(getattr(engine, "min_audio_sec", 0.6) or 0.6),
+        )
+        seg_sec = float(segment.size) / max(1, int(self.config.audio.sample_rate))
+        logger.info(
+            "[SPEAKER][SEG] client=%s key=%s id=%s name=%s role=%s known=%s conf=%.3f "
+            "overlap=%s low_conf=%s source=%s reason=%s seg_sec=%.2f previous=%s via=%s",
+            client_id,
+            result.speaker_key or "-",
+            result.speaker_id,
+            result.name or "-",
+            result.role or "-",
+            result.is_known,
+            result.confidence,
+            result.is_overlap,
+            result.is_low_confidence,
+            result.source or "-",
+            result.reason or "-",
+            seg_sec,
+            previous_key or "-",
+            via,
+        )
+        return result
+
+    def _accept_attributed_part(
+        self,
+        client_id: str,
+        speaker: SegmentSpeaker,
+        *,
+        via: str,
+    ) -> bool:
+        cfg = self._speaker_cfg()
+        discard_non_owner = (
+            bool(getattr(cfg, "discard_non_owner_segments", True)) if cfg is not None else True
+        )
+        new_key = speaker.speaker_key
+        if speaker.is_overlap:
+            logger.info(
+                "[SPEAKER][SEG] client=%s dropped reason=overlap conf=%.3f source=%s via=%s",
+                client_id,
+                speaker.confidence,
+                speaker.source or "-",
+                via,
+            )
+            return False
+        if speaker.is_low_confidence and not new_key and speaker.reason == "no_embedding":
+            logger.info(
+                "[SPEAKER][SEG] client=%s dropped reason=low_confidence source=%s via=%s",
+                client_id,
+                speaker.source or "-",
+                via,
+            )
+            return False
+        pending = self._merge_segments.get(client_id)
+        pending_speaker = self._merge_speakers.get(client_id)
+        pending_key = (
+            pending_speaker.speaker_key
+            if pending_speaker is not None and pending_speaker.speaker_key
+            else ""
+        )
+        if not new_key:
+            # Unattributed low-confidence segments (e.g. too_short) may only inherit an
+            # existing attributed buffer; they must never start an unattributed buffer.
+            if pending is None or not pending_key:
+                logger.info(
+                    "[SPEAKER][SEG] client=%s dropped reason=unattributed_short source=%s via=%s",
+                    client_id,
+                    speaker.source or "-",
+                    via,
+                )
+                return False
+            return True
+        owner_key = self._stream_owners.get(client_id)
+        if new_key and owner_key is None:
+            self._stream_owners[client_id] = new_key
+            owner_key = new_key
+            logger.info(
+                "[SPEAKER][SEG] owner_claimed client=%s owner=%s name=%s role=%s via=%s",
+                client_id,
+                new_key,
+                speaker.name or "-",
+                speaker.role or "-",
+                via,
+            )
+        if pending is not None and pending_key and new_key and pending_key != new_key:
+            logger.info(
+                "[SPEAKER][SEG] speaker_change client=%s from=%s to=%s via=%s",
+                client_id,
+                pending_key,
+                new_key,
+                via,
+            )
+            self._flush_pending_merge(client_id, reason="speaker_change")
+            pending = None
+            pending_speaker = None
+            pending_key = ""
+        if new_key and owner_key and new_key != owner_key and discard_non_owner:
+            if pending is not None:
+                logger.info(
+                    "[SPEAKER][SEG] speaker_change client=%s from=%s to=%s via=%s",
+                    client_id,
+                    pending_key or "unknown",
+                    new_key,
+                    via,
+                )
+                self._flush_pending_merge(client_id, reason="speaker_change")
+            logger.info(
+                "[SPEAKER][SEG] client=%s dropped reason=non_owner speaker=%s owner=%s via=%s",
+                client_id,
+                new_key,
+                owner_key,
+                via,
+            )
+            return False
+        if pending is not None and not pending_key:
+            logger.info(
+                "[SPEAKER][SEG] unattributed_boundary client=%s to=%s via=%s",
+                client_id,
+                new_key,
+                via,
+            )
+            self._flush_pending_merge(client_id, reason="unattributed_boundary")
+        return True
 
     def _accumulate_stream_segments(
         self,
@@ -1034,6 +1247,7 @@ class AudioInputManager:
         segments: list[np.ndarray],
         *,
         via: str,
+        speaker: SegmentSpeaker | None = None,
     ) -> None:
         parts = [seg for seg in segments if seg is not None and seg.size > 0]
         if not parts:
@@ -1041,11 +1255,36 @@ class AudioInputManager:
         gap = self._merge_gap_sec()
         if gap <= 0:
             merged = np.concatenate(parts) if len(parts) > 1 else parts[0]
-            self._begin_stream_turn(client_id, merged, via=via)
+            self._begin_stream_turn(client_id, merged, via=via, speaker=speaker)
             return
         now = time.monotonic()
         semantic = self._semantic_ready()
         existing = self._merge_segments.get(client_id)
+        if existing:
+            current_speaker = self._merge_speakers.get(client_id)
+            speaker_key = speaker.speaker_key if speaker is not None else ""
+            current_key = (
+                current_speaker.speaker_key if current_speaker is not None else ""
+            )
+            if speaker_key and not current_key:
+                logger.info(
+                    "[SPEAKER][SEG] unattributed_boundary client=%s to=%s via=%s",
+                    client_id,
+                    speaker_key,
+                    via,
+                )
+                self._flush_pending_merge(client_id, reason="unattributed_boundary")
+                existing = None
+            elif speaker_key and current_key and speaker_key != current_key:
+                logger.info(
+                    "[SPEAKER][SEG] speaker_change client=%s from=%s to=%s via=%s",
+                    client_id,
+                    current_key,
+                    speaker_key,
+                    via,
+                )
+                self._flush_pending_merge(client_id, reason="speaker_change")
+                existing = None
         if existing:
             existing.extend(parts)
             logger.info(
@@ -1057,6 +1296,10 @@ class AudioInputManager:
             )
         else:
             self._merge_segments[client_id] = list(parts)
+            if speaker is not None and speaker.speaker_key:
+                self._merge_speakers[client_id] = speaker
+            else:
+                self._merge_speakers.pop(client_id, None)
             self._merge_started_at[client_id] = now
             self._merge_via[client_id] = via
             self._merge_events[client_id] = asyncio.Event()
@@ -1117,7 +1360,7 @@ class AudioInputManager:
 
     def _flush_pending_merge(self, client_id: str, *, reason: str) -> None:
         started = self._merge_started_at.get(client_id, 0.0)
-        segments, via = self._take_pending_merge(client_id)
+        segments, via, speaker = self._take_pending_merge(client_id)
         if not segments:
             return
         merged = np.concatenate(segments) if len(segments) > 1 else segments[0]
@@ -1132,7 +1375,7 @@ class AudioInputManager:
             reason,
         )
         if self._active_stream_client == client_id or self._conversation_client_id == client_id:
-            self._begin_stream_turn(client_id, merged, via=via or "conversation")
+            self._begin_stream_turn(client_id, merged, via=via or "conversation", speaker=speaker)
 
     async def _merge_watch(self, client_id: str) -> None:
         last_version = -1
@@ -1191,11 +1434,36 @@ class AudioInputManager:
         parts = [seg for seg in segments if seg is not None and seg.size > 0]
         if not parts:
             return
-        if not self._merge_segments.get(client_id):
-            merged = await self._try_merge_recent_thinking_turn(client_id, parts)
-            if merged is not None:
-                parts, via = merged
-        self._accumulate_stream_segments(client_id, parts, via=via)
+        if not self._attribution_enabled():
+            if not self._merge_segments.get(client_id):
+                merged = await self._try_merge_recent_thinking_turn(client_id, parts)
+                if merged is not None:
+                    parts, via = merged
+            self._accumulate_stream_segments(client_id, parts, via=via)
+            return
+        profiles = await self._load_speaker_profiles()
+        for part in parts:
+            speaker = self._identify_segment_speaker(client_id, part, profiles=profiles, via=via)
+            if not self._accept_attributed_part(client_id, speaker, via=via):
+                continue
+            buffer_speaker = self._merge_speakers.get(client_id)
+            effective_speaker = speaker if speaker.speaker_key else buffer_speaker
+            run_parts = [part]
+            run_via = via
+            if not self._merge_segments.get(client_id):
+                recent = self._recent_stream_turn.get(client_id) or {}
+                recent_key = str(recent.get("speaker_key") or "")
+                new_key = effective_speaker.speaker_key if effective_speaker is not None else ""
+                if recent_key and new_key and recent_key == new_key:
+                    merged = await self._try_merge_recent_thinking_turn(client_id, run_parts)
+                    if merged is not None:
+                        run_parts, run_via = merged
+            self._accumulate_stream_segments(
+                client_id,
+                run_parts,
+                via=run_via,
+                speaker=effective_speaker,
+            )
 
     async def _try_merge_recent_thinking_turn(
         self, client_id: str, parts: list[np.ndarray]
@@ -1234,7 +1502,14 @@ class AudioInputManager:
             return parts, previous_via
         return [previous_segment, *parts], previous_via
 
-    def _begin_stream_turn(self, client_id: str, segment: np.ndarray, *, via: str) -> None:
+    def _begin_stream_turn(
+        self,
+        client_id: str,
+        segment: np.ndarray,
+        *,
+        via: str,
+        speaker: SegmentSpeaker | None = None,
+    ) -> None:
         self._stream_woken[client_id] = False
         self._stream_woken_at.pop(client_id, None)
         self._clear_wake_overlap(client_id)
@@ -1248,6 +1523,7 @@ class AudioInputManager:
             "task": task,
             "segment": segment,
             "via": via,
+            "speaker_key": speaker.speaker_key if speaker is not None else "",
             "started_at": time.monotonic(),
         }
 
@@ -1289,6 +1565,7 @@ class AudioInputManager:
         logger.info("[WAKE][%s] DETECTED: %s (via=%s, barge_in=%s)", client_id, keyword, via, barge_in)
         wake_overlap = self._capture_wake_overlap(client_id)
         self._drop_pending_merge(client_id, reason="wake")
+        self._reset_speaker_state(client_id, clear_cache=True)
         self._stream_woken[client_id] = True
         self.vad.reset()
         if barge_in:
