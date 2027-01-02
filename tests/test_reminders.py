@@ -714,7 +714,7 @@ async def test_state_machine_delivers_reminders_only_for_adult_and_merges_once_p
 
 
 @pytest.mark.asyncio
-async def test_state_machine_adult_fast_path_delivers_reminder_and_rolls_back_on_cancel(tmp_path: Path):
+async def test_state_machine_adult_turn_delivers_reminder_and_rolls_back_on_cancel(tmp_path: Path):
     now_box = [datetime(2027, 1, 15, 9, 0)]
     sm, repo, tts = await _make_state_machine(tmp_path, now_box=now_box)
     created = await sm.reminders.create_reminder(
@@ -736,9 +736,9 @@ async def test_state_machine_adult_fast_path_delivers_reminder_and_rolls_back_on
 
     sm.speak = original_speak  # type: ignore[method-assign]
     tts.spoken.clear()
-    # Fast-path adult turn (datetime has no LLM call) still speaks the reminder first.
+    # LLM-routed adult turn still delivers due reminders first.
     res = await sm.handle_text_command("请问今天星期几")
-    assert res["route"] == "fast"
+    assert res["route"] == "llm"
     assert "提醒一下" in tts.spoken[0]
     assert "洗车" in tts.spoken[0]
     assert any(e["status"] == "sent" for e in await repo.list_reminder_events(rid))

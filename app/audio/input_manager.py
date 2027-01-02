@@ -736,6 +736,36 @@ class AudioInputManager:
         via: str,
         from_stream: bool,
     ) -> None:
+        result = dict(result)
+        if not any(
+            key in result
+            for key in ("dismissed", "chat_mode", "conversation_mode", "conversation_exit")
+        ):
+            for tool in result.get("tools") or []:
+                if not isinstance(tool, dict) or tool.get("tool") != "conversation_control":
+                    continue
+                tool_res = tool.get("result")
+                if not isinstance(tool_res, dict):
+                    continue
+                for key in (
+                    "dismissed",
+                    "conversation_exit",
+                    "chat_mode",
+                    "conversation_mode",
+                    "conversation_continue",
+                ):
+                    if key in tool_res:
+                        result[key] = tool_res[key]
+                tool_action = str(tool_res.get("action") or "")
+                if tool_action == "enter_chat":
+                    result.setdefault("chat_mode", True)
+                    result.setdefault("conversation_mode", "chat")
+                    result.setdefault("conversation_continue", True)
+                elif tool_action in ("exit_chat", "dismiss"):
+                    result.setdefault("dismissed", True)
+                    result.setdefault("conversation_continue", False)
+                    if tool_action == "exit_chat":
+                        result.setdefault("conversation_exit", True)
         status = str(result.get("status") or "")
         if status == "empty" or status.startswith("ignored"):
             await self._restore_input_duck()

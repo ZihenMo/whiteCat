@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -30,8 +31,11 @@ ACTION_TOOL_NAMES = {
     "playback_control",
     "record_toddler_utterance",
     "start_recording_mode",
+    "stop_recording_mode",
     "play_animal_sfx",
     "start_animal_game",
+    "stop_animal_game",
+    "conversation_control",
     "create_reminder",
     "manage_reminder",
     "delegate_to_opencode_task",
@@ -150,6 +154,36 @@ def is_drop_marker(text: str) -> bool:
     return bool(_DROP_MARKER_RE.fullmatch(cleaned))
 
 
+_POEM_CLOSING_STYLES: tuple[str, ...] = (
+    "用开心夸奖的语气收尾，夸宝宝认真听完了这首诗。",
+    "用温柔哄睡的语气收尾，轻轻问问宝宝还想不想再听。",
+    "用俏皮提问的语气收尾，问问宝宝最喜欢诗里的哪一句。",
+    "用日常聊天的语气收尾，随口提一句想再听可以再叫白猫读。",
+    "用鼓励的语气收尾，提醒宝宝下次可以跟着一起念。",
+)
+_POEM_CLOSING_SYSTEM_PROMPT = (
+    "你是家庭语音助手“白猫”。请根据给出的古诗标题和作者，生成一句自然、适龄（约2岁宝宝）的中文收尾/提示语。"
+    "要求：只说一句话，不超过40个字；不要念诗、不要解释诗意、不要使用引号或 Markdown；"
+    "可以偶尔提示想再听可以再说，但不要每次都用同一句；直接输出这句话。"
+)
+
+
+def clamp_poem_closing_hint(text: str, *, max_chars: int = 40) -> str:
+    """Normalize an LLM closing hint into one short spoken Chinese sentence."""
+    cleaned = clean_spoken_reply(text or "", max_chars=max_chars * 3).strip()
+    cleaned = cleaned.strip("\"'“”‘’`「」『』").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    last_end = max(window.rfind("。"), window.rfind("！"), window.rfind("？"), window.rfind("!"), window.rfind("?"))
+    if last_end >= 4:
+        return window[: last_end + 1]
+    trimmed = window[: max_chars - 1].rstrip("，、；： ")
+    return (trimmed or window[: max_chars - 1]) + "。"
+
+
 LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -263,7 +297,12 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "playback_control",
-            "description": "控制当前音频播放状态、循环模式或音量",
+            "description": (
+                "控制当前音频播放状态、循环模式或音量。"
+                "只有用户明确下达操作指令时才调用；replay 仅当用户明确要求重播当前内容时调用；"
+                "用户在提问、引用或讨论“再听一遍/重播/暂停”等词句时，"
+                "禁止调用任何 playback_control，应直接用中文口语回答。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -282,6 +321,10 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
                             "list_loop",
                             "repeat_off",
                         ],
+                        "description": (
+                            "replay 仅当用户明确要求重播当前内容（如“再听一遍/重播/再来一遍/再念一遍”）时使用；"
+                            "提问、引用、讨论“再听一遍”等词句时禁止调用本工具。"
+                        ),
                     }
                 },
                 "required": ["action"],
@@ -319,6 +362,17 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "stop_recording_mode",
+            "description": (
+                "结束正在进行的家长手动录音并保存宝宝原声 moment"
+                "（用户说“录完了/停止录音/结束录音/不用录了/保存录音”时调用）"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "play_animal_sfx",
             "description": "直接播放真实的动物原声叫声（如小狗、小猫、奶牛、小羊、小鸭子、大公鸡、大象、大狮子、小青蛙、小马、小猪、小鸟）",
             "parameters": {
@@ -336,6 +390,39 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "name": "start_animal_game",
             "description": "开始互动式“猜猜我是谁 / 猜动物声音”小游戏，先放一段动物原声让宝宝或大人猜",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_animal_game",
+            "description": (
+                "结束正在进行的“猜猜我是谁 / 猜动物声音”游戏"
+                "（用户说“不玩了/退出游戏/结束游戏/停止游戏/不想玩了”时调用）"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "conversation_control",
+            "description": (
+                "控制连续陪聊会话：enter_chat=进入陪聊模式（“开启陪聊模式/进入陪聊/陪我聊聊天/聊会儿天/我问你一些问题”）；"
+                "exit_chat=退出陪聊（“不聊了/结束陪聊/退出聊天/别再聊了/睡觉吧”）；"
+                "dismiss=让白猫退下待命（“退下吧/退一下/退下去/休息吧”）。只有用户明确表达会话控制意图时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["enter_chat", "exit_chat", "dismiss"],
+                        "description": "enter_chat=进入陪聊，exit_chat=退出陪聊，dismiss=退下待命并关闭连续对话开关",
+                    }
+                },
+                "required": ["action"],
+            },
         },
     },
     {
@@ -591,6 +678,50 @@ class LMStudioClient:
             return preferred
         return "local-model"
 
+    async def generate_poem_closing_hint(
+        self, title: str, author: str = "", timeout: float = 4.0
+    ) -> str:
+        """Generate one short toddler-friendly closing line for a poem outside the tool loop.
+
+        Returns an empty string on timeout, transport failure, or unusable output so callers can
+        fall back to a randomized phrase pool without interrupting poem recitation.
+        """
+        clean_title = (title or "").strip()
+        if not clean_title:
+            return ""
+        try:
+            model_id = await self.resolve_model_id()
+        except Exception as exc:
+            logger.debug("Poem closing model resolution failed: %s", exc)
+            return ""
+        style = random.choice(_POEM_CLOSING_STYLES)
+        clean_author = (author or "").strip()
+        user_prompt = f"古诗：《{clean_title}》"
+        if clean_author:
+            user_prompt += f"，作者：{clean_author}"
+        user_prompt += f"\n收尾风格提示：{style}"
+        messages = [
+            {"role": "system", "content": _POEM_CLOSING_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            completion = await asyncio.wait_for(
+                self._client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    max_tokens=96,
+                    temperature=0.9,
+                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                ),
+                timeout=max(0.2, float(timeout)),
+            )
+            message = completion.choices[0].message
+            raw = getattr(message, "content", "") or ""
+            return clamp_poem_closing_hint(raw)
+        except Exception as exc:
+            logger.debug("Poem closing hint generation failed: %s", exc)
+            return ""
+
     def _build_system_prompt(self, role: str = "", speaker_name: str = "") -> str:
         assistant_role = self.config.companion.role_name
         child = self.config.companion.child_name
@@ -614,6 +745,12 @@ class LMStudioClient:
             "信息完整时创建并只做一次简短回读确认（如“好的，1月15日洗车，对吗？”），绝不要反问“那我14号提醒你吗”这种内部计划问题，提醒频次与提前量由系统策略自动决定；"
             "用户确认后调用 `manage_reminder(action='confirm')` 并告知已记下；用户说“做完了/不用提醒了/改成…/晚点再提醒”时调用 `manage_reminder` 的 complete/cancel/update/snooze，查询提醒用 list；"
             "只有成年用户明确请求才创建/确认提醒，不能在系统静默或工具失败时编造已记录。\n"
+            "3.4 意图识别与工具直达（必须遵守）：自然语言点播/朗诵直接用 `play_track`（古诗 `category='poem'`、`prefer_mode='tts'`）；"
+            "“磨耳朵/本周歌单/主听清单”用 `play_weekly_playlist`；动物音效用 `play_animal_sfx`，猜动物用 `start_animal_game` / `stop_animal_game`；"
+            "录音开始/结束用 `start_recording_mode` / `stop_recording_mode`；陪聊进入/退出/退下用 `conversation_control`（`enter_chat` / `exit_chat` / `dismiss`）；"
+            "只有用户明确表达操作意图时才调用工具，普通问答、聊天、引用或讨论词句时不要调用动作工具。\n"
+            "3.5 播放控制防误触（非常重要！）：`playback_control` 的 `replay` 仅当用户明确要求重播当前内容（如“再听一遍/重播/再来一遍/再念一遍”）时调用；"
+            "当用户在提问、引用或讨论“再听一遍”等词句（如“再听一遍是什么意思”“为什么说再听一遍”）时，禁止调用任何播放控制工具，应直接用中文口语回答。\n"
             "4. 当前日期、星期、时间以系统消息中的“当前本地时间”“日期参照”和“农历”为准，不要凭记忆猜测；"
             "凡是明天、后天、星期几、几号、跨年、农历、生肖、干支等问题，必须按系统给出的日期逐日核对后再回答；"
             "系统没有给出的节气、传统节日具体日期不要编造，不确定就直接说不太确定。"

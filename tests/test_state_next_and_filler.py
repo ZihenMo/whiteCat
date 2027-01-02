@@ -242,25 +242,19 @@ async def test_play_filler_pcm_fades_out_immediately_when_signalled(tmp_path: Pa
     assert played < 1.0
 
 
-def test_fast_router_artist_works_never_hijacked_by_homonymous_track():
-    """'播放五月天的歌' means songs BY 五月天, NEVER a song titled 《五月天》 by another artist."""
+def test_artist_play_requests_defer_to_llm_and_never_fast_match_homonymous_track():
+    """'播放五月天的歌' is an LLM play_track request now; fast router no longer matches artist queues."""
     tracks = [
         {"id": 1, "title": "五月天", "author": "火鸡", "category": "music", "is_blacklisted": False},
         {"id": 2, "title": "倔强", "author": "五月天", "category": "music", "is_blacklisted": False},
         {"id": 3, "title": "温柔", "author": "五月天", "category": "music", "is_blacklisted": False},
     ]
-    act = route_fast_path("播放五月天的歌吧。", tracks, speaker_kind="adult")
-    assert act is not None
-    assert act.kind == "play_artist_queue"
-    assert [t["title"] for t in act.params["tracks"]] == ["倔强", "温柔"]
-
-    # If no local tracks by that artist exist, MUST return None (hand off to LLM) — never match homonymous song!
+    assert route_fast_path("播放五月天的歌吧。", tracks, speaker_kind="adult") is None
+    assert route_fast_path("月天的歌", tracks, speaker_kind="adult") is None
     only_homonym = [
         {"id": 1, "title": "五月天", "author": "火鸡", "category": "music", "is_blacklisted": False},
     ]
     assert route_fast_path("播放五月天的歌", only_homonym, speaker_kind="adult") is None
-
-    # '其他/别的' goes to LLM for discovery
     assert route_fast_path("继续播放五月天的其他歌", tracks, speaker_kind="adult") is None
 
 
@@ -307,13 +301,13 @@ async def test_interrupted_fast_turn_still_persists_dialogue_and_memory(tmp_path
 
     monkeypatch.setattr(player, "play_tts_pcm", _cancel_pcm)
     with pytest.raises(asyncio.CancelledError):
-        await sm.handle_text_command("今天星期几")
+        await sm.handle_text_command("单曲循环")
 
     logs = await repo.list_dialogues(limit=5)
-    assert logs[0]["route"] == "fast:datetime"
-    assert logs[0]["transcript"] == "今天星期几"
-    assert "星期" in logs[0]["reply_text"]
-    assert any(t["transcript"] == "今天星期几" for t in sm.memory.recent_turns)
+    assert logs[0]["route"] == "fast:playback_control"
+    assert logs[0]["transcript"] == "单曲循环"
+    assert "单曲循环" in logs[0]["reply_text"]
+    assert any(t["transcript"] == "单曲循环" for t in sm.memory.recent_turns)
 
 
 async def _unexpected_llm(text: str, **kwargs: Any) -> LLMResponse:
