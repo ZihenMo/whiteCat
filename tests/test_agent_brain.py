@@ -1026,3 +1026,34 @@ async def test_toddler_reply_trimmed_and_second_clarification_dropped(
     assert tts.spoken.count("你在说什么呀？") == 1
     logs = await repo.list_dialogues(limit=10, status="dropped")
     assert any(row["reason"] == "llm_drop" for row in logs)
+
+
+def test_opencode_bridge_prompt_and_tool_schema_boundaries():
+    cfg = AppConfig()
+    prompt = LMStudioClient(cfg)._build_system_prompt()
+    for keyword in (
+        "delegate_to_opencode_task",
+        "opencode",
+        "明确点名",
+        "普通问答",
+        "待确认动作",
+        "明确确认",
+        "未确认前不得声称已提交或已修好",
+        "已提交",
+        "已修好",
+        "重启白猫",
+        "绝不能自动重启",
+    ):
+        assert keyword in prompt, keyword
+
+    schemas = {tool["function"]["name"]: tool["function"] for tool in LLM_TOOLS_SCHEMA}
+    assert "delegate_to_opencode_task" in schemas
+    schema = schemas["delegate_to_opencode_task"]
+    assert schema["parameters"]["required"] == ["repo", "task"]
+    props = schema["parameters"]["properties"]
+    for field in ("repo", "task", "diagnosis_only", "no_commit", "passphrase"):
+        assert field in props
+    assert "普通问答" in schema["description"]
+    assert "明确点名" in schema["description"]
+    assert "确认" in schema["description"]
+    assert "未得到用户确认前" in schema["description"]

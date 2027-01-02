@@ -733,6 +733,161 @@ class Repository:
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
+    # opencode Bridge Tasks (audit + status)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _opencode_task_row_to_dict(row: aiosqlite.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        item = dict(row)
+        item["id"] = int(item["id"])
+        item["diagnosis_only"] = bool(item.get("diagnosis_only"))
+        item["no_commit"] = bool(item.get("no_commit"))
+        raw_tests = item.get("tests_passed")
+        try:
+            tests_value = -1 if raw_tests is None else int(raw_tests)
+        except (TypeError, ValueError):
+            tests_value = -1
+        item["tests_passed"] = None if tests_value < 0 else bool(tests_value)
+        raw_changed = item.get("changed_files_json") or "[]"
+        try:
+            parsed = json.loads(raw_changed)
+            item["changed_files"] = parsed if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            item["changed_files"] = []
+        item.pop("changed_files_json", None)
+        if item.get("requester_speaker_id") is not None:
+            try:
+                item["requester_speaker_id"] = int(item["requester_speaker_id"])
+            except (TypeError, ValueError):
+                item["requester_speaker_id"] = None
+        return item
+
+    async def create_opencode_task(
+        self,
+        *,
+        requester_speaker_id: int | None = None,
+        requester_role: str = "",
+        requester_name: str = "",
+        requester_kind: str = "",
+        transcript: str = "",
+        task: str = "",
+        confirmation_text: str = "",
+        repo_key: str = "",
+        repo_path: str = "",
+        diagnosis_only: bool = False,
+        no_commit: bool = False,
+        status: str = "pending_confirmation",
+    ) -> int:
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO opencode_tasks (
+                    requester_speaker_id, requester_role, requester_name, requester_kind,
+                    transcript, task, confirmation_text, repo_key, repo_path,
+                    diagnosis_only, no_commit, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    requester_speaker_id,
+                    requester_role,
+                    requester_name,
+                    requester_kind,
+                    transcript,
+                    task,
+                    confirmation_text,
+                    repo_key,
+                    repo_path,
+                    1 if diagnosis_only else 0,
+                    1 if no_commit else 0,
+                    status,
+                ),
+            )
+            task_id = int(cur.lastrowid)
+            await db.commit()
+            return task_id
+
+    async def get_opencode_task(self, task_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM opencode_tasks WHERE id = ?", (int(task_id),)
+            )
+            return self._opencode_task_row_to_dict(await cur.fetchone())
+
+    async def list_opencode_tasks(
+        self,
+        limit: int = 50,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                f"SELECT * FROM opencode_tasks {where} ORDER BY id DESC LIMIT ?",
+                params,
+            )
+            rows = await cur.fetchall()
+        return [item for item in (self._opencode_task_row_to_dict(r) for r in rows) if item is not None]
+
+    async def get_active_opencode_task(self) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT * FROM opencode_tasks
+                WHERE status IN ('queued', 'running')
+                ORDER BY id DESC LIMIT 1
+                """
+            )
+            return self._opencode_task_row_to_dict(await cur.fetchone())
+
+    async def update_opencode_task(
+        self, task_id: int, **updates: Any
+    ) -> dict[str, Any] | None:
+        allowed = {
+            "status",
+            "result_summary",
+            "error",
+            "log_path",
+            "confirmation_text",
+            "confirmed_at",
+            "finished_at",
+            "task",
+            "repo_path",
+        }
+        sets: list[str] = []
+        params: list[Any] = []
+        for key, value in updates.items():
+            if key == "changed_files":
+                sets.append("changed_files_json = ?")
+                params.append(json.dumps(list(value or []), ensure_ascii=False))
+            elif key == "tests_passed":
+                sets.append("tests_passed = ?")
+                params.append(-1 if value is None else (1 if value else 0))
+            elif key in allowed:
+                sets.append(f"{key} = ?")
+                params.append(value)
+        if not sets:
+            return await self.get_opencode_task(task_id)
+        sets.append("updated_at = datetime('now', 'localtime')")
+        params.append(int(task_id))
+        async with self._connect() as db:
+            await db.execute(
+                f"UPDATE opencode_tasks SET {', '.join(sets)} WHERE id = ?", params
+            )
+            await db.commit()
+        return await self.get_opencode_task(task_id)
+
+    # ------------------------------------------------------------------
     # Dialogue Logs (Full traceability for adult & toddler Q&A)
     # ------------------------------------------------------------------
 

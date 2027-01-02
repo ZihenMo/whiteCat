@@ -34,6 +34,7 @@ ACTION_TOOL_NAMES = {
     "start_animal_game",
     "create_reminder",
     "manage_reminder",
+    "delegate_to_opencode_task",
 }
 INFORMATIONAL_TOOL_NAMES = {"get_weather", "web_search", "get_local_status"}
 
@@ -457,6 +458,46 @@ LLM_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_to_opencode_task",
+            "description": (
+                "把白猫自己的代码修复/重构/诊断任务委派给本机 opencode CLI（受控异步任务）。"
+                "只有成年用户明确点名“opencode”、明确要求白猫修自己/改程序，或明确说“报个 bug”时才可调用；"
+                "普通问答、闲聊、点歌、讲故事、天气查询绝对不能调用。"
+                "调用后系统只会先生成待确认动作并回读确认，用户明确确认（对/是的/改吧）后才会真正提交；"
+                "未得到用户确认前，绝不能声称已交给 opencode、已提交或已修好。"
+                "repo 必须使用配置的仓库白名单 key；diagnosis_only=只诊断不改代码；no_commit=只改文件不提交。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "目标仓库 key（必须在 companion.opencode_bridge.repos 白名单中）",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "用户要修复/重构/诊断的具体任务描述，用中文简洁复述用户原意",
+                    },
+                    "diagnosis_only": {
+                        "type": "boolean",
+                        "description": "是否只诊断、不修改任何文件，默认 false",
+                    },
+                    "no_commit": {
+                        "type": "boolean",
+                        "description": "是否只修改文件但不提交 git，默认 false",
+                    },
+                    "passphrase": {
+                        "type": "string",
+                        "description": "仅当用户口头提供了管理员口令时填写，否则留空",
+                    },
+                },
+                "required": ["repo", "task"],
+            },
+        },
+    },
 ]
 
 
@@ -585,7 +626,14 @@ class LMStudioClient:
             "7. 无意义输入契约（非常重要！）：当用户输入只是重复唤醒词、纯语气词或拟声词（如“嗯嗯”“啊呀”）、咿呀学语或完全无法理解的碎片时，"
             "不要猜测用户意图、不要输出一长串猜测或列举可能的意思、不要调用任何工具，只回复固定标记 [DROP]（不要附带任何其他文字或标点）。\n"
             "8. 对宝宝（约2岁幼儿）说话时，每次只回复1到2句简短口语；听不清楚或不确定时，每轮最多只问一次极短澄清（如“你在说什么呀？”），"
-            "如果上一轮已经问过澄清仍听不明白，就直接只回复 [DROP]，不要继续追问或反复猜测。"
+            "如果上一轮已经问过澄清仍听不明白，就直接只回复 [DROP]，不要继续追问或反复猜测。\n"
+            "9. opencode 开发任务边界（非常受限）：只有成年用户明确点名“opencode”、明确要求白猫修复/重构自己的代码程序，或明确说“报个 bug”时，才可调用 `delegate_to_opencode_task`；"
+            "普通问答、闲聊、点歌、讲故事、查天气都不属于开发任务，绝对不能调用该工具。"
+            "repo 只能填配置白名单里的仓库 key，task 用中文简短复述用户要求，按用户意图设置 diagnosis_only/no_commit。"
+            "该工具调用后只会先生成待确认动作并回读确认，必须等用户明确确认（对/是的/改吧）后系统才会真正提交；"
+            "未确认前不得声称已提交或已修好，严禁在回答里声称“已交给 opencode”“已提交”“已修好”或“正在执行”。"
+            "管理员门禁、仓库白名单、回读确认与超时取消都由系统运行时强制拦截，你不能绕过；"
+            "只有用户明确说“重启白猫”时才触发重启，绝不能自动重启，任务失败或超时要如实说明原因。"
         )
         role_category = normalize_speaker_role(role)
         if role_category in ROLE_TONE_TEMPLATES:
