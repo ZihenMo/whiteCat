@@ -47,6 +47,11 @@ class AudioConfig(BaseModel):
     max_volume_cap: float = Field(default=0.70, ge=0.10, le=1.0)
     default_volume: float = Field(default=0.50, ge=0.05, le=1.0)
     echo_cooldown_ms: int = Field(default=300, ge=50, le=2000)
+    echo_cancellation_enabled: bool = True
+    aec_filter_taps: int = Field(default=512, ge=64, le=2048)
+    aec_step_size: float = Field(default=0.35, ge=0.01, le=1.0)
+    aec_max_delay_ms: int = Field(default=450, ge=80, le=1000)
+    aec_erle_db: float = Field(default=10.0, ge=0.0, le=40.0)
     sample_rate: int = 16000
     activation_duck_ratio: float = Field(default=0.28, ge=0.05, le=0.70)
     barge_in_duck_ratio: float = Field(default=0.35, ge=0.05, le=0.80)

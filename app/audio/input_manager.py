@@ -19,7 +19,11 @@ from app.ai.wake_vad import (
     pcm_has_speech_energy,
     transcript_matches_wake_word,
 )
-from app.audio.echo_gate import suppress_playback_echo
+from app.audio.echo_gate import (
+    REFERENCE_SAMPLE_RATE,
+    AdaptiveEchoCanceller,
+    suppress_playback_echo,
+)
 from app.audio.player import list_audio_devices
 from app.audio.state_machine import InteractionStateMachine
 from app.config import AppConfig
@@ -32,6 +36,14 @@ _STREAM_INGEST_QUEUE_LIMIT = 64
 _STREAM_RECENT_AUDIO_SEC = 2.0
 _WAKE_OVERLAP_SEC = 0.04
 _WAKE_OVERLAP_MAX_AGE_SEC = 3.0
+_AEC_REFERENCE_TAIL_SEC = 0.15
+_AEC_SILENCE_RMS = 0.004
+
+
+def _pcm_rms(pcm: np.ndarray) -> float:
+    if pcm is None or pcm.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
 
 
 def pcm16_bytes_to_float32(raw_bytes: bytes) -> np.ndarray:
@@ -86,6 +98,8 @@ class AudioInputManager:
         self._ptt_busy: set[str] = set()
         self._active_stream_client: str | None = None
         self._playback_ref = getattr(self.sm.player, "playback_reference", None)
+        self._aec: AdaptiveEchoCanceller | None = None
+        self._last_ref_seq: int = -1
         self._input_duck_applied: bool = False
 
         self._conversation_active: bool = False
@@ -171,21 +185,61 @@ class AudioInputManager:
         if self._set_player_duck(1.0):
             await self.sm._emit("media_ducked", {"duck": 1.0, "status": self._player_status()})
 
-    def _condition_echo(self, pcm: np.ndarray) -> np.ndarray | None:
-        """Remove speaker echo using the playback reference; None means echo-only chunk."""
-        ref = self._playback_ref
-        if ref is None or pcm.size == 0:
-            return pcm
+    def _aec_enabled(self) -> bool:
+        return bool(getattr(self.config.audio, "echo_cancellation_enabled", True))
+
+    def _ensure_aec(self) -> AdaptiveEchoCanceller | None:
+        if not self._aec_enabled():
+            return None
+        if self._aec is None:
+            audio = self.config.audio
+            sample_rate = int(getattr(audio, "sample_rate", REFERENCE_SAMPLE_RATE) or REFERENCE_SAMPLE_RATE)
+            self._aec = AdaptiveEchoCanceller(
+                sample_rate=sample_rate,
+                filter_taps=int(getattr(audio, "aec_filter_taps", 512)),
+                max_delay_sec=max(0.05, float(getattr(audio, "aec_max_delay_ms", 450)) / 1000.0),
+                step_size=float(getattr(audio, "aec_step_size", 0.35)),
+            )
+        return self._aec
+
+    def _reset_aec(self) -> None:
+        aec = self._aec
+        if aec is not None:
+            aec.reset()
+
+    def _reference_age(self, ref: Any) -> float | None:
+        getter = getattr(ref, "last_append_age", None)
+        if not callable(getter):
+            return None
         try:
-            ref_rms = ref.recent_rms(0.6)
+            age = getter()
         except Exception:
-            return pcm
-        if ref_rms < 0.006:
-            return pcm
-        try:
-            ref_samples = ref.recent_samples(0.7)
-            estimate = suppress_playback_echo(pcm, ref_samples)
-        except Exception:
+            return None
+        return None if age is None else max(0.0, float(age))
+
+    def _reference_is_live(self, ref: Any) -> bool:
+        """True when the reference gained new playback audio since the previous chunk."""
+        seq = getattr(ref, "append_seq", None)
+        if not isinstance(seq, int):
+            return True
+        live = seq != self._last_ref_seq
+        self._last_ref_seq = seq
+        return live
+
+    def _legacy_echo_decision(
+        self,
+        pcm: np.ndarray,
+        ref_samples: np.ndarray,
+        *,
+        live: bool,
+    ) -> np.ndarray | None:
+        """Fallback delay+gain gate for chunks where the adaptive filter is not usable."""
+        estimate = suppress_playback_echo(pcm, ref_samples)
+        if estimate.gain == 0.0:
+            # Weak correlation: only drop while playback is actively appending audio
+            # (partial startup echo); stale references must not gate user speech.
+            if live and estimate.echo_dominated:
+                return None
             return pcm
         if estimate.echo_dominated:
             logger.debug(
@@ -197,9 +251,74 @@ class AudioInputManager:
                 estimate.lag_samples,
             )
             return None
-        if estimate.gain != 0.0 and estimate.residual.size == pcm.size:
+        if estimate.residual.size == pcm.size:
             return estimate.residual
         return pcm
+
+    def _condition_echo(self, pcm: np.ndarray) -> np.ndarray | None:
+        """Remove speaker echo using the playback reference; None means echo-only chunk."""
+        ref = self._playback_ref or getattr(getattr(self.sm, "player", None), "playback_reference", None)
+        if ref is None or pcm.size == 0:
+            return pcm
+        try:
+            ref_rms = ref.recent_rms(0.6)
+        except Exception:
+            return pcm
+        aec = self._ensure_aec()
+        if ref_rms < 0.006:
+            if aec is not None:
+                aec.reset()
+            return pcm
+        live = self._reference_is_live(ref)
+        max_delay_sec = (
+            aec.max_delay_samples / float(aec.sample_rate)
+            if aec is not None
+            else float(getattr(self.config.audio, "aec_max_delay_ms", 450)) / 1000.0
+        )
+        age = self._reference_age(ref)
+        if age is not None and age > max_delay_sec + _AEC_REFERENCE_TAIL_SEC:
+            # No playback audio for longer than the in-flight delay plus reverb tail:
+            # the remaining reference is stale and must not shape the mic signal.
+            if aec is not None:
+                aec.reset()
+            return pcm
+        if _pcm_rms(pcm) < _AEC_SILENCE_RMS:
+            if aec is not None:
+                aec.process(pcm, ref.recent_samples(1.0))
+            return pcm
+        try:
+            if aec is not None:
+                ref_samples = ref.recent_samples(1.0)
+                estimate = aec.process(pcm, ref_samples)
+                if not estimate.aec_active:
+                    if estimate.low_confidence:
+                        return pcm
+                    return self._legacy_echo_decision(pcm, ref_samples, live=live)
+                if estimate.echo_dominated:
+                    logger.debug(
+                        "[AEC] drop ref_rms=%.4f mic_rms=%.4f res_rms=%.4f lag=%d erle=%.1fdB",
+                        estimate.ref_rms,
+                        estimate.mic_rms,
+                        estimate.residual_rms,
+                        estimate.lag_samples,
+                        estimate.erle_db,
+                    )
+                    return None
+                erle_target = float(getattr(self.config.audio, "aec_erle_db", 10.0))
+                if estimate.erle_db < erle_target:
+                    logger.debug(
+                        "[AEC] weak cancellation erle=%.1fdB target=%.1fdB lag=%d",
+                        estimate.erle_db,
+                        erle_target,
+                        estimate.lag_samples,
+                    )
+                if estimate.residual.size == pcm.size:
+                    return estimate.residual
+                return pcm
+            ref_samples = ref.recent_samples(0.7)
+            return self._legacy_echo_decision(pcm, ref_samples, live=live)
+        except Exception:
+            return pcm
 
     # ------------------------------------------------------------------
     # WebSocket Push-to-Talk (Direct to ASR, bypasses Wake Word)
@@ -687,6 +806,7 @@ class AudioInputManager:
         self._stream_recent_audio_samples.pop(client_id, None)
         self._cue_held_chunks.pop(client_id, None)
         self._clear_wake_overlap(client_id)
+        self._reset_aec()
         self.kws.reset()
         self.vad.reset()
         logger.info(
@@ -713,6 +833,7 @@ class AudioInputManager:
         self._stream_recent_audio_samples.pop(client_id, None)
         self._cue_held_chunks.pop(client_id, None)
         self._clear_wake_overlap(client_id)
+        self._reset_aec()
         ingest = self._stream_ingest_tasks.pop(client_id, None)
         self._stream_ingest_busy.discard(client_id)
         if ingest is not None and not ingest.done():
