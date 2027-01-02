@@ -102,6 +102,16 @@ class ReminderConfig(BaseModel):
     rare_days_since_last: int = Field(default=3, ge=1, le=30)
 
 
+class VoiceprintConfig(BaseModel):
+    enabled: bool = True
+    model_path: str = "models/voiceprint.onnx"
+    match_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
+    min_audio_sec: float = Field(default=0.6, ge=0.1, le=5.0)
+    sample_rate: int = 16000
+    input_name: str = ""
+    output_name: str = ""
+
+
 class MediaConfig(BaseModel):
     data_dir: str = "data"
     enable_bilibili_search: bool = True
@@ -121,6 +131,7 @@ class AppConfig(BaseModel):
     voice_models: VoiceModelsConfig = Field(default_factory=VoiceModelsConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
     reminders: ReminderConfig = Field(default_factory=ReminderConfig)
+    voiceprint: VoiceprintConfig = Field(default_factory=VoiceprintConfig)
 
     def resolve_path(self, raw_path: str | Path) -> Path:
         p = Path(raw_path)

@@ -7,8 +7,15 @@ from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app import __version__
+from app.ai.speaker_age import SPEAKER_ROLES, normalize_role_name
+from app.ai.voiceprint import (
+    decode_pcm16_base64,
+    decode_pcm16_bytes,
+    decode_wav_bytes,
+)
 from app.runtime import detect_lan_ip
 
 router = APIRouter(prefix="/api", tags=["settings"])
@@ -61,6 +68,13 @@ async def health(request: Request) -> dict[str, Any]:
                 "detail": llm_detail,
                 "disable_thinking": rt.config.llm.disable_thinking,
                 "thinking_budget_tokens": rt.config.llm.thinking_budget_tokens,
+            },
+            "voiceprint": {
+                "ready": bool(getattr(getattr(rt.state_machine, "voiceprint", None), "is_ready", False)),
+                "detail": str(getattr(getattr(rt.state_machine, "voiceprint", None), "detail", "")),
+                "threshold": float(
+                    getattr(getattr(rt.state_machine, "voiceprint", None), "threshold", 0.6)
+                ),
             },
         },
         "local_mic": {
@@ -152,6 +166,249 @@ async def upload_voice_ref(request: Request, file: UploadFile = File(...)) -> di
     target.write_bytes(data)
     rt.config.voice_models.cosyvoice_ref_audio = str(target)
     return {"ok": True, "path": str(target), "bytes": len(data)}
+
+
+class SpeakerCreatePayload(BaseModel):
+    name: str
+    role: str = "adult"
+
+
+_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+def _voiceprint_engine(rt: Any) -> Any:
+    return getattr(rt.state_machine, "voiceprint", None)
+
+
+def _public_speaker(speaker: dict[str, Any]) -> dict[str, Any]:
+    embedding = speaker.get("embedding")
+    return {
+        "id": int(speaker.get("id") or 0),
+        "name": str(speaker.get("name") or ""),
+        "role": str(speaker.get("role") or ""),
+        "sample_count": int(speaker.get("sample_count") or 0),
+        "created_at": str(speaker.get("created_at") or ""),
+        "updated_at": str(speaker.get("updated_at") or ""),
+        "has_embedding": bool(embedding),
+        "embedding_dim": len(embedding) if embedding else 0,
+    }
+
+
+def _validate_audio_range(pcm: Any, sample_rate: int) -> tuple[Any, int]:
+    if sample_rate < 8000 or sample_rate > 48000:
+        raise HTTPException(status_code=400, detail="采样率需在 8000–48000 Hz 之间")
+    if pcm is None or len(pcm) == 0:
+        raise HTTPException(status_code=400, detail="音频为空")
+    return pcm, int(sample_rate)
+
+
+async def _extract_audio(request: Request) -> tuple[Any, int]:
+    """Parse uploaded WAV/PCM16 audio from JSON base64 or multipart form data."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if content_type.startswith("multipart/form-data") or content_type.startswith(
+        "application/x-www-form-urlencoded"
+    ):
+        try:
+            form = await request.form()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="无法解析表单音频数据") from exc
+        sample_rate = 16000
+        raw_sr = form.get("sample_rate")
+        if raw_sr is not None and str(raw_sr).strip() != "":
+            try:
+                sample_rate = int(str(raw_sr))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="sample_rate 无效") from exc
+        upload = form.get("file") or form.get("audio") or form.get("sample")
+        if upload is None:
+            for _key, value in form.multi_items():
+                if hasattr(value, "read"):
+                    upload = value
+                    break
+        if upload is None:
+            raise HTTPException(status_code=400, detail="缺少音频文件（file 字段）")
+        if hasattr(upload, "read"):
+            raw = await upload.read()
+        elif isinstance(upload, (bytes, bytearray)):
+            raw = bytes(upload)
+        else:
+            try:
+                pcm, sr = decode_pcm16_base64(str(upload), sample_rate)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return _validate_audio_range(pcm, sr)
+        if not raw:
+            raise HTTPException(status_code=400, detail="缺少音频文件")
+        if len(raw) > _MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=400, detail="音频文件过大（最多 8MB）")
+        try:
+            if raw[:4] == b"RIFF":
+                pcm, sr = decode_wav_bytes(raw)
+            else:
+                pcm, sr = decode_pcm16_bytes(raw, sample_rate)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _validate_audio_range(pcm, sr)
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail="请求体必须是 JSON 或 multipart/form-data"
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON 请求体格式错误")
+    audio_text = (
+        body.get("audio_base64")
+        or body.get("pcm_base64")
+        or body.get("audio")
+        or body.get("pcm")
+    )
+    if not isinstance(audio_text, str) or not audio_text.strip():
+        raise HTTPException(status_code=400, detail="缺少音频数据（audio_base64 / pcm_base64）")
+    try:
+        sample_rate = int(body.get("sample_rate") or 16000)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="sample_rate 无效") from exc
+    try:
+        pcm, sr = decode_pcm16_base64(audio_text, sample_rate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _validate_audio_range(pcm, sr)
+
+
+@router.get("/speakers")
+async def list_speakers(request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    speakers = await rt.repo.list_speakers()
+    engine = _voiceprint_engine(rt)
+    return {
+        "count": len(speakers),
+        "speakers": [_public_speaker(s) for s in speakers],
+        "engine": {
+            "ready": bool(getattr(engine, "is_ready", False)),
+            "detail": str(getattr(engine, "detail", "")),
+            "threshold": float(getattr(engine, "threshold", 0.6)),
+        },
+    }
+
+
+@router.post("/speakers")
+async def create_speaker(payload: SpeakerCreatePayload, request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    cleaned_name = (payload.name or "").strip()
+    if not cleaned_name:
+        raise HTTPException(status_code=400, detail="成员名称不能为空")
+    if len(cleaned_name) > 40:
+        raise HTTPException(status_code=400, detail="成员名称过长（最多 40 字）")
+    cleaned_role = normalize_role_name(payload.role)
+    if cleaned_role not in SPEAKER_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"角色无效，可选值：{'/'.join(SPEAKER_ROLES)}",
+        )
+    try:
+        created = await rt.repo.create_speaker(name=cleaned_name, role=cleaned_role)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "speaker": _public_speaker(created)}
+
+
+@router.get("/speakers/current")
+async def current_speaker(request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    info = getattr(rt.state_machine, "last_speaker_info", None) or {}
+    return {"speaker": info if info else None}
+
+
+@router.post("/speakers/identify")
+async def identify_speaker_endpoint(request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    engine = _voiceprint_engine(rt)
+    threshold = float(getattr(engine, "threshold", 0.6))
+    pcm, sample_rate = await _extract_audio(request)
+    if engine is None or not getattr(engine, "is_ready", False):
+        return {
+            "matched": False,
+            "speaker": None,
+            "confidence": 0.0,
+            "threshold": threshold,
+            "reason": "engine_not_ready",
+            "detail": str(getattr(engine, "detail", "") if engine is not None else ""),
+        }
+    profiles = await rt.repo.list_speakers()
+    result = engine.match(pcm, profiles, threshold=threshold, sample_rate=sample_rate)
+    matched_speaker = None
+    if result.matched:
+        found = next(
+            (p for p in profiles if int(p.get("id") or 0) == int(result.speaker_id or 0)),
+            None,
+        )
+        matched_speaker = (
+            _public_speaker(found)
+            if found is not None
+            else {
+                "id": result.speaker_id,
+                "name": result.name,
+                "role": result.role,
+            }
+        )
+    return {
+        "matched": bool(result.matched),
+        "speaker": matched_speaker,
+        "confidence": round(float(result.confidence), 4),
+        "threshold": threshold,
+        "reason": result.reason,
+    }
+
+
+@router.post("/speakers/{speaker_id}/samples")
+async def add_speaker_sample(speaker_id: int, request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    existing = await rt.repo.get_speaker(speaker_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="家庭成员不存在")
+    engine = _voiceprint_engine(rt)
+    if engine is None or not getattr(engine, "is_ready", False):
+        detail = str(getattr(engine, "detail", "") if engine is not None else "") or "声纹模型未就绪"
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"声纹引擎未就绪：{detail}；请将声纹模型放到 config.yaml 的 "
+                "voiceprint.model_path 后重启"
+            ),
+        )
+    pcm, sample_rate = await _extract_audio(request)
+    duration_sec = len(pcm) / float(sample_rate)
+    min_sec = float(getattr(engine, "min_audio_sec", 0.6))
+    if duration_sec < min_sec:
+        raise HTTPException(
+            status_code=400,
+            detail=f"音频过短（{duration_sec:.2f}s），至少需要 {min_sec:.1f}s 才能稳定提取声纹",
+        )
+    embedding = engine.embed(pcm, sample_rate)
+    if embedding is None:
+        raise HTTPException(status_code=400, detail="无法提取声纹（模型推理失败或音频无效）")
+    try:
+        updated = await rt.repo.add_speaker_sample(speaker_id, embedding.tolist())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="家庭成员不存在")
+    return {
+        "ok": True,
+        "speaker": _public_speaker(updated),
+        "sample_count": updated["sample_count"],
+    }
+
+
+@router.delete("/speakers/{speaker_id}")
+async def delete_speaker(speaker_id: int, request: Request) -> dict[str, Any]:
+    rt = request.app.state.runtime
+    deleted = await rt.repo.delete_speaker(speaker_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="家庭成员不存在")
+    return {"ok": True, "deleted": int(speaker_id)}
 
 
 @router.get("/certs/root-ca")

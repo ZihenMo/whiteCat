@@ -20,6 +20,7 @@ import pytest
 
 from app.ai.fast_router import route_fast_path
 from app.ai.llm import LLMResponse
+from app.ai.voiceprint import VoiceprintEngine
 from app.audio.input_manager import AudioInputManager
 from app.audio.player import AudioPlayer, NullAudioSink
 from app.audio.state_machine import InteractionStateMachine
@@ -996,3 +997,209 @@ async def test_dropped_and_wake_only_results_renew_active_window():
     assert im._conversation_deadline is not None
     assert im._conversation_deadline > second
     await im._end_conversation(reason="test_cleanup", set_idle=True)
+
+
+# ---------------------------------------------------------------------------
+# Voiceprint identity, role-aware LLM tone, and per-identity dedupe
+# ---------------------------------------------------------------------------
+
+
+class _ToneVoiceprintProvider:
+    is_ready = True
+    detail = "fake-tone-provider"
+
+    def embed(self, pcm: np.ndarray) -> np.ndarray | None:
+        arr = np.asarray(pcm, dtype=np.float32).ravel()
+        if arr.size == 0:
+            return None
+        windowed = arr * np.hanning(arr.size).astype(np.float32)
+        spec = np.abs(np.fft.rfft(windowed))
+        peak = float(np.fft.rfftfreq(arr.size, 1.0 / 16000.0)[int(np.argmax(spec))])
+        if abs(peak - 220.0) <= 40.0:
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        if abs(peak - 440.0) <= 40.0:
+            return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+
+class _VoiceStubTTS:
+    name = "stub"
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+
+    async def synthesize(self, text: str, *, speed: float | None = None, poetic: bool = False):
+        self.spoken.append(text)
+        return np.zeros(1600, dtype=np.float32), 16000
+
+
+class _ScriptedTextASR:
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+        return self.text
+
+
+def _tone(freq: float, seconds: float = 1.0, sr: int = 16000) -> np.ndarray:
+    t = np.linspace(0.0, seconds, int(sr * seconds), endpoint=False, dtype=np.float32)
+    return (0.25 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+class _CapturingLLM:
+    def __init__(self, replies: list[str] | None = None) -> None:
+        self.kwargs: list[dict[str, Any]] = []
+        self.replies = list(replies or ["好的，知道了。"])
+
+    async def probe_models(self) -> list[str]:
+        return ["qwen4-35b-a3b"]
+
+    async def chat_with_tools(self, user_text: str, **kwargs: Any) -> LLMResponse:
+        self.kwargs.append(dict(kwargs))
+        reply = self.replies.pop(0) if self.replies else "好的，知道了。"
+        return LLMResponse(reply_text=reply, model_id="stub")
+
+
+async def _make_voiceprint_sm(
+    tmp_path: Path,
+    llm: Any,
+    asr_text: str,
+    *,
+    with_provider: bool = True,
+):
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    tts = _VoiceStubTTS()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_ScriptedTextASR(asr_text),  # type: ignore[arg-type]
+        tts=tts,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    if with_provider:
+        sm.voiceprint = VoiceprintEngine(cfg, provider=_ToneVoiceprintProvider())
+    return sm, repo, tts
+
+
+@pytest.mark.asyncio
+async def test_voiceprint_identity_flows_to_llm_logs_and_dialogues(tmp_path: Path):
+    """AC-4: voiceprint match passes speaker id/name/role to LLM and persists them in dialogue_logs."""
+    llm = _CapturingLLM()
+    sm, repo, _ = await _make_voiceprint_sm(tmp_path, llm, "讲个笑话")
+    mom = await repo.create_speaker(name="妈妈", role="adult_female", embedding=[1.0, 0.0, 0.0])
+    dad = await repo.create_speaker(name="爸爸", role="elderly", embedding=[0.0, 1.0, 0.0])
+
+    res = await sm.handle_audio_utterance(_tone(220.0), sample_rate=16000, source="ptt")
+    assert res["route"] == "llm"
+    assert res["speaker"] == "adult"
+    assert res["speaker_id"] == mom["id"]
+    assert res["speaker_role"] == "adult_female"
+    assert res["speaker_name"] == "妈妈"
+    assert llm.kwargs[0]["speaker_kind"] == "adult"
+    assert llm.kwargs[0]["speaker_role"] == "adult_female"
+    assert llm.kwargs[0]["speaker_name"] == "妈妈"
+    assert "妈妈" in llm.kwargs[0]["speaker_hint"]
+    assert sm.last_speaker_info["speaker_id"] == mom["id"]
+
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["speaker_id"] == mom["id"]
+    assert logs[0]["speaker_role"] == "adult_female"
+    assert logs[0]["speaker_name"] == "妈妈"
+    assert logs[0]["speaker_kind"] == "adult"
+
+    # Elderly enrolled member gets the respectful/slow tone role and stays adult-kind.
+    sm.asr = _ScriptedTextASR("为什么天空是蓝色的")  # type: ignore[assignment]
+    res2 = await sm.handle_audio_utterance(_tone(440.0), sample_rate=16000, source="ptt")
+    assert res2["route"] == "llm"
+    assert res2["speaker"] == "adult"
+    assert res2["speaker_id"] == dad["id"]
+    assert res2["speaker_role"] == "elderly"
+    assert llm.kwargs[1]["speaker_role"] == "elderly"
+    assert "放慢" in llm.kwargs[1]["speaker_hint"]
+    assert "尊重" in llm.kwargs[1]["speaker_hint"]
+    logs2 = await repo.list_dialogues(limit=5)
+    assert logs2[0]["speaker_role"] == "elderly"
+    assert logs2[0]["speaker_name"] == "爸爸"
+
+
+@pytest.mark.asyncio
+async def test_voiceprint_child_role_passes_child_tone_and_caps_reply(tmp_path: Path):
+    llm = _CapturingLLM(["第一句。第二句！第三句？"])
+    sm, repo, tts = await _make_voiceprint_sm(tmp_path, llm, "鹅鹅鹅")
+    child = await repo.create_speaker(name="宝宝", role="child", embedding=[1.0, 0.0, 0.0])
+
+    res = await sm.handle_audio_utterance(_tone(220.0), sample_rate=16000, source="ptt")
+    assert res["route"] == "llm"
+    assert res["speaker"] == "toddler"
+    assert res["speaker_id"] == child["id"]
+    assert res["speaker_role"] == "child"
+    assert llm.kwargs[0]["speaker_role"] == "child"
+    assert "1到2句" in llm.kwargs[0]["speaker_hint"]
+    assert tts.spoken[-1] == "第一句。第二句！"
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["speaker_id"] == child["id"]
+    assert logs[0]["speaker_role"] == "child"
+    assert logs[0]["speaker_kind"] == "toddler"
+
+
+@pytest.mark.asyncio
+async def test_dedupe_cache_is_isolated_by_speaker_identity(tmp_path: Path):
+    llm = _CapturingLLM(["好的，今天晴。"])
+    sm, repo, _ = await _make_voiceprint_sm(tmp_path, llm, "今天天气怎么样")
+    mom = await repo.create_speaker(name="妈妈", role="adult_female", embedding=[1.0, 0.0, 0.0])
+    dad = await repo.create_speaker(name="爸爸", role="adult_male", embedding=[0.0, 1.0, 0.0])
+
+    first = await sm.handle_audio_utterance(_tone(220.0), sample_rate=16000, source="web_ptt")
+    assert first["route"] == "llm"
+    assert len(llm.kwargs) == 1
+
+    # Same sentence from a different family member must NOT hit the first member's dedupe cache.
+    dad_res = await sm.handle_audio_utterance(_tone(440.0), sample_rate=16000, source="web_ptt")
+    assert dad_res["route"] == "llm"
+    assert dad_res["speaker_id"] == dad["id"]
+    assert len(llm.kwargs) == 2
+
+    # Repeating within the window as the same member is still deduped.
+    repeat = await sm.handle_audio_utterance(_tone(220.0), sample_rate=16000, source="web_ptt")
+    assert repeat["dropped"] is True
+    assert repeat["reason"] == "noise_repeat"
+    assert len(llm.kwargs) == 2
+
+    dropped = await repo.list_dialogues(limit=5, status="dropped")
+    assert dropped[0]["speaker_id"] == mom["id"]
+    assert dropped[0]["speaker_role"] == "adult_female"
+    assert dropped[0]["speaker_name"] == "妈妈"
+
+
+@pytest.mark.asyncio
+async def test_missing_voiceprint_model_degrades_to_legacy_f0_without_crash(tmp_path: Path):
+    """AC-3: missing model keeps startup/flow working, is_ready=False, falls back to classify_speaker."""
+    llm = _CapturingLLM()
+    sm, repo, _ = await _make_voiceprint_sm(
+        tmp_path, llm, "讲个笑话", with_provider=False
+    )
+    assert sm.voiceprint.is_ready is False
+    assert sm.voiceprint.detail
+
+    res = await sm.handle_audio_utterance(_tone(135.0), sample_rate=16000, source="ptt")
+    assert res["route"] == "llm"
+    assert res["speaker"] == "adult"
+    assert res["speaker_id"] is None
+    assert res["speaker_role"] == "adult"
+    assert llm.kwargs[0]["speaker_role"] == "adult"
+    logs = await repo.list_dialogues(limit=5)
+    assert logs[0]["speaker_kind"] == "adult"
+    assert logs[0]["speaker_id"] is None
+    assert logs[0]["speaker_role"] == "adult"
