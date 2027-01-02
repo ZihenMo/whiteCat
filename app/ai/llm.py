@@ -126,6 +126,7 @@ def is_drop_marker(text: str) -> bool:
     if not text:
         return False
     cleaned = _MARKDOWN_RE.sub("", strip_thinking_tags(text)).strip()
+    cleaned = cleaned.strip("\"'“”‘’`「」『』").strip()
     if not cleaned:
         return False
     return bool(_DROP_MARKER_RE.fullmatch(cleaned))

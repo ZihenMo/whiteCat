@@ -932,6 +932,43 @@ async def test_rule_gate_drops_wake_only_repeat_filler_and_logs_reasons(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_single_meaningful_character_reaches_llm_instead_of_being_dropped(tmp_path: Path):
+    """Single meaningful answers (好/要) reach the LLM; single ono/filler noise stays dropped."""
+    llm = _ScriptedReplyLLM(["好呀。", "要。"])
+    sm, repo, tts = await _make_gate_sm(tmp_path, llm)
+
+    first = await sm.handle_text_command("好")
+    assert first.get("dropped") is not True
+    assert first["route"] == "llm"
+    assert len(llm.calls) == 1
+
+    second = await sm.handle_text_command("要")
+    assert second.get("dropped") is not True
+    assert second["route"] == "llm"
+    assert len(llm.calls) == 2
+    assert tts.spoken == ["好呀。", "要。"]
+
+    for noise_text in ("啊", "喵"):
+        noise = await sm.handle_text_command(noise_text)
+        assert noise["dropped"] is True, noise_text
+        assert noise["reason"] == "meaningless", noise_text
+
+    ok_logs = await repo.list_dialogues(limit=20, status="ok")
+    ok_texts = [row["transcript"] for row in ok_logs]
+    assert "好" in ok_texts and "要" in ok_texts
+    dropped = await repo.list_dialogues(limit=20, status="dropped")
+    assert any(row["reason"] == "meaningless" for row in dropped)
+
+
+def test_drop_marker_tolerates_quotes_and_surrounding_whitespace():
+    from app.ai.llm import is_drop_marker
+
+    for variant in ("[DROP]", " [DROP] ", "[DROP]。", '"[DROP]"', "“[DROP]”", "「[DROP]」"):
+        assert is_drop_marker(variant) is True, variant
+    assert is_drop_marker("好的，懂了") is False
+
+
+@pytest.mark.asyncio
 async def test_llm_drop_marker_skips_tts_and_returns_to_listening(tmp_path: Path):
     """AC-5: a model [DROP] reply is never synthesized/spoken and resumes listening state."""
     llm = _ScriptedReplyLLM(["[DROP]"])

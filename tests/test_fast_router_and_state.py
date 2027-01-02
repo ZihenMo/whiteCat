@@ -659,7 +659,17 @@ def test_chat_mode_enter_and_exit_phrases_route_fast_without_false_positive():
         assert action is not None, phrase
         assert action.kind == "conversation_enter_chat", phrase
 
-    for phrase in ["不聊了", "结束陪聊", "结束聊天", "别聊了", "睡觉吧", "白猫，不聊了。"]:
+    for phrase in [
+        "不聊了",
+        "结束陪聊",
+        "结束聊天",
+        "结束聊天模式",
+        "退出陪聊模式",
+        "停止陪聊模式",
+        "别聊了",
+        "睡觉吧",
+        "白猫，不聊了。",
+    ]:
         action = route_fast_path(phrase, [])
         assert action is not None, phrase
         assert action.kind == "conversation_exit_chat", phrase

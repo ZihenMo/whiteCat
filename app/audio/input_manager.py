@@ -228,9 +228,13 @@ class AudioInputManager:
         chunks = self._ptt_buffers.pop(client_id, [])
         if not chunks:
             await self._restore_input_duck()
-            if self._conversation_active and self._conversation_enabled():
+            if self._conversation_active and (
+                self._conversation_enabled() or self._conversation_mode == "chat"
+            ):
                 await self._wait_echo_cooldown()
                 await self._arm_conversation(client_id, via="ptt_resume", log_event="renewed")
+            elif self._conversation_active:
+                await self._end_conversation(reason="ptt_empty", set_idle=True)
             else:
                 await self.sm._set_state("IDLE")
             return {"status": "empty"}

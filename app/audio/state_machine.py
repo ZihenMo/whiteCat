@@ -65,6 +65,7 @@ _MEANINGLESS_FILLER_CHARS = set(
     "嗯啊呃哦唔唉额呵哼嘿喂呀哇哈哟呦噢喔耶咿呜啦嘛呢吧呐咯嘞嗷诶欸咦嘻"
 )
 _MEANINGLESS_ONO_RE = re.compile(r"^(?:哈|嘿|呵|嘻|呜|嗷|喵|汪|咿|呀|啊|哦|嗯|呃|额|唔|唉|耶|哟)+$")
+_MEANINGLESS_ONO_CHARS = set("哈嘿呵嘻呜嗷喵汪咿呀啊哦嗯呃额唔唉耶哟")
 _TODDLER_CLARIFY_WINDOW_SEC = 20.0
 _TODDLER_CLARIFY_RE = re.compile(
     r"(?:你在说什么|你说的是什么|你说什么|什么意思|没听清|没听懂|想说什么|要说什么|再说一遍|再说一次|是哪个|哪一个|哪个呀)"
@@ -82,14 +83,19 @@ def _transcripts_similar(a: str, b: str) -> bool:
 
 
 def _is_meaningless_transcript(cleaned: str) -> bool:
-    """True for pure interjections, onomatopoeia, or bare single-character noise."""
+    """True for pure interjections, onomatopoeia, or single-character ono noise.
+
+    Single meaningful Han characters (e.g. 好/要/不/对) are real answers to a toddler's
+    questions and must fall through to the LLM; unvoiced single-char hallucinations are
+    filtered earlier by `handle_audio_utterance`.
+    """
     if not cleaned:
         return True
     if all(ch in _MEANINGLESS_FILLER_CHARS for ch in cleaned):
         return True
     if _MEANINGLESS_ONO_RE.fullmatch(cleaned):
         return True
-    if len(cleaned) == 1 and re.fullmatch(r"[\u4e00-\u9fff]", cleaned):
+    if len(cleaned) == 1 and cleaned in _MEANINGLESS_ONO_CHARS:
         return True
     return False
 
@@ -1401,6 +1407,7 @@ class InteractionStateMachine:
             logger.warning("Hard stop interrupt failed", exc_info=True)
         self.is_speaking = False
         self.follow_up_active = False
+        self.chat_mode_active = False
         self._echo_unlock_at = 0.0
         if self.state != "RECORDING_CLIP":
             await self._set_state("IDLE", "已停止")

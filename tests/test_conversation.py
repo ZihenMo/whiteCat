@@ -896,6 +896,65 @@ async def test_chat_mode_timeout_plays_chat_exit_once_and_requires_rewake():
 
 
 @pytest.mark.asyncio
+async def test_empty_ptt_in_chat_mode_rearms_timer_even_when_follow_up_disabled():
+    """CHAT keeps its timeout after an empty PTT turn regardless of the follow-up switch."""
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    im._chat_mode_timeout_sec = lambda: 0.06  # type: ignore[method-assign]
+    im.config.companion.continuous_conversation_enabled = False
+    im.start_continuous_client("c1")
+
+    await im._arm_conversation("c1", via="wake", mode="chat", play_cue=True)
+    assert sm.player.cues == ["chat_enter"]
+    await im.start_ptt("c1")
+    assert im._conversation_deadline is None  # paused while PTT is held
+    res = await im.stop_ptt("c1")
+    assert res == {"status": "empty"}
+    assert im.conversation_active is True
+    assert im.conversation_mode == "chat"
+    assert im._conversation_deadline is not None
+    assert im._conversation_timer_task is not None
+
+    await asyncio.sleep(0.15)
+    assert im.conversation_active is False
+    assert im.conversation_mode == "follow_up"
+    assert sm.state == "IDLE"
+    assert sm.player.cues == ["chat_enter", "chat_exit"]
+    assert sm.player.cues.count("chat_exit") == 1
+    assert any(
+        event == "conversation_state"
+        and data.get("active") is False
+        and data.get("reason") == "timeout"
+        and data.get("mode") == "chat"
+        for event, data in sm.events
+    )
+    im.stop_continuous_client("c1")
+
+
+@pytest.mark.asyncio
+async def test_empty_ptt_rebuilds_deadline_with_default_follow_up_window():
+    """With the default switch on, an empty PTT release still rebuilds the follow-up deadline."""
+    sm = _FakeSM()
+    im = _make_manager(sm)
+    im._follow_up_window_sec = lambda: 1.5  # type: ignore[method-assign]
+    await im._arm_conversation("c1", via="ptt")
+    first = im._conversation_deadline
+    assert first is not None
+
+    await im.start_ptt("c1")
+    assert im._conversation_deadline is None
+    await asyncio.sleep(0.01)
+    res = await im.stop_ptt("c1")
+    assert res == {"status": "empty"}
+    assert im.conversation_active is True
+    assert im.conversation_mode == "follow_up"
+    assert im._conversation_deadline is not None
+    assert im._conversation_deadline > first
+    assert im._conversation_timer_task is not None
+    await im._end_conversation(reason="test_cleanup", set_idle=True)
+
+
+@pytest.mark.asyncio
 async def test_dropped_and_wake_only_results_renew_active_window():
     """AC-4: dropped/wake-only utterances renew the active window instead of ending it."""
     sm = _FakeSM()
