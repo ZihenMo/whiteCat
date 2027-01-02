@@ -97,10 +97,26 @@ CREATE TABLE IF NOT EXISTS dialogue_logs (
     error TEXT NOT NULL DEFAULT '',
     meta_json TEXT NOT NULL DEFAULT '{}',
     latency_ms INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    status TEXT NOT NULL DEFAULT 'ok',
+    reason TEXT NOT NULL DEFAULT '',
+    speaker_id INTEGER,
+    speaker_role TEXT NOT NULL DEFAULT '',
+    speaker_name TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_dialogue_logs_created_at ON dialogue_logs(created_at);
+
+CREATE TABLE IF NOT EXISTS speakers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'adult'
+        CHECK(role IN ('adult', 'adult_male', 'adult_female', 'elderly', 'child')),
+    embedding BLOB,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
 
 CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +159,11 @@ _DIALOGUE_LOG_COLUMNS = {
     "used_fallback": "INTEGER NOT NULL DEFAULT 0",
     "error": "TEXT NOT NULL DEFAULT ''",
     "meta_json": "TEXT NOT NULL DEFAULT '{}'",
+    "status": "TEXT NOT NULL DEFAULT 'ok'",
+    "reason": "TEXT NOT NULL DEFAULT ''",
+    "speaker_id": "INTEGER",
+    "speaker_role": "TEXT NOT NULL DEFAULT ''",
+    "speaker_name": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -157,10 +178,31 @@ async def _ensure_dialogue_log_columns(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_dialogue_logs_speaker ON dialogue_logs(speaker_kind)"
     )
     await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dialogue_logs_speaker_id ON dialogue_logs(speaker_id)"
+    )
+    await db.execute(
         """
         UPDATE dialogue_logs
         SET speaker_kind = substr(source, instr(source, ':') + 1)
         WHERE speaker_kind = '' AND instr(source, ':') > 0
+        """
+    )
+
+
+async def _ensure_speakers_table(db: aiosqlite.Connection) -> None:
+    """Idempotently create the speakers table for databases initialized before voiceprint enrollment."""
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS speakers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'adult'
+                CHECK(role IN ('adult', 'adult_male', 'adult_female', 'elderly', 'child')),
+            embedding BLOB,
+            sample_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
         """
     )
 
@@ -212,6 +254,7 @@ async def init_database(db_path: Path, seed_poems: bool = True) -> None:
         await db.executescript(SCHEMA_SQL)
         await _ensure_tracks_music_category(db)
         await _ensure_dialogue_log_columns(db)
+        await _ensure_speakers_table(db)
         # Ensure default weekly rotation playlist exists
         await db.execute(
             """

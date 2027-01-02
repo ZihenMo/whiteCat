@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 from openai import AsyncOpenAI
 
+from app.ai.speaker_age import normalize_speaker_role
 from app.ai.time_context import format_date_reference, format_lunar_for_prompt, format_now_for_prompt
 from app.config import AppConfig
 
@@ -51,6 +52,22 @@ _REASONING_LEAK_RE = re.compile(
 )
 _DIRECT_REPLY_HINT = "请直接输出给用户的最终中文口语回答，不要输出任何思考、分析、意图推测或工具过程。"
 _EMPTY_REPLY_FALLBACK = "这个问题我暂时没想好，换个说法再问我一次吧。"
+
+# Role-specific tone templates injected into the system prompt by speaker identity.
+ROLE_TONE_TEMPLATES: dict[str, str] = {
+    "adult": (
+        "成年人角色口吻：以自然、真诚、简洁的成年人口语直接回答（约80到220字，适合语音播报；"
+        "讲故事时300到600字完整故事），不哄宝宝、不使用童语叠词。"
+    ),
+    "elderly": (
+        "老人角色口吻：语速放慢、措辞尊重清楚，用简短明白的句子耐心说明，"
+        "必要时重复关键信息，避免术语和跳跃式表达。"
+    ),
+    "child": (
+        "孩子角色口吻：只用1到2句温和、有画面感的简短口语回应，每句不超过20字（总长不超过40字），"
+        "禁止输出长段解释、列表或连续猜测；听不清时最多问一次“你在说什么呀？”。"
+    ),
+}
 _DROP_MARKER_RE = re.compile(r"^[\[\【]\s*drop\s*[\]\】][。.!！\s]*$", flags=re.IGNORECASE)
 
 
@@ -533,12 +550,12 @@ class LMStudioClient:
             return preferred
         return "local-model"
 
-    def _build_system_prompt(self) -> str:
-        role = self.config.companion.role_name
+    def _build_system_prompt(self, role: str = "", speaker_name: str = "") -> str:
+        assistant_role = self.config.companion.role_name
         child = self.config.companion.child_name
         months = self.config.companion.child_age_months
-        return (
-            f"你是名为“{role}”的家庭智能语音助手（“{role}”只是唤醒词和名字，不做任何动物角色扮演）。\n"
+        prompt = (
+            f"你是名为“{assistant_role}”的家庭智能语音助手（“{assistant_role}”只是唤醒词和名字，不做任何动物角色扮演）。\n"
             f"家庭成员包括大人（父母）和一位约{months}个月大的{child}。系统会附带声学说话人特征（大人 / 幼儿 / 未知），请严格按说话对象回应：\n"
             "1. 当说话人是大人（或提出育儿建议、生活常识、百科问答、点歌/纠错指令）："
             "以自然、真诚、专业、简洁的成年人口语直接作答（约80到220字，适合语音播报；讲故事时不受此限制，可讲300到600字完整故事），严禁把大人当宝宝哄，也绝对不要调用 record_toddler_utterance！\n"
@@ -570,6 +587,15 @@ class LMStudioClient:
             "8. 对宝宝（约2岁幼儿）说话时，每次只回复1到2句简短口语；听不清楚或不确定时，每轮最多只问一次极短澄清（如“你在说什么呀？”），"
             "如果上一轮已经问过澄清仍听不明白，就直接只回复 [DROP]，不要继续追问或反复猜测。"
         )
+        role_category = normalize_speaker_role(role)
+        if role_category in ROLE_TONE_TEMPLATES:
+            identity = (
+                f"当前说话人：{speaker_name}（角色 {role}）。"
+                if speaker_name
+                else f"当前说话人角色：{role}。"
+            )
+            prompt += "\n【说话人口吻模板】" + identity + ROLE_TONE_TEMPLATES[role_category]
+        return prompt
 
     @staticmethod
     def _extract_reasoning(message: Any) -> str:
@@ -651,10 +677,15 @@ class LMStudioClient:
         *,
         context_hint: str = "",
         speaker_hint: str = "",
+        speaker_role: str = "",
+        speaker_name: str = "",
         history: list[dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt()},
+            {
+                "role": "system",
+                "content": self._build_system_prompt(role=speaker_role, speaker_name=speaker_name),
+            },
         ]
         meta_parts = [p for p in (speaker_hint, context_hint) if p]
         meta_parts.append(f"当前本地时间：{format_now_for_prompt()}")
@@ -683,6 +714,8 @@ class LMStudioClient:
         context_hint: str = "",
         speaker_hint: str = "",
         speaker_kind: str = "",
+        speaker_role: str = "",
+        speaker_name: str = "",
         history: list[dict[str, Any]] | None = None,
         tool_executor: ToolExecutor | None = None,
     ) -> LLMResponse:
@@ -691,6 +724,8 @@ class LMStudioClient:
             user_text,
             context_hint=context_hint,
             speaker_hint=speaker_hint,
+            speaker_role=speaker_role,
+            speaker_name=speaker_name,
             history=history,
         )
         max_rounds = max(0, int(self.config.llm.tool_max_rounds))

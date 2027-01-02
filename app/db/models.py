@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+import numpy as np
 
+from app.ai.speaker_age import SPEAKER_ROLES, normalize_role_name
+from app.ai.voiceprint import average_embeddings, normalize_embedding
 from app.media.pinyin_utils import build_pinyin_index
 
 
@@ -19,7 +22,12 @@ def _row_to_dict(row: aiosqlite.Row | None) -> dict[str, Any] | None:
 _DIALOGUE_GATE_COLUMNS = {
     "status": "TEXT NOT NULL DEFAULT 'ok'",
     "reason": "TEXT NOT NULL DEFAULT ''",
+    "speaker_id": "INTEGER",
+    "speaker_role": "TEXT NOT NULL DEFAULT ''",
+    "speaker_name": "TEXT NOT NULL DEFAULT ''",
 }
+
+_SPEAKER_NAME_MAX_LEN = 60
 
 
 class Repository:
@@ -601,6 +609,130 @@ class Repository:
         return await self.get_all_settings()
 
     # ------------------------------------------------------------------
+    # Enrolled Family Speakers (Voiceprint Profiles)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _encode_embedding(embedding: Any) -> bytes | None:
+        if embedding is None:
+            return None
+        vec = normalize_embedding(embedding)
+        if vec is None:
+            raise ValueError("声纹向量无效（不能为空或零向量）")
+        return vec.astype(np.float32).tobytes()
+
+    @staticmethod
+    def _decode_embedding(blob: Any) -> list[float] | None:
+        if blob is None:
+            return None
+        try:
+            if isinstance(blob, (bytes, bytearray, memoryview)):
+                arr = np.frombuffer(bytes(blob), dtype=np.float32)
+            else:
+                arr = np.asarray(blob, dtype=np.float32)
+            if arr.size == 0:
+                return None
+            return [float(x) for x in arr.ravel().tolist()]
+        except Exception:
+            return None
+
+    @classmethod
+    def _speaker_row_to_dict(cls, row: aiosqlite.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        item = dict(row)
+        item["id"] = int(item["id"])
+        item["name"] = str(item.get("name") or "")
+        item["role"] = str(item.get("role") or "")
+        item["sample_count"] = int(item.get("sample_count") or 0)
+        item["embedding"] = cls._decode_embedding(item.get("embedding"))
+        return item
+
+    @staticmethod
+    def _validate_speaker_fields(name: str, role: str) -> tuple[str, str]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("成员名称不能为空")
+        if len(clean_name) > _SPEAKER_NAME_MAX_LEN:
+            raise ValueError(f"成员名称过长（最多 {_SPEAKER_NAME_MAX_LEN} 字）")
+        clean_role = normalize_role_name(role)
+        if clean_role not in SPEAKER_ROLES:
+            raise ValueError(f"成员角色无效，可选值：{'/'.join(SPEAKER_ROLES)}")
+        return clean_name, clean_role
+
+    async def create_speaker(
+        self,
+        *,
+        name: str,
+        role: str = "adult",
+        embedding: Any = None,
+    ) -> dict[str, Any]:
+        clean_name, clean_role = self._validate_speaker_fields(name, role)
+        blob = self._encode_embedding(embedding)
+        sample_count = 1 if blob is not None else 0
+        async with self._connect() as db:
+            cur = await db.execute(
+                """
+                INSERT INTO speakers (name, role, embedding, sample_count)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_name, clean_role, blob, sample_count),
+            )
+            speaker_id = int(cur.lastrowid)
+            await db.commit()
+        created = await self.get_speaker(speaker_id)
+        assert created is not None
+        return created
+
+    async def get_speaker(self, speaker_id: int) -> dict[str, Any] | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM speakers WHERE id = ?", (int(speaker_id),))
+            return self._speaker_row_to_dict(await cur.fetchone())
+
+    async def list_speakers(self) -> list[dict[str, Any]]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM speakers ORDER BY id ASC")
+            rows = await cur.fetchall()
+        return [item for item in (self._speaker_row_to_dict(r) for r in rows) if item is not None]
+
+    async def add_speaker_sample(self, speaker_id: int, embedding: Any) -> dict[str, Any] | None:
+        """Fold a new utterance embedding into the speaker's running average template."""
+        if normalize_embedding(embedding) is None:
+            raise ValueError("声纹向量无效（不能为空或零向量）")
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM speakers WHERE id = ?", (int(speaker_id),))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            existing = self._decode_embedding(row["embedding"])
+            count = int(row["sample_count"] or 0)
+            blended = average_embeddings(existing, embedding, existing_count=count)
+            if blended is None:
+                raise ValueError("声纹向量无效（不能为空或零向量）")
+            blob = blended.astype(np.float32).tobytes()
+            await db.execute(
+                """
+                UPDATE speakers
+                SET embedding = ?,
+                    sample_count = ?,
+                    updated_at = datetime('now', 'localtime')
+                WHERE id = ?
+                """,
+                (blob, count + 1, int(speaker_id)),
+            )
+            await db.commit()
+        return await self.get_speaker(speaker_id)
+
+    async def delete_speaker(self, speaker_id: int) -> bool:
+        async with self._connect() as db:
+            cur = await db.execute("DELETE FROM speakers WHERE id = ?", (int(speaker_id),))
+            await db.commit()
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
     # Dialogue Logs (Full traceability for adult & toddler Q&A)
     # ------------------------------------------------------------------
 
@@ -621,6 +753,9 @@ class Repository:
         created_at: str | None = None,
         status: str = "ok",
         reason: str = "",
+        speaker_id: int | None = None,
+        speaker_role: str = "",
+        speaker_name: str = "",
     ) -> int:
         if not speaker_kind and ":" in source:
             speaker_kind = source.rsplit(":", 1)[-1]
@@ -630,8 +765,9 @@ class Repository:
                 """
                 INSERT INTO dialogue_logs (
                     source, speaker_kind, transcript, route, reply_text, tool_calls_json,
-                    model_id, used_fallback, error, meta_json, latency_ms, status, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model_id, used_fallback, error, meta_json, latency_ms, status, reason,
+                    speaker_id, speaker_role, speaker_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source,
@@ -647,6 +783,9 @@ class Repository:
                     int(latency_ms),
                     status,
                     reason,
+                    speaker_id,
+                    speaker_role,
+                    speaker_name,
                 ),
             )
             log_id = int(cur.lastrowid)

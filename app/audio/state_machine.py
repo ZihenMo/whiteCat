@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import re
@@ -30,9 +31,17 @@ from app.ai.llm import (
     strip_thinking_tags,
     trim_to_toddler_sentences,
 )
-from app.ai.speaker_age import SpeakerProfile, classify_speaker, estimate_median_f0_hz
+from app.ai.speaker_age import (
+    SpeakerProfile,
+    classify_speaker,
+    default_role_for_kind,
+    estimate_median_f0_hz,
+    identify_speaker,
+    normalize_speaker_role,
+)
 from app.ai.time_context import format_now_for_prompt
 from app.ai.tts.base import TTSEngine
+from app.ai.voiceprint import VoiceprintEngine
 from app.audio.chimes import apply_cosine_fades, generate_cue
 from app.audio.echo_gate import looks_like_self_echo
 from app.audio.media_playback import MediaPlaybackService
@@ -182,6 +191,8 @@ class InteractionStateMachine:
         self.llm = llm
         self.sfx = sfx or SfxLibrary(config)
         self.on_event = on_event
+        self.voiceprint = VoiceprintEngine(config)
+        self.last_speaker_info: dict[str, Any] = {}
 
         self.state: str = "IDLE"  # IDLE | LISTENING | THINKING | SPEAKING | PLAYING_MEDIA | RECORDING_CLIP
         self.follow_up_active: bool = False
@@ -434,6 +445,9 @@ class InteractionStateMachine:
         source: str,
         reason: str,
         speaker_kind: str = "",
+        speaker_id: int | None = None,
+        speaker_role: str = "",
+        speaker_name: str = "",
         route: str = "dropped",
         meta: dict[str, Any] | None = None,
     ) -> None:
@@ -444,6 +458,9 @@ class InteractionStateMachine:
             await self.repo.log_dialogue(
                 source=self._dialogue_source(source, speaker_kind),
                 speaker_kind=speaker_kind,
+                speaker_id=speaker_id,
+                speaker_role=speaker_role,
+                speaker_name=speaker_name,
                 transcript=transcript,
                 route=route,
                 reply_text="",
@@ -1251,6 +1268,64 @@ class InteractionStateMachine:
             clean, raw_pcm=None, sample_rate=self.config.audio.sample_rate, source="text", started_at=t0
         )
 
+    async def _resolve_speaker(
+        self,
+        raw_pcm: np.ndarray | None,
+        sample_rate: int,
+        transcript: str,
+    ) -> SpeakerProfile:
+        """Resolve speaker identity via enrolled voiceprints, falling back to F0/text cues."""
+        profiles: list[dict[str, Any]] = []
+        if self.repo is not None:
+            try:
+                profiles = await self.repo.list_speakers()
+            except Exception:
+                logger.warning(
+                    "Failed to load enrolled speaker profiles; degrading to F0 classifier",
+                    exc_info=True,
+                )
+                profiles = []
+        threshold = float(getattr(getattr(self.config, "voiceprint", None), "match_threshold", 0.60))
+        return identify_speaker(
+            raw_pcm,
+            sample_rate,
+            transcript,
+            profiles=profiles,
+            engine=getattr(self, "voiceprint", None),
+            threshold=threshold,
+            fallback=classify_speaker,
+        )
+
+    def _llm_accepts_kwarg(self, name: str) -> bool:
+        """True when the configured LLM client accepts an optional role keyword."""
+        try:
+            params = inspect.signature(self.llm.chat_with_tools).parameters
+        except (TypeError, ValueError):
+            return True
+        if name in params:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    @staticmethod
+    def _build_speaker_hint(speaker: SpeakerProfile) -> str:
+        if speaker.source == "voiceprint" and speaker.speaker_id is not None:
+            identity = (
+                f"家庭成员“{speaker.name or '未知'}”（角色 {speaker.role or speaker.kind}，"
+                f"声纹置信度 {speaker.confidence:.2f}）"
+            )
+            if normalize_speaker_role(speaker.role) == "elderly":
+                return f"声纹说话人识别：{identity}，请放慢语速、尊重清楚地回应"
+            if speaker.is_toddler:
+                return f"声纹说话人识别：{identity}，请用温和简短的1到2句童语回应"
+            return f"声纹说话人识别：{identity}，请以自然简洁的成年人口语回应"
+        if speaker.is_adult:
+            f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
+            return f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"
+        if speaker.is_toddler:
+            f0_note = f"（基频约{speaker.median_f0_hz:.0f}Hz）" if speaker.median_f0_hz else ""
+            return f"声学说话人识别：约2岁幼儿{f0_note}，请用温柔简短童语回应"
+        return "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
+
     async def _handle_transcript(
         self,
         transcript: str,
@@ -1261,19 +1336,36 @@ class InteractionStateMachine:
         started_at: float,
     ) -> dict[str, Any]:
         tracks = await self.repo.list_tracks(include_blacklisted=False)
-        speaker: SpeakerProfile = classify_speaker(raw_pcm, sample_rate, transcript)
+        speaker: SpeakerProfile = await self._resolve_speaker(raw_pcm, sample_rate, transcript)
         logger.info(
-            "[SPEAKER] kind=%s f0=%sHz frames=%d reason=%s",
+            "[SPEAKER] kind=%s role=%s name=%s id=%s confidence=%.2f source=%s f0=%sHz frames=%d reason=%s",
             speaker.kind,
+            speaker.role,
+            speaker.name,
+            speaker.speaker_id,
+            float(speaker.confidence or 0.0),
+            speaker.source,
             speaker.median_f0_hz,
             speaker.voiced_frames,
             speaker.reason,
         )
+        self.last_speaker_info = {
+            "speaker_id": speaker.speaker_id,
+            "name": speaker.name,
+            "role": speaker.role,
+            "kind": speaker.kind,
+            "confidence": round(float(speaker.confidence or 0.0), 4),
+            "source": speaker.source,
+            "reason": speaker.reason,
+        }
         if self._is_wake_only_transcript(transcript):
             await self._log_dropped(
                 transcript=transcript,
                 source=source,
                 speaker_kind=speaker.kind,
+                speaker_id=speaker.speaker_id,
+                speaker_role=speaker.role,
+                speaker_name=speaker.name,
                 reason="wake_only",
             )
             await self._play_ack_cue()
@@ -1303,6 +1395,9 @@ class InteractionStateMachine:
                 transcript=transcript,
                 source=source,
                 speaker_kind=speaker.kind,
+                speaker_id=speaker.speaker_id,
+                speaker_role=speaker.role,
+                speaker_name=speaker.name,
                 reason="meaningless",
             )
             return {
@@ -1314,7 +1409,10 @@ class InteractionStateMachine:
             }
         skip_dedupe = fast is not None and fast.kind in IMMEDIATE_CONTROL_KINDS
         if not skip_dedupe:
-            dedupe_key = source
+            if speaker.source == "voiceprint":
+                dedupe_key = f"{source}:{speaker.identity_key}"
+            else:
+                dedupe_key = source
             now_mono = time.monotonic()
             last = self._last_utterance.get(dedupe_key)
             if last is not None:
@@ -1326,6 +1424,9 @@ class InteractionStateMachine:
                         transcript=transcript,
                         source=source,
                         speaker_kind=speaker.kind,
+                        speaker_id=speaker.speaker_id,
+                        speaker_role=speaker.role,
+                        speaker_name=speaker.name,
                         reason="noise_repeat",
                         meta={"similar_to": last_text},
                     )
@@ -1523,6 +1624,9 @@ class InteractionStateMachine:
                         await self.repo.log_dialogue(
                             source=f"{source}:{speaker.kind}",
                             speaker_kind=speaker.kind,
+                            speaker_id=speaker.speaker_id,
+                            speaker_role=speaker.role,
+                            speaker_name=speaker.name,
                             transcript=transcript,
                             route=f"fast:{fast.kind}",
                             reply_text=reply_text,
@@ -1552,6 +1656,9 @@ class InteractionStateMachine:
                 await self.repo.log_dialogue(
                     source=f"{source}:{speaker.kind}",
                     speaker_kind=speaker.kind,
+                    speaker_id=speaker.speaker_id,
+                    speaker_role=speaker.role,
+                    speaker_name=speaker.name,
                     transcript=transcript,
                     route=f"fast:{fast.kind}",
                     reply_text=reply_text,
@@ -1563,14 +1670,7 @@ class InteractionStateMachine:
 
         self._active_turn_has_tool_calls = False
         await self._set_state("THINKING", "正在思考...")
-        if speaker.is_adult:
-            f0_note = f"，声学基频约{speaker.median_f0_hz:.0f}Hz" if speaker.median_f0_hz else ""
-            speaker_hint = f"声学说话人识别：成年人（{speaker.reason}{f0_note}），请以正常成年人口语自然回应"
-        elif speaker.is_toddler:
-            f0_note = f"（基频约{speaker.median_f0_hz:.0f}Hz）" if speaker.median_f0_hz else ""
-            speaker_hint = f"声学说话人识别：约2岁幼儿{f0_note}，请用温柔简短童语回应"
-        else:
-            speaker_hint = "声学说话人识别：未知（默认按正常自然口语回应，除非明显是2岁幼儿叠词）"
+        speaker_hint = self._build_speaker_hint(speaker)
 
         # Always share recent room dialogue history regardless of acoustic speaker_kind
         # so F0 pitch jitter (e.g. adult follow-up "随便一首吧" misread as high pitch)
@@ -1649,6 +1749,9 @@ class InteractionStateMachine:
             "history": history,
             "tool_executor": _tool_executor,
         }
+        if self._llm_accepts_kwarg("speaker_role"):
+            llm_call_kwargs["speaker_role"] = speaker.role or default_role_for_kind(speaker.kind)
+            llm_call_kwargs["speaker_name"] = speaker.name
         if context_hint:
             llm_call_kwargs["context_hint"] = context_hint
 
@@ -1756,6 +1859,9 @@ class InteractionStateMachine:
                 transcript=transcript,
                 source=source,
                 speaker_kind=speaker.kind,
+                speaker_id=speaker.speaker_id,
+                speaker_role=speaker.role,
+                speaker_name=speaker.name,
                 reason=drop_reason,
                 route="llm",
                 meta={
@@ -1788,6 +1894,9 @@ class InteractionStateMachine:
         await self.repo.log_dialogue(
             source=f"{source}:{speaker.kind}",
             speaker_kind=speaker.kind,
+            speaker_id=speaker.speaker_id,
+            speaker_role=speaker.role,
+            speaker_name=speaker.name,
             transcript=transcript,
             route="llm",
             reply_text=final_reply_text,
@@ -1824,6 +1933,10 @@ class InteractionStateMachine:
         llm_result = {
             "route": "llm",
             "speaker": speaker.kind,
+            "speaker_id": speaker.speaker_id,
+            "speaker_name": speaker.name,
+            "speaker_role": speaker.role,
+            "speaker_confidence": round(float(speaker.confidence or 0.0), 4),
             "transcript": transcript,
             "reply": final_reply_text,
             "used_fallback": llm_resp.used_fallback,

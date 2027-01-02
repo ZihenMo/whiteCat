@@ -252,6 +252,26 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
 
 ---
 
+## 声纹建档与说话人角色识别（口吻/音色按人切换）
+
+- **配置**（`config.yaml` 中可选，缺省使用默认值）：
+  - `voiceprint.enabled`（默认 `true`）：是否启用声纹识别；
+  - `voiceprint.model_path`（默认 `models/voiceprint.onnx`）：本地 ONNX 声纹模型路径（CAM++/ECAPA 类，输入 16k 单声道 float32 原始波形；模型文件不随仓库提交，`models/` 已 gitignore）；
+  - `voiceprint.match_threshold`（默认 `0.60`）：余弦相似度判定命中阈值（`>= threshold` 命中）；
+  - `voiceprint.min_audio_sec`（默认 `0.6`）：最短有效音频时长，过短音频不提取声纹；
+  - `voiceprint.input_name` / `voiceprint.output_name`：模型输入/输出节点名（留空自动探测）。
+- **优雅降级**：模型文件缺失、ONNX 加载失败或 `onnxruntime` 不可用时服务照常启动，`VoiceprintEngine.is_ready=false`（原因见 `GET /api/health` → `engines.voiceprint`），识别自动回退到原 `classify_speaker`（F0 基频 + 语言启发式），不影响既有流程；此时声纹样本上传接口返回 `503` 并给出明确中文原因。
+- **家庭成员建档 REST API**（角色枚举：`adult` / `adult_male` / `adult_female` / `elderly` / `child`）：
+  - `GET /api/speakers`：列出家庭成员与声纹引擎就绪状态；
+  - `POST /api/speakers`：`{"name": "妈妈", "role": "adult_female"}` 新增档案；
+  - `POST /api/speakers/{id}/samples`：追加录音样本——JSON 传 `{"audio_base64": "<PCM16 或 data-URL/WAV 的 base64>", "sample_rate": 16000}`，或 `multipart/form-data` 上传 `file` 字段 WAV；服务端提取 embedding 并更新归一化平均模板（`sample_count` 累加）；
+  - `POST /api/speakers/identify`：上传同格式音频，返回 `{matched, speaker, confidence, threshold, reason}` 当前匹配身份（未命中/过短回退 F0 并给低置信度）；
+  - `GET /api/speakers/current`：返回最近一句话识别到的说话人身份；
+  - `DELETE /api/speakers/{id}`：删除档案。
+- **角色驱动口吻与日志**：每句话优先声纹匹配已建档成员（返回 `speaker_id/name/role/confidence`），未命中才回退 F0/文本分类；`app/ai/llm.py` 按角色把口吻模板注入系统提示（大人自然简洁成人回答、老人放慢/尊重/清楚、孩子 1–2 句且每句不超过 20 字、禁止长串猜测），孩子轮次仍限制 1–2 句；`dialogue_logs` 新增 `speaker_id` / `speaker_role` / `speaker_name` 字段记录身份与角色；重复输入去重缓存按声纹身份隔离，无档案时保持原有行为兼容。
+
+---
+
 ## 近期核心功能实现方案
 
 1. **深度思考隐藏与长度限制**（`app/ai/llm.py`、`app/web/js/views/settings.js`）
@@ -319,6 +339,12 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - **CHAT 会话生命周期**：`CompanionConfig.chat_mode_timeout_sec` 默认 90 秒（约束 30–300），进入后免唤醒持续聆听、每次有效语音顺延超时，进入播一次专属三连上行提示音 `chat_enter` 并只播一次极短确认语“好，我在听。”，后续每轮不再重复提示音/确认语；退出或超时播放专属三连下行收尾音 `chat_exit` 并回到 `IDLE` 待唤醒；显式陪聊不受 `continuous_conversation_enabled` 开关影响，普通跟问窗口仍使用 `listen`/`close`；
     - **ASR 后、LLM 前规则门禁**：仅重复唤醒词（“白猫白猫白猫”）→ 只播一声轻应答音 `ack`、不调 LLM 不播 TTS 并顺延窗口；同一来源约 8 秒内连续相同/高度相似转写（相似度 ≥0.85）→ 静默丢弃防复读；纯语气词/拟声词/无实义单字且未命中快速路径 → 直接丢弃不猜意图；所有丢弃写入 `dialogue_logs`（新增可迁移的 `status` / `reason` 列，`status=dropped`、`reason=wake_only/noise_repeat/meaningless/llm_drop`，支持按状态/原因查询，丢弃记录不进入短期对话记忆）；
     - **大模型 `[DROP]` 契约与宝宝约束**：系统提示词明确要求无意义输入只回复固定标记 `[DROP]`、禁止猜测性长回复和工具调用；状态机拦截 `[DROP]`（含首尾空白/标点）不合成不播放并回落到可继续聆听状态；宝宝轮次回复自动限制为 1–2 句，每轮最多一次极短澄清（如“你在说什么呀？”），重复澄清仍不明确则按 `llm_drop` 丢弃。
+
+17. **声纹建档与说话人角色识别**（`app/ai/voiceprint.py`、`app/ai/speaker_age.py`、`app/db/database.py`、`app/db/models.py`、`app/api/routes_settings.py`、`app/audio/state_machine.py`、`app/ai/llm.py`、`app/config.py`）
+    - 新增 `VoiceprintEngine`（可插拔 provider，默认本地 ONNX 声纹模型；缺失/加载失败时 `is_ready=False` 自动降级到 F0/文本分类）与余弦相似度、平均模板、阈值判定纯函数；
+    - 新增 `speakers` 表及 CRUD（样本累加更新归一化平均模板），`dialogue_logs` 增加 `speaker_id/speaker_role/speaker_name` 可迁移列；
+    - 新增 `/api/speakers` 系列接口（列表/创建/追加样本/识别当前身份/删除，支持 base64 PCM16、data-URL 与 multipart WAV，非法输入 4xx）；
+    - 状态机每句优先声纹识别并把身份/角色传入 LLM 与日志，按身份隔离重复输入去重缓存；LLM 系统提示按 adult/elderly/child 注入口吻模板（孩子限制 1–2 句、每句 ≤20 字）。
 
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
