@@ -1065,15 +1065,32 @@ class _CapturingLLM:
         return LLMResponse(reply_text=reply, model_id="stub")
 
 
+class _CapturingASR:
+    is_ready = True
+    detail = "stub"
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pcms: list[np.ndarray] = []
+
+    async def transcribe(self, pcm: np.ndarray, sample_rate: int = 16000) -> str:
+        self.pcms.append(np.array(pcm, copy=True))
+        return self.text
+
+
 async def _make_voiceprint_sm(
     tmp_path: Path,
     llm: Any,
     asr_text: str,
     *,
     with_provider: bool = True,
+    asr: Any | None = None,
+    configure: Any = None,
 ):
     cfg = AppConfig()
     cfg.media.data_dir = str(tmp_path)
+    if configure is not None:
+        configure(cfg)
     cfg.ensure_directories()
     await init_database(cfg.db_path, seed_poems=False)
     repo = Repository(cfg.db_path)
@@ -1084,7 +1101,7 @@ async def _make_voiceprint_sm(
         library=MediaLibrary(cfg, repo),
         fetcher=BilibiliFetcher(cfg, repo),
         player=AudioPlayer(cfg, sink=NullAudioSink()),
-        asr=_ScriptedTextASR(asr_text),  # type: ignore[arg-type]
+        asr=asr or _ScriptedTextASR(asr_text),  # type: ignore[arg-type]
         tts=tts,  # type: ignore[arg-type]
         llm=llm,  # type: ignore[arg-type]
     )
@@ -1181,6 +1198,46 @@ async def test_dedupe_cache_is_isolated_by_speaker_identity(tmp_path: Path):
     assert dropped[0]["speaker_id"] == mom["id"]
     assert dropped[0]["speaker_role"] == "adult_female"
     assert dropped[0]["speaker_name"] == "妈妈"
+
+
+@pytest.mark.asyncio
+async def test_interleaved_speaker_is_dropped_before_asr_in_conversation_stream(tmp_path: Path):
+    """AC-2/AC-3: A speaks, B interjects; ASR only receives A's audio and never A+B concatenated."""
+    llm = _CapturingLLM(["好的，知道了。"])
+    asr = _CapturingASR("讲个笑话")
+
+    def _configure(cfg: AppConfig) -> None:
+        cfg.companion.utterance_merge_gap_ms = 120
+        cfg.companion.utterance_semantic_endpoint_enabled = False
+        cfg.companion.utterance_late_merge_sec = 0.0
+
+    sm, _, _ = await _make_voiceprint_sm(
+        tmp_path, llm, "讲个笑话", asr=asr, configure=_configure
+    )
+    vad = _FakeVAD()
+    im = AudioInputManager(sm.config, sm, _FakeKWS(), vad)  # type: ignore[arg-type]
+    im.start_continuous_client("c1")
+    await im._arm_conversation("c1", via="wake")
+
+    seg_a = _tone(220.0, 0.72)
+    seg_b = _tone(440.0, 0.72)
+    vad.segment = seg_a
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+    await asyncio.sleep(0.02)
+    vad.segment = seg_b
+    await im.feed_continuous_chunk("c1", np.full(682, 0.05, dtype=np.float32))
+
+    deadline = time.monotonic() + 2.0
+    while not asr.pcms and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert len(asr.pcms) == 1
+    assert asr.pcms[0].size == seg_a.size
+    assert np.allclose(asr.pcms[0], seg_a)
+    await asyncio.sleep(0.1)
+    assert len(asr.pcms) == 1
+    assert im._stream_owners.get("c1") is not None
+    im.stop_continuous_client("c1")
+    await sm.shutdown()
 
 
 @pytest.mark.asyncio

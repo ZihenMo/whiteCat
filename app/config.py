@@ -112,6 +112,15 @@ class VoiceprintConfig(BaseModel):
     output_name: str = ""
 
 
+class SpeakerConfig(BaseModel):
+    """Per-segment speaker attribution / owner-lock settings for stream utterances."""
+
+    segment_attribution_enabled: bool = True
+    discard_non_owner_segments: bool = True
+    speaker_change_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    overlap_low_similarity_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+
+
 class MediaConfig(BaseModel):
     data_dir: str = "data"
     enable_bilibili_search: bool = True
@@ -131,6 +140,7 @@ class AppConfig(BaseModel):
     voice_models: VoiceModelsConfig = Field(default_factory=VoiceModelsConfig)
     media: MediaConfig = Field(default_factory=MediaConfig)
     reminders: ReminderConfig = Field(default_factory=ReminderConfig)
+    speaker: SpeakerConfig = Field(default_factory=SpeakerConfig)
     voiceprint: VoiceprintConfig = Field(default_factory=VoiceprintConfig)
 
     def resolve_path(self, raw_path: str | Path) -> Path:

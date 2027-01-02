@@ -20,6 +20,13 @@ import numpy as np
 
 TARGET_SAMPLE_RATE = 16000
 
+SPEAKER_CHANGE_THRESHOLD_DEFAULT = 0.70
+OVERLAP_LOW_SIMILARITY_THRESHOLD_DEFAULT = 0.25
+OVERLAP_CLIP_LEVEL_DEFAULT = 0.98
+OVERLAP_CLIP_RATIO_DEFAULT = 0.02
+OVERLAP_RMS_THRESHOLD_DEFAULT = 0.45
+OVERLAP_SPECTRAL_FLATNESS_DEFAULT = 0.55
+
 
 @dataclass(slots=True)
 class MatchResult:
@@ -28,6 +35,22 @@ class MatchResult:
     name: str = ""
     role: str = ""
     confidence: float = 0.0
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class SegmentSpeaker:
+    """Per-segment speaker attribution used to keep different speakers out of one ASR turn."""
+
+    speaker_key: str = ""
+    speaker_id: int | None = None
+    name: str = ""
+    role: str = ""
+    confidence: float = 0.0
+    is_overlap: bool = False
+    is_low_confidence: bool = False
+    is_known: bool = False
+    source: str = ""
     reason: str = ""
 
 
@@ -309,6 +332,212 @@ class VoiceprintEngine:
         if embedding is None:
             return MatchResult(matched=False, confidence=0.0, reason="no_embedding")
         return match_embedding(embedding, profiles, thr)
+
+
+def overlap_audio_anomaly(
+    pcm_float32: Any,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    *,
+    clip_level: float = OVERLAP_CLIP_LEVEL_DEFAULT,
+    clip_ratio: float = OVERLAP_CLIP_RATIO_DEFAULT,
+    rms_threshold: float = OVERLAP_RMS_THRESHOLD_DEFAULT,
+    flatness_threshold: float = OVERLAP_SPECTRAL_FLATNESS_DEFAULT,
+) -> bool:
+    """Detect clipping, extreme energy, or broadband-noise spectral anomalies in a segment."""
+    if pcm_float32 is None:
+        return False
+    arr = np.asarray(pcm_float32, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+    if arr.size == 0:
+        return False
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return False
+    if float(np.mean(np.abs(arr) >= clip_level)) >= clip_ratio:
+        return True
+    if float(np.sqrt(np.mean(np.square(arr)))) >= rms_threshold:
+        return True
+    if arr.size >= 256:
+        window = np.hanning(arr.size).astype(np.float32)
+        power = np.abs(np.fft.rfft(arr * window)) ** 2
+        power = power[1:]
+        if power.size:
+            arithmetic = float(np.mean(power))
+            if arithmetic > 1e-12:
+                floor = max(arithmetic * 1e-12, 1e-20)
+                geometric = float(np.exp(np.mean(np.log(np.maximum(power, floor)))))
+                if geometric / arithmetic >= flatness_threshold:
+                    return True
+    return False
+
+
+def _safe_segment_embed(engine: Any, pcm: np.ndarray, sample_rate: int) -> np.ndarray | None:
+    embed = getattr(engine, "embed", None)
+    if not callable(embed):
+        return None
+    try:
+        try:
+            raw = embed(pcm, sample_rate)
+        except TypeError:
+            raw = embed(pcm)
+    except Exception:
+        return None
+    return normalize_embedding(raw)
+
+
+def _remember_reference(
+    cache: dict[str, Any] | None, key: str, embedding: np.ndarray
+) -> None:
+    if cache is None or not key:
+        return
+    existing = _as_embedding(cache.get(key))
+    if existing is None or existing.size != embedding.size:
+        cache[key] = embedding.copy()
+        return
+    blended = average_embeddings(existing, embedding, existing_count=3)
+    cache[key] = blended if blended is not None else embedding.copy()
+
+
+def _next_cluster_key(cache: dict[str, Any]) -> str:
+    highest = 0
+    for key in cache:
+        text = str(key)
+        if text.startswith("cluster:"):
+            try:
+                highest = max(highest, int(text.split(":", 1)[1]))
+            except ValueError:
+                continue
+    candidate = highest + 1
+    key = f"cluster:{candidate}"
+    while key in cache:
+        candidate += 1
+        key = f"cluster:{candidate}"
+    return key
+
+
+def identify_segment(
+    pcm_float32: Any,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    *,
+    engine: Any = None,
+    profiles: list[dict[str, Any]] | None = None,
+    cache: dict[str, Any] | None = None,
+    threshold: float | None = None,
+    change_threshold: float = SPEAKER_CHANGE_THRESHOLD_DEFAULT,
+    overlap_threshold: float = OVERLAP_LOW_SIMILARITY_THRESHOLD_DEFAULT,
+    previous_key: str | None = None,
+    min_audio_sec: float | None = None,
+) -> SegmentSpeaker:
+    """Attribute one VAD segment to an enrolled speaker or an unknown speaker cluster.
+
+    Enrolled voiceprint matches (cosine >= threshold) take priority. Without enrolled profiles
+    the embedding is compared with `cache` entries (owner + recent unknown-speaker clusters) to
+    detect speaker changes. Segments too short for a reliable embedding return an unknown,
+    low-confidence result instead of forcing a split. A segment whose embedding is far from every
+    reference while showing clipping/energy/spectral anomaly is flagged as overlap.
+    """
+    if pcm_float32 is None:
+        return SegmentSpeaker(is_low_confidence=True, reason="no_audio")
+    arr = np.asarray(pcm_float32, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+    if arr.size == 0:
+        return SegmentSpeaker(is_low_confidence=True, reason="no_audio")
+    rate = int(sample_rate or TARGET_SAMPLE_RATE)
+    if min_audio_sec is not None:
+        min_sec = float(min_audio_sec)
+    else:
+        min_sec = float(getattr(engine, "min_audio_sec", 0.6) or 0.6)
+    if min_sec > 0 and arr.size / float(rate) < min_sec:
+        return SegmentSpeaker(is_low_confidence=True, source="none", reason="too_short")
+    if engine is None or not bool(getattr(engine, "is_ready", False)):
+        return SegmentSpeaker(is_low_confidence=True, source="none", reason="engine_not_ready")
+    embedding = _safe_segment_embed(engine, arr, rate)
+    if embedding is None:
+        return SegmentSpeaker(is_low_confidence=True, source="none", reason="no_embedding")
+
+    match_threshold = float(
+        threshold if threshold is not None else getattr(engine, "threshold", 0.60)
+    )
+    profile_best = -1.0
+    has_profile_refs = False
+    if profiles:
+        match = match_embedding(embedding, profiles, match_threshold)
+        if match.matched:
+            if match.speaker_id is not None:
+                key = f"speaker:{match.speaker_id}"
+            else:
+                key = f"speaker:name:{match.name or 'unknown'}"
+            _remember_reference(cache, key, embedding)
+            return SegmentSpeaker(
+                speaker_key=key,
+                speaker_id=match.speaker_id,
+                name=match.name,
+                role=match.role,
+                confidence=round(float(match.confidence), 4),
+                is_known=True,
+                source="voiceprint",
+                reason="voiceprint_match",
+            )
+        if match.reason == "below_threshold":
+            profile_best = float(match.confidence)
+            has_profile_refs = True
+
+    best_key = ""
+    best_score = -2.0
+    for key, raw_ref in (cache or {}).items():
+        reference = _as_embedding(raw_ref)
+        if reference is None or reference.size != embedding.size:
+            continue
+        score = float(np.clip(np.dot(embedding, reference), -1.0, 1.0))
+        if score > best_score:
+            best_score = score
+            best_key = str(key)
+    has_cache_refs = bool(best_key)
+    has_refs = has_profile_refs or has_cache_refs
+    best_ref = max(profile_best, best_score if has_cache_refs else -1.0)
+    if (
+        has_refs
+        and best_ref < float(overlap_threshold)
+        and overlap_audio_anomaly(arr, rate)
+    ):
+        return SegmentSpeaker(
+            confidence=round(max(0.0, best_ref), 4),
+            is_overlap=True,
+            is_low_confidence=True,
+            source="overlap",
+            reason="overlap_low_similarity",
+        )
+
+    same_threshold = float(change_threshold)
+    if best_key.startswith("speaker:"):
+        same_threshold = min(same_threshold, match_threshold)
+    if has_cache_refs and best_score >= same_threshold:
+        _remember_reference(cache, best_key, embedding)
+        is_profile_key = best_key.startswith("speaker:")
+        return SegmentSpeaker(
+            speaker_key=best_key,
+            confidence=round(best_score, 4),
+            is_low_confidence=best_score < match_threshold,
+            is_known=is_profile_key,
+            source="voiceprint" if is_profile_key else "cluster",
+            reason="same_speaker",
+        )
+
+    if cache is None:
+        new_key = "cluster:1"
+    else:
+        new_key = _next_cluster_key(cache)
+        cache[new_key] = embedding.copy()
+    confidence = round(max(0.0, best_ref), 4) if has_refs else 0.0
+    return SegmentSpeaker(
+        speaker_key=new_key,
+        confidence=confidence,
+        is_low_confidence=True,
+        source="cluster",
+        reason="speaker_change" if (previous_key or has_refs) else "new_speaker",
+    )
 
 
 def decode_base64_payload(text: str) -> bytes:
