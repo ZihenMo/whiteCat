@@ -1,9 +1,16 @@
 """Verify fast-path OpenCode KV-cache protection, echo lock, volume cap, and LLM thinking strip."""
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
 import pytest
@@ -629,3 +636,115 @@ async def test_speak_and_playback_errors_emit_system_error_instead_of_failing_si
     assert len(err_events) == 1
     assert err_events[0]["code"] == "tts_unreachable"
     assert "语音合成服务未连接" in err_events[0]["message"]
+
+
+def test_chat_mode_enter_and_exit_phrases_route_fast_without_false_positive():
+    """AC-1/AC-2: companion chat phrases are zero-LLM P0 commands; normal questions never match."""
+    enter_phrases = [
+        "开启陪聊模式",
+        "白猫，开启陪聊模式。",
+        "进入陪聊",
+        "白猫进入陪聊",
+        "打开聊天模式",
+        "聊会儿天",
+        "聊一会",
+        "陪我聊聊天",
+        "陪我说说话",
+        "我问你一些问题",
+        "白猫，问你几个问题",
+        "陪我玩会儿",
+    ]
+    for phrase in enter_phrases:
+        action = route_fast_path(phrase, [])
+        assert action is not None, phrase
+        assert action.kind == "conversation_enter_chat", phrase
+
+    for phrase in [
+        "不聊了",
+        "结束陪聊",
+        "结束聊天",
+        "结束聊天模式",
+        "退出陪聊模式",
+        "停止陪聊模式",
+        "别聊了",
+        "睡觉吧",
+        "白猫，不聊了。",
+    ]:
+        action = route_fast_path(phrase, [])
+        assert action is not None, phrase
+        assert action.kind == "conversation_exit_chat", phrase
+    assert route_fast_path("退下吧", []).kind == "conversation_dismiss"
+
+    # Ordinary questions containing 聊天 must still fall through to the LLM.
+    assert route_fast_path("聊天机器人是什么", []) is None
+    assert route_fast_path("聊天机器人怎么工作", []) is None
+    assert route_fast_path("别结束陪聊", []) is None
+
+    # Enter/exit are P0 immediate controls, distinct from normal fast playback actions.
+    from app.ai.fast_router import action_priority
+
+    assert action_priority(route_fast_path("开启陪聊模式", [])) == 0
+    assert action_priority(route_fast_path("不聊了", [])) == 0
+
+
+def test_chat_chimes_are_dedicated_and_distinct_from_listen_close():
+    from app.audio.chimes import generate_cue
+
+    chat_enter, sr1 = generate_cue("chat_enter")
+    chat_exit, sr2 = generate_cue("chat_exit")
+    listen, _ = generate_cue("listen")
+    close, _ = generate_cue("close")
+    assert sr1 == sr2 > 0
+    assert chat_enter.size > listen.size  # three-note arpeggio vs two-note prompt
+    assert chat_exit.size > close.size
+    assert not np.array_equal(chat_enter[: min(chat_enter.size, listen.size)], listen[: min(chat_enter.size, listen.size)])
+    assert not np.array_equal(chat_exit[: min(chat_exit.size, close.size)], close[: min(chat_exit.size, close.size)])
+
+
+@pytest.mark.asyncio
+async def test_chat_enter_confirmation_plays_once_and_exit_skips_llm(tmp_path: Path):
+    """AC-2/AC-3: entering chats once (fast), exiting is fast, and no LLM call happens."""
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+
+    repo = Repository(cfg.db_path)
+    tts = _StubTTS()
+    llm = _SpyLLM()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=tts,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+
+    first = await sm.handle_text_command("开启陪聊模式")
+    assert first["route"] == "fast"
+    assert first["action"] == "conversation_enter_chat"
+    assert first["chat_mode"] is True
+    assert first["conversation_mode"] == "chat"
+    assert first["conversation_continue"] is True
+    assert first["reply"] == "好，我在听。"
+    assert sm.chat_mode_active is True
+    assert tts.spoken == ["好，我在听。"]
+    assert llm.calls == []
+
+    # Re-entering in the same chat session never repeats the verbal confirmation.
+    second = await sm.handle_text_command("开启陪聊模式")
+    assert second["route"] == "fast"
+    assert second["chat_mode"] is True
+    assert second["reply"] == ""
+    assert tts.spoken == ["好，我在听。"]
+
+    exit_res = await sm.handle_text_command("不聊了")
+    assert exit_res["route"] == "fast"
+    assert exit_res["action"] == "conversation_exit_chat"
+    assert exit_res["dismissed"] is True
+    assert exit_res["conversation_continue"] is False
+    assert sm.chat_mode_active is False
+    assert llm.calls == []

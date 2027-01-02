@@ -11,6 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -839,3 +840,189 @@ def test_reminder_tools_schema_and_prompt_rules():
     manage_props = manage["parameters"]["properties"]
     for field in ("reminder_id", "title", "due_date", "due_time", "location", "notes", "importance", "snooze_until"):
         assert field in manage_props
+
+
+def test_prompt_contains_drop_contract_and_toddler_clarification_rules():
+    cfg = AppConfig()
+    prompt = LMStudioClient(cfg)._build_system_prompt()
+    assert "[DROP]" in prompt
+    assert "不要猜测用户意图" in prompt
+    assert "1到2句" in prompt
+    assert "最多只问一次" in prompt
+    assert "你在说什么呀" in prompt
+
+
+class _ScriptedReplyLLM:
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.calls: list[str] = []
+
+    async def probe_models(self) -> list[str]:
+        return ["qwen4-35b-a3b"]
+
+    async def chat_with_tools(self, user_text: str, **_: Any) -> LLMResponse:
+        self.calls.append(user_text)
+        reply = self.replies.pop(0) if self.replies else "好的。"
+        return LLMResponse(reply_text=reply, model_id="test-model")
+
+
+async def _make_gate_sm(tmp_path: Path, llm: Any):
+    cfg = AppConfig()
+    cfg.media.data_dir = str(tmp_path)
+    cfg.ensure_directories()
+    await init_database(cfg.db_path, seed_poems=False)
+    repo = Repository(cfg.db_path)
+    tts = _StubTTS()
+    sm = InteractionStateMachine(
+        config=cfg,
+        repo=repo,
+        library=MediaLibrary(cfg, repo),
+        fetcher=BilibiliFetcher(cfg, repo),
+        player=AudioPlayer(cfg, sink=NullAudioSink()),
+        asr=_StubASR(),  # type: ignore[arg-type]
+        tts=tts,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+    )
+    return sm, repo, tts
+
+
+@pytest.mark.asyncio
+async def test_rule_gate_drops_wake_only_repeat_filler_and_logs_reasons(tmp_path: Path):
+    """AC-4: wake-only/repeated/meaningless inputs never call LLM or TTS and log drop reasons."""
+    llm = _ScriptedReplyLLM(["好的。"])
+    sm, repo, tts = await _make_gate_sm(tmp_path, llm)
+
+    wake = await sm.handle_text_command("白猫白猫白猫")
+    assert wake["dropped"] is True
+    assert wake["reason"] == "wake_only"
+    assert wake["status"] == "ignored_wake_only"
+    assert llm.calls == []
+    assert tts.spoken == []
+
+    filler = await sm.handle_text_command("嗯嗯嗯")
+    assert filler["dropped"] is True
+    assert filler["reason"] == "meaningless"
+    assert llm.calls == []
+    assert tts.spoken == []
+
+    single = await sm.handle_text_command("呃")
+    assert single["dropped"] is True
+    assert single["reason"] == "meaningless"
+    assert llm.calls == []
+
+    first = await sm.handle_text_command("今天天气怎么样")
+    assert first["route"] == "llm"
+    assert len(llm.calls) == 1
+    assert tts.spoken == ["好的。"]
+
+    repeated = await sm.handle_text_command("今天天气怎么样")
+    assert repeated["dropped"] is True
+    assert repeated["reason"] == "noise_repeat"
+    assert repeated["status"] == "ignored_repeat"
+    assert len(llm.calls) == 1  # second identical utterance never reaches the LLM
+    assert tts.spoken == ["好的。"]
+
+    dropped = await repo.list_dialogues(limit=20, status="dropped")
+    reasons = [row["reason"] for row in dropped]
+    assert "wake_only" in reasons
+    assert "meaningless" in reasons
+    assert "noise_repeat" in reasons
+    assert all(row["status"] == "dropped" for row in dropped)
+    assert all(row.get("reason") for row in dropped)
+
+
+@pytest.mark.asyncio
+async def test_single_meaningful_character_reaches_llm_instead_of_being_dropped(tmp_path: Path):
+    """Single meaningful answers (好/要) reach the LLM; single ono/filler noise stays dropped."""
+    llm = _ScriptedReplyLLM(["好呀。", "要。"])
+    sm, repo, tts = await _make_gate_sm(tmp_path, llm)
+
+    first = await sm.handle_text_command("好")
+    assert first.get("dropped") is not True
+    assert first["route"] == "llm"
+    assert len(llm.calls) == 1
+
+    second = await sm.handle_text_command("要")
+    assert second.get("dropped") is not True
+    assert second["route"] == "llm"
+    assert len(llm.calls) == 2
+    assert tts.spoken == ["好呀。", "要。"]
+
+    for noise_text in ("啊", "喵"):
+        noise = await sm.handle_text_command(noise_text)
+        assert noise["dropped"] is True, noise_text
+        assert noise["reason"] == "meaningless", noise_text
+
+    ok_logs = await repo.list_dialogues(limit=20, status="ok")
+    ok_texts = [row["transcript"] for row in ok_logs]
+    assert "好" in ok_texts and "要" in ok_texts
+    dropped = await repo.list_dialogues(limit=20, status="dropped")
+    assert any(row["reason"] == "meaningless" for row in dropped)
+
+
+def test_drop_marker_tolerates_quotes_and_surrounding_whitespace():
+    from app.ai.llm import is_drop_marker
+
+    for variant in ("[DROP]", " [DROP] ", "[DROP]。", '"[DROP]"', "“[DROP]”", "「[DROP]」"):
+        assert is_drop_marker(variant) is True, variant
+    assert is_drop_marker("好的，懂了") is False
+
+
+@pytest.mark.asyncio
+async def test_llm_drop_marker_skips_tts_and_returns_to_listening(tmp_path: Path):
+    """AC-5: a model [DROP] reply is never synthesized/spoken and resumes listening state."""
+    llm = _ScriptedReplyLLM(["[DROP]"])
+    sm, repo, tts = await _make_gate_sm(tmp_path, llm)
+    sm.follow_up_active = True
+
+    res = await sm.handle_text_command("断路器")
+    assert res["dropped"] is True
+    assert res["reason"] == "llm_drop"
+    assert res["reply"] == ""
+    assert res["conversation_continue"] is True
+    assert tts.spoken == []
+    assert sm.state == "LISTENING"
+    assert len(llm.calls) == 1
+
+    logs = await repo.list_dialogues(limit=5, status="dropped")
+    assert len(logs) == 1
+    assert logs[0]["reason"] == "llm_drop"
+    assert logs[0]["route"] == "llm"
+    assert logs[0]["reply_text"] == ""
+
+
+@pytest.mark.asyncio
+async def test_toddler_reply_trimmed_and_second_clarification_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """AC-5: toddler replies are capped to 1-2 sentences and repeated clarifications are dropped."""
+    from app.ai.speaker_age import SpeakerProfile
+
+    monkeypatch.setattr(
+        "app.audio.state_machine.classify_speaker",
+        lambda *_a, **_k: SpeakerProfile(kind="toddler", reason="test_toddler"),
+    )
+    llm = _ScriptedReplyLLM(
+        [
+            "第一句。第二句！第三句？",
+            "你在说什么呀？",
+            "你在说什么呀？",
+        ]
+    )
+    sm, repo, tts = await _make_gate_sm(tmp_path, llm)
+
+    trimmed = await sm.handle_text_command("什么")
+    assert trimmed["route"] == "llm"
+    assert tts.spoken[-1] == "第一句。第二句！"
+    assert "第三句" not in tts.spoken[-1]
+
+    clarify = await sm.handle_text_command("颠颠倒倒")
+    assert clarify.get("dropped") is not True
+    assert tts.spoken[-1] == "你在说什么呀？"
+
+    second = await sm.handle_text_command("翻来覆去")
+    assert second["dropped"] is True
+    assert second["reason"] == "llm_drop"
+    assert tts.spoken.count("你在说什么呀？") == 1
+    logs = await repo.list_dialogues(limit=10, status="dropped")
+    assert any(row["reason"] == "llm_drop" for row in logs)

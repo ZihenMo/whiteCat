@@ -314,6 +314,12 @@ bash scripts/deploy_windows.sh winpc C:/Users/Mozihen/AiBot
     - 提示音播放期间到达的音频块进入暂存缓冲（上限 64 块）并在提示音结束后回放，窗口收音改用真实播报状态门控而不再因提示音回声冷却丢弃用户第一句话；`continuous_conversation_enabled` 关闭时回答后直接回待唤醒、不进入跟问窗口也不播入口音；“退下吧”仍立即关闭窗口与连续模式；状态机新增 `follow_up_active` 暴露当前是否处于跟问窗口；
     - 自动化测试覆盖默认/可配置窗口时长与范围校验、回答后 `listen` 入口提示音与免唤醒收音、提示音期间音频暂存、窗口内有效语音顺延 deadline、到期仅播一次 `close` 且需重新唤醒、关闭开关跳过窗口，以及 `close` 音高下行且与 `wake`/`listen` 明显区分。
 
+16. **陪聊模式（CHAT）与无意义输入门禁**（`app/ai/fast_router.py`、`app/ai/llm.py`、`app/audio/chimes.py`、`app/audio/input_manager.py`、`app/audio/state_machine.py`、`app/config.py`、`app/db/models.py`、`tests/test_conversation.py`、`tests/test_fast_router_and_state.py`、`tests/test_agent_brain.py`）
+    - **显式陪聊入口/退出（零 LLM 快速路径）**：`fast_router` 新增 `conversation_enter_chat`（整句严格匹配“开启陪聊模式 / 进入陪聊 / 打开聊天模式 / 聊会儿天 / 聊一会 / 陪我聊聊天 / 陪我说说话 / 我问你一些问题 / 问你几个问题 / 陪我玩会儿”，可带“白猫”前缀，普通提问“聊天机器人是什么”不会误触发）与 `conversation_exit_chat`（“不聊了 / 结束陪聊 / 结束聊天 / 别聊了 / 睡觉吧”，并兼容既有“退下吧 / 退一下 / 休息吧” dismiss），均为 P0 控制类快速动作；
+    - **CHAT 会话生命周期**：`CompanionConfig.chat_mode_timeout_sec` 默认 90 秒（约束 30–300），进入后免唤醒持续聆听、每次有效语音顺延超时，进入播一次专属三连上行提示音 `chat_enter` 并只播一次极短确认语“好，我在听。”，后续每轮不再重复提示音/确认语；退出或超时播放专属三连下行收尾音 `chat_exit` 并回到 `IDLE` 待唤醒；显式陪聊不受 `continuous_conversation_enabled` 开关影响，普通跟问窗口仍使用 `listen`/`close`；
+    - **ASR 后、LLM 前规则门禁**：仅重复唤醒词（“白猫白猫白猫”）→ 只播一声轻应答音 `ack`、不调 LLM 不播 TTS 并顺延窗口；同一来源约 8 秒内连续相同/高度相似转写（相似度 ≥0.85）→ 静默丢弃防复读；纯语气词/拟声词/无实义单字且未命中快速路径 → 直接丢弃不猜意图；所有丢弃写入 `dialogue_logs`（新增可迁移的 `status` / `reason` 列，`status=dropped`、`reason=wake_only/noise_repeat/meaningless/llm_drop`，支持按状态/原因查询，丢弃记录不进入短期对话记忆）；
+    - **大模型 `[DROP]` 契约与宝宝约束**：系统提示词明确要求无意义输入只回复固定标记 `[DROP]`、禁止猜测性长回复和工具调用；状态机拦截 `[DROP]`（含首尾空白/标点）不合成不播放并回落到可继续聆听状态；宝宝轮次回复自动限制为 1–2 句，每轮最多一次极短澄清（如“你在说什么呀？”），重复澄清仍不明确则按 `llm_drop` 丢弃。
+
 ## 项目规范与 Bug 追踪
 - 项目开发与部署总则：[AGENTS.md](AGENTS.md)
 - Bug 修复记录单：[BUGS.md](BUGS.md)

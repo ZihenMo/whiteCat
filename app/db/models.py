@@ -16,12 +16,36 @@ def _row_to_dict(row: aiosqlite.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+_DIALOGUE_GATE_COLUMNS = {
+    "status": "TEXT NOT NULL DEFAULT 'ok'",
+    "reason": "TEXT NOT NULL DEFAULT ''",
+}
+
+
 class Repository:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._dialogue_gate_columns_ready = False
 
     def _connect(self) -> aiosqlite.Connection:
         return aiosqlite.connect(self.db_path)
+
+    async def _ensure_dialogue_gate_columns(self, db: aiosqlite.Connection) -> None:
+        """Lazily add dropped/status/reason columns so old databases stay queryable."""
+        if self._dialogue_gate_columns_ready:
+            return
+        cur = await db.execute("PRAGMA table_info(dialogue_logs)")
+        existing = {row[1] for row in await cur.fetchall()}
+        if not existing:
+            return
+        added = False
+        for column, ddl in _DIALOGUE_GATE_COLUMNS.items():
+            if column not in existing:
+                await db.execute(f"ALTER TABLE dialogue_logs ADD COLUMN {column} {ddl}")
+                added = True
+        if added:
+            await db.commit()
+        self._dialogue_gate_columns_ready = True
 
     # ------------------------------------------------------------------
     # Tracks
@@ -595,16 +619,19 @@ class Repository:
         error: str = "",
         meta: dict[str, Any] | None = None,
         created_at: str | None = None,
+        status: str = "ok",
+        reason: str = "",
     ) -> int:
         if not speaker_kind and ":" in source:
             speaker_kind = source.rsplit(":", 1)[-1]
         async with self._connect() as db:
+            await self._ensure_dialogue_gate_columns(db)
             cur = await db.execute(
                 """
                 INSERT INTO dialogue_logs (
                     source, speaker_kind, transcript, route, reply_text, tool_calls_json,
-                    model_id, used_fallback, error, meta_json, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model_id, used_fallback, error, meta_json, latency_ms, status, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source,
@@ -618,6 +645,8 @@ class Repository:
                     error,
                     json.dumps(meta or {}, ensure_ascii=False, default=str),
                     int(latency_ms),
+                    status,
+                    reason,
                 ),
             )
             log_id = int(cur.lastrowid)
@@ -636,6 +665,8 @@ class Repository:
         speaker_kind: str | None = None,
         route: str | None = None,
         search: str | None = None,
+        status: str | None = None,
+        reason: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -649,9 +680,16 @@ class Repository:
             like = f"%{search.strip()}%"
             clauses.append("(transcript LIKE ? OR reply_text LIKE ?)")
             params.extend([like, like])
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if reason:
+            clauses.append("reason = ?")
+            params.append(reason)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(200, limit)))
         async with self._connect() as db:
+            await self._ensure_dialogue_gate_columns(db)
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
                 f"SELECT * FROM dialogue_logs {where_sql} ORDER BY id DESC LIMIT ?",
@@ -687,6 +725,7 @@ class Repository:
             "transcript != ''",
             "reply_text != ''",
             "used_fallback = 0",
+            "status != 'dropped'",
             "route IN ('llm', 'fast:datetime', 'fast:play_track', 'fast:play_artist_queue')",
         ]
         params: list[Any] = []
@@ -702,6 +741,7 @@ class Repository:
             f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
         )
         async with self._connect() as db:
+            await self._ensure_dialogue_gate_columns(db)
             db.row_factory = aiosqlite.Row
             cur = await db.execute(sql, params)
             rows = await cur.fetchall()
